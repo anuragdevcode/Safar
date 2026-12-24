@@ -34,17 +34,16 @@ from .agent import Agent, event, pool, register_destination
 from .config import (
     AGENT_MCP_MODULE,
     AGENT_PACKAGE,
+    VOICE_HARNESS_PACKAGE,
     llm_model,
     sarvam_models,
     sarvam_ready,
-    stt_language,
-    stt_mode,
-    stt_model,
     tts_model,
     tts_speaker,
 )
 from .models import ROOT, Profile, RequestTurn, SavedTrip, Snapshot, Speech
 from .storage import Store
+from .voice_harness import VoiceHarnessSession, voice_settings, warm_delegation_ack_cache
 
 logger = logging.getLogger("safar")
 origins = os.getenv(
@@ -74,9 +73,18 @@ async def lifespan(app):
             AsyncSarvamAI(api_subscription_key=key, httpx_client=client) if sarvam_ready() else None
         )
         cleaner = asyncio.create_task(clean(app.state.db))
+        warmer = (
+            asyncio.create_task(warm_delegation_ack_cache())
+            if sarvam_ready() and not voice_settings.mock_mode
+            else None
+        )
         try:
             yield
         finally:
+            if warmer:
+                warmer.cancel()
+                with suppress(asyncio.CancelledError):
+                    await warmer
             cleaner.cancel()
             with suppress(asyncio.CancelledError):
                 await cleaner
@@ -115,7 +123,7 @@ async def bounds(request, call_next):
             return JSONResponse({"detail": "Origin denied"}, 403)
         if request.method in ("POST", "PUT") and not request.url.path.endswith("/cancel"):
             size = request.headers.get("content-length", "")
-            cap = 4 * 1024 * 1024 if request.url.path == "/api/voice/transcribe" else 512 * 1024
+            cap = 512 * 1024
             if not size.isdecimal() or len(size) > 9 or int(size) > cap:
                 return JSONResponse({"detail": "Unsupported request size"}, 413)
         try:
@@ -166,6 +174,7 @@ async def health():
         "sarvam": bool(app.state.ai),
         "models": sarvam_models(),
         "agent": {"package": AGENT_PACKAGE, "mcpModule": AGENT_MCP_MODULE},
+        "voiceHarness": {"package": VOICE_HARNESS_PACKAGE, "models": voice_settings.models},
     }
 
 
@@ -384,6 +393,77 @@ async def socket(ws: WebSocket, sessionId: str):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@app.websocket("/ws/voice")
+async def voice_socket(ws: WebSocket, sessionId: str):
+    """Dual-brain voice harness WebSocket (binary Int16 PCM + JSON control/events)."""
+    token = ws.cookies.get(COOKIE)
+    if not token or (ws.headers.get("origin") and ws.headers["origin"] not in origins):
+        return await ws.close(code=1008)
+    user = digest(token)
+    if not await app.state.db.session(sessionId, user):
+        return await ws.close(code=1008)
+    await ws.accept()
+
+    send_lock = asyncio.Lock()
+
+    async def safe_send_json(payload: dict):
+        async with send_lock:
+            with suppress(RuntimeError, WebSocketDisconnect):
+                await ws.send_json(payload)
+
+    async def safe_send_binary(frame: bytes):
+        async with send_lock:
+            with suppress(RuntimeError, WebSocketDisconnect):
+                await ws.send_bytes(frame)
+
+    harness = VoiceHarnessSession(
+        safe_send_json,
+        safe_send_binary,
+        db=app.state.db,
+        ai=app.state.ai,
+        session_id=sessionId,
+        user=user,
+    )
+    await harness.init()
+    try:
+        while True:
+            packet = await ws.receive()
+            if packet.get("type") == "websocket.disconnect":
+                break
+            raw_bytes = packet.get("bytes")
+            if raw_bytes is not None:
+                if len(raw_bytes) > MAX_FRAME:
+                    return await ws.close(code=1009)
+                await harness.handle_binary_audio(raw_bytes)
+                continue
+            raw_text = packet.get("text")
+            if raw_text is None:
+                continue
+            if len(raw_text) > MAX_FRAME:
+                return await ws.close(code=1009)
+            try:
+                limit(("socket", user), 240)
+                data = json.loads(raw_text, parse_constant=invalid_number)
+                if not isinstance(data, dict):
+                    raise ValueError()
+                if data.get("type") == "sync_snapshot" and isinstance(data.get("snapshot"), dict):
+                    snap = Snapshot.model_validate(data["snapshot"])
+                    if snap.sessionId == sessionId:
+                        await app.state.db.sync(snap)
+                    continue
+                await harness.handle_client_message(data)
+            except HTTPException:
+                return await ws.close(code=1008)
+            except (ValueError, ValidationError, RecursionError):
+                await safe_send_json(
+                    {"type": "error", "message": "Invalid voice harness frame.", "scope": "ws"}
+                )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await harness.close()
+
+
 async def voice(request: Request, user: Owner):
     if not app.state.ai:
         raise HTTPException(503, "Sarvam is not configured.")
@@ -393,27 +473,6 @@ async def voice(request: Request, user: Owner):
     await check(sid, user)
     limit(("voice", user), 30)
     return app.state.ai
-
-
-@app.post("/api/voice/transcribe")
-async def transcribe(request: Request, ai=Depends(voice)):
-    mime = request.headers.get("content-type", "").split(";")[0]
-    if mime not in ("audio/webm", "audio/mp4", "audio/ogg", "audio/wav"):
-        raise HTTPException(415, "Unsupported audio format.")
-    data = await request.body()
-    if not data:
-        raise HTTPException(422, "Empty recording")
-    try:
-        result = await ai.speech_to_text.transcribe(
-            file=("voice." + mime.split("/")[-1], data, mime),
-            model=stt_model(),
-            language_code=stt_language(),
-            mode=stt_mode(),
-            request_options={"max_retries": 0},
-        )
-        return {"text": result.transcript[:2000]}
-    except Exception:
-        raise HTTPException(502, "Could not transcribe this recording. Try typing.") from None
 
 
 @app.post("/api/voice/speak")

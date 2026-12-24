@@ -1,0 +1,249 @@
+"""Streaming ASR adapter targeting Sarvam ``saaras:v4`` WebSocket with VAD signals."""
+
+import asyncio
+import base64
+import json
+import math
+import struct
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from urllib.parse import urlencode
+
+import websockets
+
+from .settings import voice_settings
+
+
+def wrap_pcm16_as_wav(pcm: bytes, sample_rate: int = 16_000) -> bytes:
+    """Wrap raw 16 kHz mono Int16 PCM inside a 44-byte RIFF/WAVE header.
+
+    Sarvam's ``/speech-to-text/ws`` endpoint validates ``audio.encoding == 'audio/wav'``.
+    """
+    riff_size = 36 + len(pcm)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        riff_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sample_rate,
+        sample_rate * 2,
+        2,
+        16,
+        b"data",
+        len(pcm),
+    )
+    return header + pcm
+
+
+class StreamingAsrAdapter:
+    """Pipes 16 kHz Int16 PCM chunks into Sarvam ``saaras:v4`` streaming ASR."""
+
+    def __init__(
+        self,
+        on_vad: Callable[[str, str], Awaitable[None]],
+        on_interim: Callable[[str], Awaitable[None]],
+        on_final: Callable[[str], Awaitable[None]],
+        on_error: Callable[[str], Awaitable[None]],
+    ) -> None:
+        self._on_vad = on_vad
+        self._on_interim = on_interim
+        self._on_final = on_final
+        self._on_error = on_error
+        self._ws = None
+        self._reader_task: asyncio.Task | None = None
+        self._connect_task: asyncio.Task | None = None
+        self._closed = False
+        self._mock_speaking = False
+        self._mock_speech_frames = 0
+        self._mock_silence_frames = 0
+        self._mock_chunks = 0
+
+    def start(self) -> None:
+        self._closed = False
+        self._mock_speaking = False
+        self._mock_speech_frames = 0
+        self._mock_silence_frames = 0
+        self._mock_chunks = 0
+        if voice_settings.mock_mode:
+            return
+        if self._ws is not None or (self._connect_task and not self._connect_task.done()):
+            return
+        self._connect_task = asyncio.create_task(self._connect())
+
+    async def _connect(self) -> None:
+        endpoint = (
+            "wss://api.sarvam.ai/speech-to-text-realtime/ws"
+            if voice_settings.asr_realtime
+            else "wss://api.sarvam.ai/speech-to-text/ws"
+        )
+        params = urlencode(
+            {
+                "model": voice_settings.asr_model,
+                "language-code": voice_settings.asr_language,
+                "mode": voice_settings.asr_mode,
+                "sample_rate": str(voice_settings.asr_sample_rate),
+                "vad_signals": "true",
+            }
+        )
+        url = f"{endpoint}?{params}"
+        try:
+            ws = await websockets.connect(
+                url,
+                additional_headers={"Api-Subscription-Key": voice_settings.api_key},
+                max_size=2 * 1024 * 1024,
+                open_timeout=10,
+            )
+            if self._closed:
+                await ws.close()
+                return
+            self._ws = ws
+            self._reader_task = asyncio.create_task(self._read_loop(ws))
+        except Exception as exc:
+            if not self._closed:
+                await self._on_error(f"saaras:v4 connection error: {type(exc).__name__}")
+
+    async def _read_loop(self, ws) -> None:
+        try:
+            async for raw in ws:
+                if self._closed or self._ws is not ws:
+                    return
+                try:
+                    msg = json.loads(raw)
+                except (TypeError, ValueError):
+                    await self._on_error("Malformed ASR frame received from saaras:v4.")
+                    continue
+                msg_type = str(msg.get("type") or "")
+                data = msg.get("data") if isinstance(msg.get("data"), dict) else msg
+                if msg_type == "error":
+                    await self._on_error(str(data.get("message") or "saaras:v4 pipeline error."))
+                    continue
+                signal = str(data.get("signal_type") or data.get("event") or msg_type)
+                if signal in ("START_SPEECH", "speech_start"):
+                    await self._on_vad("speech_start", "asr")
+                    continue
+                if signal in ("END_SPEECH", "speech_end"):
+                    await self._on_vad("speech_end", "asr")
+                    continue
+                transcript = str(data.get("transcript") or data.get("text") or "").strip()
+                if not transcript:
+                    continue
+                explicit_partial = (
+                    msg_type in ("partial", "interim")
+                    or data.get("is_final") is False
+                    or data.get("transcript_type") in ("partial", "interim")
+                )
+                # Sarvam `/speech-to-text/ws` emits final post-VAD transcripts as `type == "data"`.
+                is_final = not explicit_partial and (
+                    msg_type in ("data", "transcript")
+                    or data.get("is_final") is True
+                    or data.get("transcript_type") == "final"
+                )
+                if is_final:
+                    await self._on_final(transcript)
+                else:
+                    await self._on_interim(transcript)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            if not self._closed:
+                await self._on_error(f"saaras:v4 stream error: {type(exc).__name__}")
+        finally:
+            if self._ws is ws:
+                self._ws = None
+
+    async def push_pcm16(self, chunk: bytes) -> None:
+        if self._closed or len(chunk) < 2:
+            return
+        if voice_settings.mock_mode:
+            await self._process_mock_vad(chunk)
+            return
+        if self._ws is None:
+            self.start()
+            return
+        try:
+            wav = wrap_pcm16_as_wav(chunk, voice_settings.asr_sample_rate)
+            await self._ws.send(
+                json.dumps(
+                    {
+                        "audio": {
+                            "data": base64.b64encode(wav).decode("ascii"),
+                            "sample_rate": voice_settings.asr_sample_rate,
+                            "encoding": "audio/wav",
+                        }
+                    }
+                )
+            )
+        except Exception:
+            if self._ws is not None:
+                with suppress(Exception):
+                    await self._ws.close()
+                self._ws = None
+
+    async def flush(self) -> None:
+        if voice_settings.mock_mode:
+            was_speaking = self._mock_speaking
+            self._mock_speaking = False
+            self._mock_speech_frames = 0
+            self._mock_silence_frames = 0
+            self._mock_chunks = 0
+            if was_speaking:
+                await self._on_vad("speech_end", "asr")
+                await self._on_final("Plan a 3-day Rishikesh trip for 4 friends under ₹6,000.")
+            return
+        if self._ws is not None:
+            with suppress(Exception):
+                await self._ws.send(json.dumps({"type": "flush"}))
+
+    async def _process_mock_vad(self, chunk: bytes) -> None:
+        count = len(chunk) // 2
+        if count == 0:
+            return
+        samples = struct.unpack_from(f"<{count}h", chunk)
+        rms = math.sqrt(sum((s / 32768.0) ** 2 for s in samples) / count)
+        if rms > 0.028:
+            self._mock_speech_frames += 1
+            self._mock_silence_frames = 0
+            if not self._mock_speaking and self._mock_speech_frames >= 2:
+                self._mock_speaking = True
+                self._mock_chunks = 0
+                await self._on_vad("speech_start", "asr")
+            if self._mock_speaking:
+                self._mock_chunks += 1
+                if self._mock_chunks == 3:
+                    await self._on_interim("Listening to live microphone input…")
+        elif self._mock_speaking:
+            self._mock_silence_frames += 1
+            if self._mock_silence_frames >= 12:
+                self._mock_speaking = False
+                self._mock_speech_frames = 0
+                self._mock_silence_frames = 0
+                await self._on_vad("speech_end", "asr")
+                await self._on_final("Plan a weekend trip to Rishikesh for two.")
+        else:
+            self._mock_speech_frames = 0
+
+    async def close(self) -> None:
+        self._closed = True
+        self._mock_speaking = False
+        self._mock_speech_frames = 0
+        self._mock_silence_frames = 0
+        self._mock_chunks = 0
+        if self._connect_task and not self._connect_task.done():
+            self._connect_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._connect_task
+        self._connect_task = None
+        if self._reader_task and not self._reader_task.done():
+            self._reader_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._reader_task
+        self._reader_task = None
+        if self._ws is not None:
+            ws = self._ws
+            self._ws = None
+            with suppress(Exception):
+                await ws.close()

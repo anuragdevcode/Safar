@@ -1,0 +1,149 @@
+"""Centralized settings for the Sarvam dual-brain voice harness.
+
+All voice-harness model IDs, tuning knobs, prosody maps, and feature flags live
+here while reusing Safar's core ``SARVAM_API_KEY`` and ``SAFAR_ENABLE_SARVAM``
+opt-in from ``safar.config``.
+"""
+
+import os
+from dataclasses import dataclass
+
+from ..config import sarvam_ready, stt_language, stt_mode
+
+AUDIO_HEADER_BYTES = 12
+MAX_PCM_CHUNK_BYTES = 60_000  # Sample-aligned ceiling safely below uvicorn's 128 KiB WS frame cap.
+BACKCHANNEL_TURN_BASE = 100_000
+
+DELEGATION_ACK_PHRASES: tuple[str, ...] = (
+    "Got it, I'm putting that together in the background. Feel free to keep chatting while it runs.",
+    "On it. I'll update your trip in the background and let you know the moment it's ready.",
+    "Sure thing, working on that now. Ask me anything else in the meantime.",
+)
+
+PROSODY_FOR_TONE: dict[str, dict[str, float]] = {
+    "excited": {"pace": 1.10, "pitch": 0.14, "loudness": 0.96, "temperature": 0.75},
+    "curious": {"pace": 1.02, "pitch": 0.11, "loudness": 0.86, "temperature": 0.70},
+    "empathetic": {"pace": 0.90, "pitch": -0.06, "loudness": 0.76, "temperature": 0.55},
+    "thoughtful": {"pace": 0.94, "pitch": -0.03, "loudness": 0.80, "temperature": 0.55},
+    "warm": {"pace": 0.99, "pitch": 0.04, "loudness": 0.82, "temperature": 0.65},
+    "calm": {"pace": 0.96, "pitch": 0.00, "loudness": 0.78, "temperature": 0.55},
+}
+
+VALID_BACKCHANNEL_TONES = frozenset(PROSODY_FOR_TONE.keys())
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_str(name: str, default: str) -> str:
+    return os.getenv(name, "").strip() or default
+
+
+@dataclass(frozen=True)
+class VoiceHarnessSettings:
+    """Dynamic snapshot of voice harness runtime configuration."""
+
+    @property
+    def api_key(self) -> str:
+        return os.getenv("SARVAM_API_KEY", "").strip()
+
+    @property
+    def mock_mode(self) -> bool:
+        return _env_bool("VOICE_MOCK_MODE", False) or not sarvam_ready()
+
+    @property
+    def asr_model(self) -> str:
+        return _env_str("VOICE_ASR_MODEL", _env_str("SARVAM_STT_MODEL", "saaras:v4"))
+
+    @property
+    def asr_realtime(self) -> bool:
+        return _env_bool("SARVAM_ASR_REALTIME", False)
+
+    @property
+    def asr_language(self) -> str:
+        return _env_str("VOICE_ASR_LANGUAGE", stt_language())
+
+    @property
+    def asr_mode(self) -> str:
+        return _env_str("VOICE_ASR_MODE", stt_mode())
+
+    @property
+    def asr_sample_rate(self) -> int:
+        return 16_000
+
+    @property
+    def router_model(self) -> str:
+        return _env_str("VOICE_ROUTER_MODEL", "sarvam-prism")
+
+    @property
+    def fast_llm_model(self) -> str:
+        return _env_str("VOICE_FAST_LLM_MODEL", "sarvam-105b-conversations")
+
+    @property
+    def deep_llm_model(self) -> str:
+        return _env_str("VOICE_DEEP_LLM_MODEL", _env_str("SARVAM_LLM_MODEL", "sarvam-105b"))
+
+    @property
+    def tts_model(self) -> str:
+        return _env_str("VOICE_TTS_MODEL", "bulbul:v4-flash")
+
+    @property
+    def tts_speaker(self) -> str:
+        return _env_str("VOICE_TTS_SPEAKER", "simran_en_customer")
+
+    @property
+    def tts_language(self) -> str:
+        return _env_str("VOICE_TTS_LANGUAGE", "en-IN")
+
+    @property
+    def tts_sample_rate(self) -> int:
+        return _env_int("VOICE_TTS_SAMPLE_RATE", 22_050)
+
+    @property
+    def speculative_llm(self) -> bool:
+        return _env_bool("SPECULATIVE_LLM", True)
+
+    @property
+    def first_clause_words(self) -> int:
+        return _env_int("VOICE_FIRST_CLAUSE_WORDS", 5)
+
+    @property
+    def clause_words(self) -> int:
+        return _env_int("VOICE_CLAUSE_WORDS", 12)
+
+    @property
+    def hold_auto_resume_sec(self) -> float:
+        return 4.5
+
+    @property
+    def backchannel_cooldown_sec(self) -> float:
+        return 4.2
+
+    @property
+    def backchannel_monologue_sec(self) -> float:
+        return 3.8
+
+    @property
+    def models(self) -> dict[str, str]:
+        return {
+            "asr": self.asr_model,
+            "router": self.router_model,
+            "fastLlm": self.fast_llm_model,
+            "deepLlm": self.deep_llm_model,
+            "tts": self.tts_model,
+        }
+
+
+voice_settings = VoiceHarnessSettings()
