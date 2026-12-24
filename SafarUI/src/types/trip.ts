@@ -53,6 +53,7 @@ export interface ExperienceItem {
   slotHint: string;
   upgraded?: boolean;
   optionalNote?: string;
+  source?: string;
 }
 
 export interface TransportOption {
@@ -70,6 +71,9 @@ export interface TransportOption {
   routePoints: LatLng[];
   originHub: string;
   destinationHub: string;
+  source?: string;
+  retrievedAt?: string;
+  bookingUrl?: string;
 }
 
 export interface StayOption {
@@ -84,6 +88,9 @@ export interface StayOption {
   image: string;
   amenities: string[];
   comfort: 'Budget' | 'Balanced' | 'Quiet';
+  source?: string;
+  retrievedAt?: string;
+  bookingUrl?: string;
 }
 
 export interface ItineraryStop {
@@ -131,6 +138,7 @@ export interface DestinationProfile {
   galleryImages: string[];
   idealFor: string[];
   distanceFromDelhiKm: number;
+  dailyMeals?: number;
   typicalWeekendBudget: number;
   defaultDays: number;
   bestMonths: string[];
@@ -144,6 +152,9 @@ export interface DestinationProfile {
   packingBase: Omit<PackingItem, 'checked'>[];
   keywords: string[];
   visualCue: string;
+  timezone?: string;
+  isDynamic?: boolean;
+  sources?: Record<string, string | null | undefined>;
 }
 
 export interface ResearchStep {
@@ -200,6 +211,7 @@ export interface TripState {
   candidateDestinationIds: string[];
   travellers: number;
   month: string;
+  startDate?: string | null;
   days: number;
   dateFlexibility: 'Fixed dates' | 'Flexible ±2 days' | 'Any weekend';
   budgetPerPerson: number;
@@ -227,6 +239,7 @@ export interface TripState {
     confidenceNote: string;
   } | null;
   customCoverImage?: string | null;
+  destinationProfile?: DestinationProfile | null;
   updatedAt: string;
   isComplete?: boolean;
 }

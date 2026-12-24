@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" role="img" aria-label="Safar destination horizon">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FAF7F0"/>
+      <stop offset="52%" stop-color="#F6ECCB"/>
+      <stop offset="100%" stop-color="#FED415"/>
+    </linearGradient>
+    <linearGradient id="ridge1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4B463B" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#191814" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="ridge2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#191814" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#191814" stop-opacity="0.96"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="600" fill="url(#sky)"/>
+  <circle cx="930" cy="145" r="78" fill="#FCFBF7" fill-opacity="0.72"/>
+  <circle cx="930" cy="145" r="118" fill="#FED415" fill-opacity="0.18"/>
+  <path d="M0 430 Q180 315 390 380 T820 330 T1200 390 V600 H0 Z" fill="url(#ridge1)"/>
+  <path d="M0 495 Q240 400 520 465 T1010 420 T1200 470 V600 H0 Z" fill="url(#ridge2)"/>
+  <path d="M58 560 C240 495 490 520 710 475 C880 440 1030 458 1150 432" fill="none" stroke="#FED415" stroke-opacity="0.45" stroke-width="3" stroke-dasharray="10 12"/>
+</svg>

@@ -96,6 +96,9 @@ export const TransportOptionSchema = z.object({
   routePoints: z.array(LatLngSchema).max(200),
   originHub: z.string().max(120),
   destinationHub: z.string().max(120),
+  source: z.string().max(120).optional(),
+  retrievedAt: z.string().max(80).optional(),
+  bookingUrl: SafeUrlSchema.optional(),
 });
 
 export const StayOptionSchema = z.object({
@@ -110,6 +113,9 @@ export const StayOptionSchema = z.object({
   image: SafeUrlSchema,
   amenities: z.array(z.string().max(80)).max(16),
   comfort: z.enum(['Budget', 'Balanced', 'Quiet']),
+  source: z.string().max(120).optional(),
+  retrievedAt: z.string().max(80).optional(),
+  bookingUrl: SafeUrlSchema.optional(),
 });
 
 export const ExperienceItemSchema = z.object({
@@ -132,6 +138,7 @@ export const ExperienceItemSchema = z.object({
   slotHint: z.string().max(20),
   upgraded: z.boolean().optional(),
   optionalNote: z.string().max(240).optional(),
+  source: z.string().max(120).optional(),
 });
 
 export const WeatherProfileSchema = z.object({
@@ -175,6 +182,10 @@ export const DestinationProfileSchema = z.object({
   ),
   keywords: z.array(z.string().max(60)).max(30),
   visualCue: z.string().max(240),
+  dailyMeals: z.number().finite().nonnegative().optional(),
+  timezone: z.string().max(80).optional(),
+  isDynamic: z.boolean().optional(),
+  sources: z.record(z.string(), z.string().nullable().optional()).optional(),
 });
 
 export const ItineraryStopSchema = z.object({
@@ -201,6 +212,8 @@ export const ChangeHighlightSchema = z.object({
 });
 
 export const ResearchStepSchema = z.object({
+  source: z.string().max(120).optional(),
+  retrievedAt: z.string().max(80).optional(),
   id: z.string().min(1).max(80),
   label: z.string().min(1).max(160),
   detail: z.string().max(300),
@@ -269,6 +282,7 @@ export const UpdateTripDetailsPayloadSchema = z.object({
   title: z.string().max(160).optional(),
   travellers: z.number().int().min(1).max(20).optional(),
   month: z.string().max(40).optional(),
+  startDate: z.iso.date().nullable().optional(),
   days: z.number().int().min(1).max(30).optional(),
   dateFlexibility: z.enum(['Fixed dates', 'Flexible ±2 days', 'Any weekend']).optional(),
   budgetPerPerson: z.number().finite().min(500).max(500000).optional(),
@@ -386,6 +400,7 @@ export const SetCoverImagePayloadSchema = z.object({
 });
 
 export const UI_ACTION_SCHEMAS = {
+  undoTrip: z.object({}),
   setDestination: SetDestinationPayloadSchema,
   updateTripDetails: UpdateTripDetailsPayloadSchema,
   focusMap: FocusMapPayloadSchema,
@@ -427,6 +442,7 @@ export const EventEnvelopeBaseSchema = z.object({
   timestamp: z.string().max(80),
   partial: z.boolean().optional(),
   enforceRevision: z.boolean().optional(),
+  originIntent: z.string().max(80).optional(),
   source: z.enum(['agent', 'mock', 'ws', 'rest', 'dev-panel', 'user']).default('agent'),
 });
 
@@ -463,6 +479,12 @@ export const AgentEventSchema = EventEnvelopeBaseSchema.and(
     z.object({
       type: z.literal('agent.confirmation.requested'),
       confirmation: ConfirmationRequestSchema,
+    }),
+    z.object({
+      type: z.literal('agent.preview.resolved'),
+      confirmationId: z.string().min(1).max(100),
+      approved: z.boolean(),
+      reference: z.string().regex(/^SAMPLE-[A-F0-9]{10}$/).nullable(),
     }),
     z.object({
       type: z.literal('agent.cancelled'),
@@ -531,11 +553,13 @@ export interface WorkspaceStateSnapshot {
     candidateDestinationIds: string[];
     travellers: number;
     month: string;
+    startDate?: string | null;
     days: number;
     dateFlexibility: TripState['dateFlexibility'];
     budgetPerPerson: number;
     transportMode: TransportMode;
     stayStyle: StayStyle;
+    customItinerary: ItineraryStop[] | null;
     selectedExperienceIds: string[];
     savedExperienceIds: string[];
     dismissedExperienceIds: string[];

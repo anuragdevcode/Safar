@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowUpRight, ImagePlus, Link2, Mic, Send, TrendingUp } from 'lucide-react';
+import { VoiceControls, type Controls } from './VoiceControls';
 import { VoiceCompanion } from './VoiceCompanion';
 import { SafarLogo } from './SafarLogo';
 import type { CompanionState } from '../types/trip';
@@ -9,9 +10,11 @@ interface ArrivalCanvasProps {
   companionState: CompanionState;
   amplitude: number;
   liveTranscript: string;
+  latestReply: string;
   inputValue: string;
   onInputChange: (val: string) => void;
   onSubmitText: (text: string) => void;
+  voice: Controls | null;
   onToggleMic: () => void;
   onUploadInspiration: (file: File) => void;
   onSubmitLink: (url: string) => void;
@@ -30,9 +33,11 @@ export function ArrivalCanvas({
   companionState,
   amplitude,
   liveTranscript,
+  latestReply,
   inputValue,
   onInputChange,
   onSubmitText,
+  voice,
   onToggleMic,
   onUploadInspiration,
   onSubmitLink,
@@ -122,16 +127,13 @@ export function ArrivalCanvas({
             size="hero"
             amplitude={amplitude}
             onClick={onToggleMic}
-            ariaLabel={
-              companionState === 'listening'
-                ? 'Stop listening'
-                : 'Start speaking with Safar'
-            }
+            ariaLabel={voice?.label ?? 'Start voice mode'}
           />
         </motion.div>
 
         {/* Live spoken caption or subtle instruction */}
         <div className="min-h-[28px] mb-5 max-w-[46ch]">
+          {voice && <VoiceControls voice={voice} />}
           {liveTranscript ? (
             <motion.p
               key={liveTranscript}
@@ -141,12 +143,14 @@ export function ArrivalCanvas({
             >
               “{liveTranscript}”
             </motion.p>
-          ) : (
+          ) : latestReply ? (
+            <p className="mt-2 text-sm leading-relaxed text-[var(--color-ink)]">{latestReply}</p>
+          ) : !voice && (
             <p className="text-[0.875rem] text-[var(--color-ink-secondary)]">
               {companionState === 'listening'
                 ? 'Listening — speak naturally about where you want to go.'
                 : voiceSupported
-                  ? 'Tap the compass to speak, or type a destination below.'
+                  ? 'Tap the compass for a hands-free conversation, or type below.'
                   : 'Voice capture unavailable here — type naturally or pick a starter.'}
             </p>
           )}
@@ -177,7 +181,7 @@ export function ArrivalCanvas({
           <button
             type="button"
             onClick={onToggleMic}
-            aria-label={companionState === 'listening' ? 'Stop microphone' : 'Activate microphone'}
+            aria-label={voice?.label ?? 'Start voice mode'}
             className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors ${
               companionState === 'listening'
                 ? 'bg-[var(--color-ink)] text-[var(--color-accent)] ring-2 ring-[var(--color-accent)]'

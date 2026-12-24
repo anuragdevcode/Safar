@@ -33,7 +33,7 @@ interface ContextualControlsProps {
   onChangeDestination: (destId: string) => void;
 }
 
-const MONTHS = ['February', 'March', 'April', 'October', 'November', 'December'];
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const INTERESTS: { id: ExperienceCategory; label: string }[] = [
   { id: 'trek', label: 'Trekking' },
   { id: 'food', label: 'Local food' },
@@ -111,7 +111,7 @@ export function ContextualControls({
         >
           <Calendar className="h-3.5 w-3.5 opacity-75" aria-hidden="true" />
           <span>
-            {trip.month}, {trip.days}d
+            {trip.startDate || trip.month}, {trip.days}d
           </span>
         </button>
 
@@ -246,11 +246,19 @@ export function ContextualControls({
             {openPopover === 'date' && (
               <div className="space-y-3">
                 <div className="flex flex-wrap gap-1.5">
+                  <label className="flex w-full items-center justify-between text-sm">
+                    First day at destination
+                    <input type="date" value={trip.startDate ?? ''} className="rounded-md border p-1"
+                      onChange={e => {
+                        const date = e.target.value;
+                        onUpdate({ startDate: date || null, month: date ? MONTHS[Number(date.slice(5,7))-1] : trip.month }, 'Changed travel date');
+                      }} />
+                  </label>
                   {MONTHS.map((m) => (
                     <button
                       key={m}
                       type="button"
-                      onClick={() => onUpdate({ month: m }, `Month: ${m}`)}
+                      onClick={() => onUpdate({ month: m, startDate: null }, `Month: ${m}`)}
                       className={`h-8 rounded-[var(--radius-sm)] border px-3 text-[0.8125rem] transition-colors ${
                         trip.month === m
                           ? 'border-[var(--color-ink)] bg-[var(--color-ink)] text-[var(--color-canvas)]'
@@ -310,8 +318,8 @@ export function ContextualControls({
                 <input
                   id="safar-budget-slider"
                   type="range"
-                  min={2500}
-                  max={18000}
+                  min={500}
+                  max={currentDest?.country === 'Japan' ? 180000 : Math.max(18000, trip.budgetPerPerson)}
                   step={250}
                   value={trip.budgetPerPerson}
                   onChange={(e) =>

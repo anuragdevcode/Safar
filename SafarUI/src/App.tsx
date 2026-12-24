@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'motion/react';
 import {
   Map as MapIcon,
@@ -24,15 +24,10 @@ import {
   getSelectedTransport,
 } from './services/budget';
 import { matchInspiration } from './services/nlu';
-import {
-  isVoiceRecognitionSupported,
-  speakReply,
-  startVoiceCapture,
-  stopAllSpeech,
-  type SpeechSessionHandle,
-} from './services/sarvam';
+import { isVoiceRecognitionSupported } from './services/sarvam';
+import { useVoiceMode } from './useVoiceMode';
 import { useSafarStore } from './store/useSafarStore';
-import { buildCurrentBookingPreview, runUiAction } from './actions/uiActionRegistry';
+import { runUiAction } from './actions/uiActionRegistry';
 import {
   disposeRealtimeTransport,
   emitUserIntent,
@@ -74,7 +69,6 @@ export default function App() {
   const ui = useSafarStore((s) => s.ui);
   const booking = useSafarStore((s) => s.booking);
 
-  const patchAgent = useSafarStore((s) => s.patchAgent);
   const patchMap = useSafarStore((s) => s.patchMap);
   const patchUi = useSafarStore((s) => s.patchUi);
   const patchBooking = useSafarStore((s) => s.patchBooking);
@@ -85,12 +79,9 @@ export default function App() {
   const undoTrip = useSafarStore((s) => s.undoTrip);
   const saveCurrentTrip = useSafarStore((s) => s.saveCurrentTrip);
   const deleteSavedTrip = useSafarStore((s) => s.deleteSavedTrip);
-  const syncResearchFromDestination = useSafarStore((s) => s.syncResearchFromDestination);
-  const confirmBookingExplicitly = useSafarStore((s) => s.confirmBookingExplicitly);
   const clearConfirmation = useSafarStore((s) => s.clearConfirmation);
 
-  const speechHandleRef = useRef<SpeechSessionHandle | null>(null);
-  const stopSpeakRef = useRef<(() => void) | null>(null);
+  const { controls, toggle: handleToggleMic, status: voiceStatus, end: endVoice } = useVoiceMode();
   const voiceSupported = useMemo(() => isVoiceRecognitionSupported(), []);
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
   const [mapDayFilter, setMapDayFilter] = useState<number | 'all'>('all');
@@ -118,17 +109,17 @@ export default function App() {
     [trip, destinationCatalog]
   );
 
+  const mapExperiences = useMemo(() => {
+    const scheduled = new Map(itineraryStops.filter(s => s.experienceId).map(s => [s.experienceId, s]));
+    return research.experiences.map(exp => {
+      const stop = scheduled.get(exp.id);
+      return stop ? { ...exp, dayHint: stop.day, slotHint: stop.time } : exp;
+    });
+  }, [itineraryStops, research.experiences]);
+
   const availableMapDays = useMemo(() => {
-    const days = Array.from(
-      new Set([
-        ...itineraryStops.map((s) => s.day),
-        ...(trip.destinationId
-          ? (destinationCatalog[trip.destinationId]?.experiences ?? []).map((e) => e.dayHint)
-          : []),
-      ])
-    ).sort((a, b) => a - b);
-    return days;
-  }, [itineraryStops, trip.destinationId, destinationCatalog]);
+    return Array.from({length: trip.days}, (_, i) => i + 1);
+  }, [trip.days]);
 
   // Use event-supplied dynamic transport/stay lists when available, falling back to active destination catalog
   const activeTransportOptions =
@@ -191,98 +182,50 @@ export default function App() {
     initRealtimeTransport();
     return () => {
       disposeRealtimeTransport();
-      speechHandleRef.current?.cancel();
-      stopAllSpeech();
     };
   }, []);
+
+  const inspirationPhoto = trip.pendingInspiration?.previewUrl;
+  useEffect(() => () => {
+    if (inspirationPhoto) URL.revokeObjectURL(inspirationPhoto);
+  }, [inspirationPhoto]);
 
   // Keyboard escape closes drawers or stops listening
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (ui.openDrawer) patchUi({ openDrawer: null });
-        else if (agent.status === 'listening') {
-          speechHandleRef.current?.stop();
-          patchAgent({ status: 'idle', liveTranscript: '' });
-        }
+        else endVoice();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [ui.openDrawer, agent.status, patchUi, patchAgent]);
+  }, [ui.openDrawer, patchUi, endVoice]);
 
-  const sayReply = useCallback(
-    (replyText: string, awaitingConfirmation?: boolean) => {
-      stopSpeakRef.current?.();
-      stopSpeakRef.current = speakReply(
-        replyText,
-        preferences.profile.ttsEnabled,
-        preferences.profile.preferredLanguage,
-        () => patchAgent({ status: 'speaking' }),
-        () =>
-          patchAgent({
-            status: awaitingConfirmation ? 'awaiting_confirmation' : 'idle',
-          })
-      );
-    },
-    [preferences.profile.ttsEnabled, preferences.profile.preferredLanguage, patchAgent]
-  );
-
-  // Unified handler for voice transcripts and chat box input -> structured intent funnel
   const handleUserMessage = useCallback(
-    (text: string, source: 'voice' | 'text' | 'action' = 'text') => {
+    (text: string, source: 'text' | 'action' = 'text') => {
       const clean = text.trim();
       if (!clean) return;
+      if (clean.length > 2000) { patchUi({ errorBanner: 'Please keep messages under 2,000 characters.' }); return; }
+      endVoice();
       patchUi({ errorBanner: null });
-      patchAgent({ liveTranscript: '' });
-
-      void emitUserIntent(source === 'voice' ? 'user.voice' : 'user.message', { text: clean, source }, {
-        onLocalReply: (reply) => sayReply(reply),
-      });
-    },
-    [patchUi, patchAgent, sayReply]
+      void emitUserIntent('user.message', { text: clean, source });
+    }, [patchUi, endVoice]
   );
 
-  const handleToggleMic = useCallback(() => {
-    if (agent.status === 'listening') {
-      speechHandleRef.current?.stop();
-      patchAgent({ status: 'idle' });
-      return;
-    }
-
-    stopSpeakRef.current?.();
-    patchUi({ errorBanner: null });
-    patchAgent({ liveTranscript: '', status: 'listening' });
-
-    speechHandleRef.current = startVoiceCapture(preferences.profile.preferredLanguage, {
-      onInterim: (interim) => patchAgent({ liveTranscript: interim }),
-      onFinal: (finalText) => {
-        patchAgent({ liveTranscript: '' });
-        speechHandleRef.current?.stop();
-        handleUserMessage(finalText, 'voice');
-      },
-      onAmplitude: (level) => patchAgent({ amplitude: level }),
-      onError: (_code, message) => {
-        patchAgent({ amplitude: 0, liveTranscript: '', status: 'error_recovery', error: message });
-        patchUi({ errorBanner: message });
-      },
-      onEnd: () => {
-        patchAgent({ amplitude: 0 });
-        if (useSafarStore.getState().agent.status === 'listening') {
-          patchAgent({ status: 'idle' });
-        }
-      },
-    });
-  }, [agent.status, preferences.profile.preferredLanguage, handleUserMessage, patchAgent, patchUi]);
-
   const handleInterrupt = useCallback(() => {
-    void emitUserIntent('user.turn.cancel', { turnId: agent.activeTurnId });
-  }, [agent.activeTurnId]);
+    endVoice();
+    void emitUserIntent('user.turn.cancel');
+  }, [endVoice]);
 
   const handleUploadInspiration = useCallback(
     (file: File) => {
-      const previewUrl = URL.createObjectURL(file);
       const match = matchInspiration({ sourceType: 'image', label: file.name });
+      if (!match) {
+        void emitUserIntent('user.inspiration.submit', { sourceType: 'image' });
+        return;
+      }
+      const previewUrl = URL.createObjectURL(file);
       const dest = destinationCatalog[match.destinationId] ?? DESTINATIONS[match.destinationId];
       if (!dest) return;
 
@@ -308,7 +251,6 @@ export default function App() {
       );
       void emitUserIntent('user.inspiration.submit', {
         sourceType: 'image',
-        label: file.name,
         matchedDestinationId: dest.id,
       });
     },
@@ -317,7 +259,11 @@ export default function App() {
 
   const handleSubmitLink = useCallback(
     (url: string) => {
-      const match = matchInspiration({ sourceType: 'link', label: url, rawInput: url });
+      const match = matchInspiration({ sourceType: 'link', label: url.split(/[?#]/)[0] });
+      if (!match) {
+        void emitUserIntent('user.inspiration.submit', { sourceType: 'link' });
+        return;
+      }
       const dest = destinationCatalog[match.destinationId] ?? DESTINATIONS[match.destinationId];
       if (!dest) return;
 
@@ -343,7 +289,6 @@ export default function App() {
       );
       void emitUserIntent('user.inspiration.submit', {
         sourceType: 'link',
-        url,
         matchedDestinationId: dest.id,
       });
     },
@@ -420,25 +365,22 @@ export default function App() {
   );
 
   const handleRequestBookingPreview = useCallback(() => {
-    buildCurrentBookingPreview();
+    if (trip.view === 'stays' || trip.view === 'map') void runUiAction('generateItineraryView', { view: 'tickets' }, 'user');
+    patchBooking({ status: 'loading', error: null });
     void emitUserIntent('user.booking.request', { destinationId: trip.destinationId });
-  }, [trip.destinationId]);
+  }, [trip.destinationId, trip.view, patchBooking]);
 
-  const handleConfirmBooking = useCallback(() => {
-    const res = confirmBookingExplicitly();
-    void emitUserIntent('user.confirmation.respond', {
-      approved: res.ok,
-      bookingRef: res.ref ?? null,
-    });
-  }, [confirmBookingExplicitly]);
-
-  const handleRejectConfirmation = useCallback(() => {
+  const respondToPreview = (approved: boolean) => {
+    if (!ui.pendingConfirmation || booking.status === 'loading') return;
+    patchBooking({ status: 'loading' });
+    void emitUserIntent('user.confirmation.respond', { approved, confirmationId: ui.pendingConfirmation.id });
+  };
+  const handleConfirmBooking = () => respondToPreview(true);
+  const handleRejectConfirmation = () => respondToPreview(false);
+  const dismissBooking = () => {
     clearConfirmation();
-    if (booking.status === 'awaiting_confirmation') {
-      patchBooking({ status: 'ready' });
-    }
-    void emitUserIntent('user.confirmation.respond', { approved: false });
-  }, [clearConfirmation, booking.status, patchBooking]);
+    patchBooking({ status: 'idle', preview: null, bookingRef: null });
+  };
 
   const handleUpdateTripDetails = useCallback(
     (patch: Partial<TripState>, label: string) => {
@@ -496,7 +438,8 @@ export default function App() {
 
   const showWorkspaceChrome = trip.phase !== 'arrival';
   const showRouteOnMap =
-    Boolean(activeTransport) &&
+    Boolean(activeTransport) && (mapState.routePoints.length > 1 || /^(new )?delhi$/i.test(trip.origin)) &&
+    !(mapState.mode === 'local' && mapState.highlightedTargetId) &&
     (mapState.showRoute ||
       trip.phase === 'research' ||
       trip.phase === 'decision' ||
@@ -524,17 +467,18 @@ export default function App() {
         },
         'user'
       );
+      void emitUserIntent('user.trip.update', { view });
     },
     [patchMap, trip.phase]
   );
 
   const renderCompanionDock = (centered = false) => (
     <CompanionDock
-      companionState={agent.status}
+      companionState={voiceStatus ?? agent.status}
       amplitude={agent.amplitude}
       targetPoint={mapState.pointerTarget}
       liveTranscript={agent.liveTranscript}
-      latestReply={latestReply}
+      latestReply={trip.view === 'explore' && destination ? '' : latestReply}
       inputValue={ui.inputValue}
       ttsEnabled={preferences.profile.ttsEnabled}
       isResearching={agent.isResearching}
@@ -543,8 +487,9 @@ export default function App() {
       centered={centered}
       onInputChange={(v) => patchUi({ inputValue: v })}
       onSubmitText={(t) => handleUserMessage(t, 'text')}
+      voice={controls}
       onToggleMic={handleToggleMic}
-      onInterrupt={handleInterrupt}
+      onInterrupt={controls && voiceStatus === 'understanding' ? handleToggleMic : handleInterrupt}
       onToggleTts={() =>
         updateProfile({ ttsEnabled: !preferences.profile.ttsEnabled })
       }
@@ -574,9 +519,9 @@ export default function App() {
             mobileOpen={sidebarMobileOpen}
             onCloseMobile={() => setSidebarMobileOpen(false)}
             onSelectView={handleSelectView}
-            onLoadTrip={(loaded) => loadTrip(loaded)}
+            onLoadTrip={(loaded) => { handleInterrupt(); loadTrip(loaded); }}
             onNewTrip={() => {
-              void emitUserIntent('user.turn.cancel');
+              handleInterrupt();
               resetTrip();
             }}
             onOpenTripsDrawer={() => patchUi({ openDrawer: 'trips' })}
@@ -620,7 +565,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      void emitUserIntent('user.turn.cancel');
+                      handleInterrupt();
                       resetTrip();
                     }}
                     className="inline-flex items-center text-[var(--color-ink)]"
@@ -655,17 +600,19 @@ export default function App() {
               {trip.phase === 'arrival' ? (
                 <main key="arrival-main" className="relative z-[var(--z-canvas)] w-full flex-1">
                   <ArrivalCanvas
-                    companionState={agent.status}
+                    companionState={voiceStatus ?? agent.status}
                     amplitude={agent.amplitude}
                     liveTranscript={agent.liveTranscript}
                     inputValue={ui.inputValue}
                     onInputChange={(v) => patchUi({ inputValue: v })}
                     onSubmitText={(t) => handleUserMessage(t, 'text')}
+                    voice={controls}
                     onToggleMic={handleToggleMic}
                     onUploadInspiration={handleUploadInspiration}
                     onSubmitLink={handleSubmitLink}
                     errorBanner={ui.errorBanner}
                     onDismissError={() => patchUi({ errorBanner: null })}
+                    latestReply={latestReply}
                     voiceSupported={voiceSupported}
                   />
                 </main>
@@ -749,6 +696,11 @@ export default function App() {
                           />
                         )}
 
+                        {destination && !/^(new )?delhi$/i.test(trip.origin) && (
+                          <p role="status" className="text-sm text-[var(--color-warning)]">
+                            Prices and schedules use Delhi examples. Verify your route from {trip.origin} separately.
+                          </p>
+                        )}
                         {trip.view === 'tickets' ? (
                           <TicketsView
                             trip={trip}
@@ -767,7 +719,7 @@ export default function App() {
                             onRequestBookingPreview={handleRequestBookingPreview}
                             onConfirmBooking={handleConfirmBooking}
                             onRejectConfirmation={handleRejectConfirmation}
-                            onDismissBooking={() => patchBooking({ status: 'idle', preview: null })}
+                            onDismissBooking={dismissBooking}
                             onGoExplore={() => handleSelectView('explore')}
                           />
                         ) : trip.view === 'stays' ? (
@@ -807,7 +759,7 @@ export default function App() {
                             isSavedTrip={isSavedTrip}
                             onSaveTrip={saveCurrentTrip}
                             onBackToEdit={() =>
-                              void runUiAction('generateItineraryView', { view: 'itinerary' }, 'user')
+                              handleSelectView('itinerary')
                             }
                             onTogglePacking={(id) =>
                               commitTrip(
@@ -842,7 +794,7 @@ export default function App() {
                             onConfirm={handleConfirmBooking}
                             onReject={handleRejectConfirmation}
                             onRetry={handleRequestBookingPreview}
-                            onDismiss={() => patchBooking({ status: 'idle', preview: null })}
+                            onDismiss={dismissBooking}
                           />
                         </motion.div>
                       ) : trip.view === 'map' ? null : (
@@ -874,7 +826,7 @@ export default function App() {
                           onConfirm={handleConfirmBooking}
                           onReject={handleRejectConfirmation}
                           onRetry={handleRequestBookingPreview}
-                          onDismiss={() => patchBooking({ status: 'idle', preview: null })}
+                          onDismiss={dismissBooking}
                         />
 
                         {trip.pendingInspiration && destination && (
@@ -952,7 +904,7 @@ export default function App() {
                                 void runUiAction('generateItineraryView', { view: 'explore', phase: 'discovery' }, 'user')
                               }
                               onCompleteJournal={() =>
-                                void runUiAction('generateItineraryView', { view: 'journal', openJournal: true }, 'user')
+                                handleSelectView('journal')
                               }
                             />
                             <div className="flex justify-end">
@@ -997,7 +949,7 @@ export default function App() {
                                 handleUpdateTripDetails({ travellers: count }, `Group size: ${count}`)
                               }
                               onOpenBudgetControl={() =>
-                                void runUiAction('generateItineraryView', { view: 'itinerary' }, 'user')
+                                handleSelectView('itinerary')
                               }
                             />
 
@@ -1010,7 +962,7 @@ export default function App() {
                                 research.steps.every((s) => s.status === 'done')
                               }
                               onBuildItinerary={() =>
-                                void runUiAction('generateItineraryView', { view: 'itinerary' }, 'user')
+                                handleSelectView('itinerary')
                               }
                             />
 
@@ -1023,7 +975,7 @@ export default function App() {
                                   error={research.transportError}
                                   emptyMessage="No transport routes loaded yet."
                                   loadingLabel="Fetching transport passes..."
-                                  onRetry={() => syncResearchFromDestination(destination.id, trip.month)}
+                                  onRetry={() => void emitUserIntent('user.retry')}
                                 >
                                   <TransitTicket
                                     transport={activeTransport}
@@ -1052,7 +1004,7 @@ export default function App() {
                               error={research.experiencesError}
                               emptyMessage="No recommended experiences yet."
                               loadingLabel="Discovering local experiences..."
-                              onRetry={() => syncResearchFromDestination(destination.id, trip.month)}
+                              onRetry={() => void emitUserIntent('user.retry')}
                             >
                               <ExperienceCards
                                 experiences={activeExperiences}
@@ -1139,15 +1091,16 @@ export default function App() {
                           candidateDestinations={trip.view === 'map' ? destinationList : candidateDestinations}
                           experiences={
                             trip.view === 'journal'
-                              ? activeExperiences.filter((e) => trip.selectedExperienceIds.includes(e.id))
-                              : activeExperiences
+                              ? mapExperiences.filter((e) => trip.selectedExperienceIds.includes(e.id))
+                              : mapExperiences
                           }
                           savedExperienceIds={trip.savedExperienceIds}
                           selectedExperienceIds={trip.selectedExperienceIds}
                           activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
-                          activeTransport={activeTransport}
+                          activeTransport={activeTransport && mapState.routePoints.length > 1 && mapState.showRoute
+                            ? { ...activeTransport, originHub: trip.origin, routePoints: mapState.routePoints } : activeTransport}
                           activeStay={activeStay}
-                          showRoute={trip.view === 'journal' ? true : showRouteOnMap}
+                          showRoute={showRouteOnMap}
                           changedIds={trip.lastChange?.affectedIds ?? []}
                           dayFilter={trip.view === 'map' ? mapDayFilter : 'all'}
                           availableDays={availableMapDays}
@@ -1157,12 +1110,12 @@ export default function App() {
                           onSelectExperience={(exp: ExperienceItem, pt) => {
                             patchMap({ activeTargetId: exp.id, pointerTarget: pt ?? null });
                             if (trip.view === 'journal') {
-                              void runUiAction('highlightLocation', { targetId: exp.id }, 'user');
+                              void emitUserIntent('user.map.select', { experienceId: exp.id });
                             } else if (trip.view === 'map') {
                               handleUserMessage(`Tell me about ${exp.title}`, 'action');
                             } else {
                               handleToggleExperience(exp.id);
-                              void emitUserIntent('user.map.select', { experienceId: exp.id });
+                              void runUiAction('highlightLocation', { targetId: exp.id, durationMs: 3000 }, 'user');
                             }
                           }}
                           onHoverTarget={(id, pt) =>
@@ -1190,10 +1143,11 @@ export default function App() {
             onClose={() => patchUi({ openDrawer: null })}
             savedTrips={ui.savedTrips}
             activeTrip={trip}
+            destinationsById={destinationCatalog}
             savedExperienceIds={trip.savedExperienceIds}
             profile={preferences.profile}
             conversation={conversation.turns}
-            onLoadTrip={(loaded) => loadTrip(loaded)}
+            onLoadTrip={(loaded) => { handleInterrupt(); loadTrip(loaded); }}
             onDeleteTrip={(id) => deleteSavedTrip(id)}
             onAddSavedToTrip={(expId, destId) => {
               if (trip.destinationId !== destId) {
@@ -1203,7 +1157,7 @@ export default function App() {
               if (!trip.selectedExperienceIds.includes(expId)) {
                 handleToggleExperience(expId);
               }
-              void runUiAction('generateItineraryView', { view: 'itinerary' }, 'user');
+              handleSelectView('itinerary');
             }}
             onUpdateProfile={(patch) => updateProfile(patch)}
           />

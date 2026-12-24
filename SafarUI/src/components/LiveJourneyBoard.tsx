@@ -125,7 +125,7 @@ export function LiveJourneyBoard({
           <div className="flex items-start justify-between gap-2">
             <div>
               <span className="text-[0.75rem] font-medium text-[var(--color-ink-secondary)]">
-                {trip.month} window
+                {weather?.monthLabel || trip.month}
               </span>
               <p className="mt-1 font-meta text-[1.25rem] font-semibold leading-none text-[var(--color-ink)]">
                 {weather ? `${weather.tempLow}° to ${weather.tempHigh}°` : 'Mild'}
@@ -137,7 +137,7 @@ export function LiveJourneyBoard({
           <div className="mt-2.5 flex items-center gap-1.5 text-[0.75rem] text-[var(--color-ink-secondary)]">
             <RouteIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" aria-hidden="true" />
             <span className="truncate font-meta">
-              {trip.origin} to {destination.name} ({destination.distanceFromDelhiKm} km)
+              {trip.origin} to {destination.name} {/^(new )?delhi$/i.test(trip.origin) && '(' + destination.distanceFromDelhiKm + ' km)'}
             </span>
           </div>
           <p className="mt-1 text-[0.72rem] text-[var(--color-ink-secondary)] leading-snug">
@@ -202,15 +202,15 @@ export function LiveJourneyBoard({
       <div className="flex flex-wrap items-center gap-2 text-[0.75rem]">
         <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)]/70 px-2.5 py-1 text-[var(--color-ink-secondary)]">
           <Sun className="h-3.5 w-3.5 text-[var(--color-accent)]" aria-hidden="true" />
-          <span>Best trails 05:30 to 09:30</span>
+          <span>{destination.bestMonths.join(' · ')}</span>
         </span>
         <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)]/70 px-2.5 py-1 text-[var(--color-ink-secondary)]">
           <Utensils className="h-3.5 w-3.5 text-[var(--color-forest-text)]" aria-hidden="true" />
-          <span>{destination.id === 'rishikesh' ? 'Strictly veg town' : 'Strong local veg options'}</span>
+          <span>{trip.dietary === 'No restriction' ? destination.localFoodNote : destination.dietaryNote}</span>
         </span>
         <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)]/70 px-2.5 py-1 text-[var(--color-ink-secondary)]">
           <ShieldCheck className="h-3.5 w-3.5 text-[var(--color-ink)]" aria-hidden="true" />
-          <span>Original ID for stay & rapids</span>
+          <span>{destination.accessibilityNote}</span>
         </span>
       </div>
     </div>

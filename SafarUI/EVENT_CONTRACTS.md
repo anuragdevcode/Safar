@@ -106,3 +106,11 @@ Supported `UserIntent.type` values: `user.message`, `user.voice`, `user.trip.upd
 - Client intent frame: `{ "type": "client.intent", "intent": UserIntent, "snapshot": WorkspaceStateSnapshot }`
 - Client turn cancel frame: `{ "type": "client.cancel_turn", "sessionId": "...", "turnId": "...", "timestamp": "..." }`
 - Heartbeat ping: `{ "type": "client.ping", "ts": 1766504000000 }`
+
+## Live backend additions
+
+- Create a session first and use its assigned ID. See [integration](BACKEND_INTEGRATION.md).
+- Each intent starts a new turn. The server echoes its origin in `originIntent`. State-changing events from that turn retain the initiating revision so one stream can make several changes. A new manual edit advances the revision.
+- Optional `trip.startDate` holds the first day at the destination in YYYY-MM-DD format. `trip.customItinerary` carries any reordered stops. Research steps can include `source` and `retrievedAt`.
+- Incoming `agent.preview.resolved` carries `confirmationId`, `approved`, and a nullable sample `reference`. Approval must match the current prompt.
+- The socket responds to heartbeat frames with `server.pong`. This frame does not enter the agent dispatcher.

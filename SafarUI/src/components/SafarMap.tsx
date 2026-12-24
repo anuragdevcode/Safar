@@ -429,7 +429,7 @@ export function SafarMap({
     });
 
     return () => window.cancelAnimationFrame(rafId);
-  }, [destination?.id, showRoute, activeTransport?.id, candidateDestinations.length, experiences.length]);
+  }, [destination?.id, showRoute, activeTransport?.id, activeTransport?.routePoints, candidateDestinations.length, experiences.length]);
 
   // Pan subtly to hovered/selected stop
   useEffect(() => {

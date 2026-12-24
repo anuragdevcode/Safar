@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580">
+<defs>
+ <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#43557c"/><stop offset=".62" stop-color="#ec9b87"/><stop offset="1" stop-color="#ffc375"/></linearGradient>
+ <pattern id="windows" width="22" height="29" patternUnits="userSpaceOnUse"><path fill="#243450" d="M0 0h22v29H0z"/><path fill="#f9ba83" d="M3 6h10v3H3z"/></pattern>
+ <path id="city" d="M0 400h54v-90h46v54h30V206h88v174h38v-87h32v60h61v-86h40v58h49v-36h36v71h31v-66h39v94h56v220H0z"/>
+</defs>
+<path fill="url(#sky)" d="M0 0h1200v580H0z"/><circle cx="825" cy="225" r="144" fill="#ffe6ad"/>
+<path fill="#84718a" d="M0 375l205-65 157-137h67l125 110 266 86 380-38v239H0z"/><path fill="#eacbc9" d="M260 262l102-89h67l94 83-80-35 13 29-58-42-28 41 4-27z"/>
+<g fill="#5f536b" opacity=".92"><use href="#city" transform="translate(0 90)"/><use href="#city" transform="translate(1200 75) scale(-1 1)"/></g>
+<g stroke="#982f30" fill="none" stroke-width="9"><path d="M740 490Q822 362 825 112Q831 362 913 490M757 450L874 377 795 305 844 247 811 195M899 450L778 377 856 305 806 247 839 195"/><path stroke-width="5" d="M825 160V22"/><path stroke="#273550" stroke-width="18" d="M785 294h80M803 180h44"/></g>
+<g fill="url(#windows)"><use href="#city" transform="translate(0 116)"/><use href="#city" transform="translate(1200 145) scale(-1 1)"/></g><path fill="#152039" d="M0 489h1200v91H0z"/>
+</svg>

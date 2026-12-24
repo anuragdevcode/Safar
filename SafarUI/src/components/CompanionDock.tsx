@@ -10,6 +10,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { VoiceControls, type Controls } from './VoiceControls';
 import { VoiceCompanion } from './VoiceCompanion';
 import type { CompanionState } from '../types/trip';
 
@@ -27,6 +28,7 @@ interface CompanionDockProps {
   centered?: boolean;
   onInputChange: (val: string) => void;
   onSubmitText: (text: string) => void;
+  voice: Controls | null;
   onToggleMic: () => void;
   onInterrupt: () => void;
   onToggleTts: () => void;
@@ -36,7 +38,7 @@ interface CompanionDockProps {
 }
 
 const ACTIVE_VOICE_LABELS: Partial<Record<CompanionState, string>> = {
-  listening: 'Listening… tap the compass to finish',
+  listening: 'Listening…',
   understanding: 'Understanding your request…',
   researching: 'Researching options…',
   speaking: 'Speaking reply…',
@@ -56,6 +58,7 @@ export function CompanionDock({
   amplitude,
   targetPoint,
   liveTranscript,
+  latestReply,
   inputValue,
   ttsEnabled,
   isResearching,
@@ -64,6 +67,7 @@ export function CompanionDock({
   centered = false,
   onInputChange,
   onSubmitText,
+  voice,
   onToggleMic,
   onInterrupt,
   onToggleTts,
@@ -148,9 +152,10 @@ export function CompanionDock({
           centered ? 'mx-auto w-full max-w-[720px]' : 'w-full lg:px-7'
         }`}
       >
+        {voice && <div className="mb-2"><VoiceControls voice={voice} /></div>}
         {/* Live voice/researching status pill (only rendered when active — never duplicates idle reply) */}
         <AnimatePresence initial={false}>
-          {activeLiveBanner && (
+          {activeLiveBanner && (!voice || liveTranscript) && (
             <motion.div
               key={activeLiveBanner.slice(0, 28)}
               initial={{ opacity: 0, y: 4 }}
@@ -181,6 +186,11 @@ export function CompanionDock({
           )}
         </AnimatePresence>
 
+        {latestReply && (
+          <button type="button" onClick={onOpenTranscript} className="mb-2 line-clamp-2 text-left text-sm text-[var(--color-ink-secondary)]">
+            {latestReply}
+          </button>
+        )}
         {/* Contextual quick prompts — strictly on Explore when idle */}
         <AnimatePresence initial={false}>
           {visiblePrompts && (
@@ -220,7 +230,8 @@ export function CompanionDock({
               size="compact"
               amplitude={amplitude}
               targetPoint={targetPoint}
-              onClick={isResearching ? onInterrupt : onToggleMic}
+              ariaLabel={voice?.label ?? 'Start voice mode'}
+              onClick={onToggleMic}
             />
           </motion.div>
 
@@ -332,7 +343,7 @@ export function CompanionDock({
                       ) : (
                         <VolumeX className="h-4 w-4 text-[var(--color-ink-secondary)]" aria-hidden="true" />
                       )}
-                      Voice replies
+                      Read text replies aloud
                     </span>
                     <span className="font-eyebrow text-[0.58rem] text-[var(--color-muted)]">
                       {ttsEnabled ? 'On' : 'Off'}

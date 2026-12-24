@@ -32,7 +32,7 @@ export function getSelectedStay(trip: TripState, dest: DestinationProfile): Stay
 }
 
 export function getNights(trip: TripState, transport: TransportOption): number {
-  const baseNights = Math.max(1, trip.days - 1);
+  const baseNights = Math.max(0, trip.days - 1);
   // Overnight buses save one night stay on short trips when days >= 3
   if (transport.mode === 'bus' && trip.days >= 3 && transport.departure >= '20:00') {
     return Math.max(1, baseNights - 1);
@@ -73,8 +73,8 @@ export function computeBudget(
 
   // Exclude double-counted food walks from base daily meal allowance slightly
   const hasFoodWalk = selectedExps.some((e) => e.category === 'food');
-  const dailyFoodBase = hasFoodWalk ? 240 : 380;
-  const foodEstimatePerPerson = Math.max(350, dailyFoodBase * Math.min(trip.days, 3));
+  const dailyFoodBase = dest.dailyMeals ?? (hasFoodWalk ? 240 : 380);
+  const foodEstimatePerPerson = Math.max(350, dailyFoodBase * trip.days);
 
   const subTotal = transportPerPerson + stayPerPerson + activitiesPerPerson + foodEstimatePerPerson;
   const bufferPerPerson = Math.round((subTotal * 0.04) / 50) * 50;
@@ -91,7 +91,7 @@ export function computeBudget(
     totalPerPerson,
     groupTotal,
     deltaFromTarget,
-    isOverBudget: totalPerPerson > trip.budgetPerPerson + 50,
+    isOverBudget: totalPerPerson > trip.budgetPerPerson,
   };
 }
 
@@ -115,7 +115,7 @@ export function detectBudgetConflict(
     .sort((a, b) => a.costPerPersonRoundTrip - b.costPerPersonRoundTrip)[0];
 
   if (cheaperTransport) {
-    const save = currentTransport.costPerPersonRoundTrip - cheaperTransport.costPerPersonRoundTrip;
+    const save = breakdown.totalPerPerson - computeBudget({ ...trip, transportMode: cheaperTransport.mode }, catalog).totalPerPerson;
     alternatives.push({
       id: `alt-transport-${cheaperTransport.mode}`,
       label: `Switch to ${cheaperTransport.label}`,
@@ -130,8 +130,7 @@ export function detectBudgetConflict(
     .sort((a, b) => a.costPerPersonPerNight - b.costPerPersonPerNight)[0];
 
   if (cheaperStay) {
-    const nights = getNights(trip, currentTransport);
-    const save = (currentStay.costPerPersonPerNight - cheaperStay.costPerPersonPerNight) * nights;
+    const save = breakdown.totalPerPerson - computeBudget({ ...trip, stayStyle: cheaperStay.style }, catalog).totalPerPerson;
     alternatives.push({
       id: `alt-stay-${cheaperStay.style}`,
       label: `Stay at ${cheaperStay.name}`,
@@ -149,8 +148,10 @@ export function detectBudgetConflict(
     alternatives.push({
       id: `alt-exp-${priciestExp.id}`,
       label: `Drop ${priciestExp.title}`,
-      detail: `Replace with free ghat or forest trail walk`,
-      savingsPerPerson: priciestExp.costPerPerson,
+      detail: 'Leave the time open for an independent walk',
+      savingsPerPerson: breakdown.totalPerPerson - computeBudget({
+        ...trip, selectedExperienceIds: trip.selectedExperienceIds.filter(id => id !== priciestExp.id),
+      }, catalog).totalPerPerson,
       patch: { removeExpId: priciestExp.id },
     });
   }
@@ -168,7 +169,7 @@ export function detectBudgetConflict(
     targetPerPerson: trip.budgetPerPerson,
     shortfallPerPerson: shortfall,
     reason: `Current estimated plan sits ₹${shortfall.toLocaleString('en-IN')} per person above your ₹${trip.budgetPerPerson.toLocaleString('en-IN')} target (₹${(shortfall * trip.travellers).toLocaleString('en-IN')} over total for ${trip.travellers}).`,
-    alternatives: alternatives.slice(0, 3),
+    alternatives: alternatives.filter(a => a.savingsPerPerson > 0 || a.patch.budgetPerPerson).slice(0, 3),
   };
 }
 
@@ -245,7 +246,7 @@ export function buildItinerary(
     });
   }
 
-  const returnDay = Math.max(2, Math.min(trip.days, 3));
+  const returnDay = trip.days;
   stops.push({
     id: `stop-ret-${transport.id}`,
     day: returnDay,

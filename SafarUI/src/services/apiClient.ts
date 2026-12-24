@@ -1,4 +1,4 @@
-import type { UserIntent, WorkspaceStateSnapshot } from '../schemas/events';
+import type { TripState, UserProfile, UserIntent, WorkspaceStateSnapshot } from '../schemas/events';
 import { dispatchAgentEvent } from './eventDispatcher';
 
 export interface ApiClientConfig {
@@ -26,7 +26,7 @@ export class SafarApiClient {
 
   constructor(config: ApiClientConfig) {
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
-    this.timeoutMs = config.timeoutMs ?? 20000;
+    this.timeoutMs = config.timeoutMs ?? 50000;
     this.retries = config.retries ?? 1;
   }
 
@@ -40,6 +40,7 @@ export class SafarApiClient {
 
     try {
       const res = await fetch(`${this.baseUrl}${path}`, {
+        credentials: 'include',
         ...init,
         signal: init.signal ?? controller.signal,
         headers: {
@@ -80,7 +81,7 @@ export class SafarApiClient {
     }
   }
 
-  async createSession(snapshot: WorkspaceStateSnapshot): Promise<ApiResponse<{ sessionId: string }>> {
+  async createSession(snapshot: WorkspaceStateSnapshot): Promise<ApiResponse<{ sessionId: string; sarvam: boolean }>> {
     return this.request('/api/sessions', {
       method: 'POST',
       body: JSON.stringify({ snapshot }),
@@ -125,13 +126,31 @@ export class SafarApiClient {
     });
   }
 
+  workspace() {
+    return this.request<{ trips: TripState[]; profile: UserProfile | null }>('/api/workspace', { method: 'GET' });
+  }
+
+  saveProfile(profile: UserProfile) {
+    return this.request('/api/profile', { method: 'PUT', body: JSON.stringify(profile) });
+  }
+
+  saveTrip(trip: TripState) {
+    return this.request('/api/trips/' + encodeURIComponent(trip.id), {
+      method: 'PUT', body: JSON.stringify({ ...trip, pendingInspiration: null }),
+    });
+  }
+
+  deleteTrip(id: string) {
+    return this.request('/api/trips/' + encodeURIComponent(id), { method: 'DELETE' });
+  }
+
   async fetchHealth(): Promise<ApiResponse<{ status: string; model?: string }>> {
     return this.request('/health', { method: 'GET' });
   }
 }
 
-const configuredBase =
+export const configuredBase =
   (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
     ?.VITE_SAFAR_API_URL ?? '';
 
-export const safarApiClient = configuredBase ? new SafarApiClient({ baseUrl: configuredBase }) : null;
+export const safarApiClient = new SafarApiClient({ baseUrl: configuredBase });

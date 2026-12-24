@@ -108,6 +108,7 @@ export function JournalDocument({
   const selectedExps = destination.experiences.filter((e) =>
     trip.selectedExperienceIds.includes(e.id)
   );
+  const [calendarDate, setCalendarDate] = useState('');
   const days = Array.from(new Set(stops.map((s) => s.day))).sort((a, b) => a - b);
   const packedCount = trip.packingList.filter((i) => i.checked).length;
 
@@ -165,7 +166,7 @@ export function JournalDocument({
             <div className="text-left sm:text-right font-meta text-[0.72rem] leading-relaxed opacity-95">
               <p>{trip.origin} → {destination.name}</p>
               <p className="flex flex-wrap gap-x-3 sm:justify-end">
-                <span>{trip.month}</span>
+                <span>{trip.startDate || trip.month}</span>
                 <span>{daysPadded} days</span>
                 <span>{trip.travellers} travellers</span>
               </p>
@@ -205,9 +206,14 @@ export function JournalDocument({
               {copied ? <Check className="h-3.5 w-3.5 text-[var(--color-forest-text)]" /> : <Copy className="h-3.5 w-3.5" />}
               {copied ? 'Copied' : 'Share text'}
             </button>
+            {!trip.startDate && (
+              <label className="text-xs">Day 1 for calendar <input type="date" value={calendarDate}
+                onChange={e => setCalendarDate(e.target.value)} className="rounded-md border p-1" /></label>
+            )}
             <button
               type="button"
-              onClick={() => downloadCalendarIcs(trip, destination, stops)}
+              disabled={!trip.startDate && !calendarDate}
+              onClick={() => downloadCalendarIcs(trip, destination, stops, trip.startDate || calendarDate)}
               className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-3 text-[0.8125rem] text-[var(--color-ink)] hover:border-[var(--color-ink)]"
             >
               <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />

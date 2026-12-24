@@ -197,7 +197,6 @@ export interface SafarStoreState {
   patchMap: (patch: Partial<MapSlice>) => void;
   patchUi: (patch: Partial<UiSlice>) => void;
   patchBooking: (patch: Partial<BookingSlice>) => void;
-  confirmBookingExplicitly: () => { ok: boolean; ref?: string };
   clearConfirmation: () => void;
 
   serializeWorkspaceState: () => WorkspaceStateSnapshot;
@@ -205,6 +204,21 @@ export interface SafarStoreState {
 
 function nowTime(): string {
   return new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+}
+
+// A streamed turn can contain several synchronous registry writes. They share
+// one undo snapshot and retain the revision of the initiating user intent.
+let applyingTurn: string | undefined;
+let lastUndoTurn: string | undefined;
+export function applyServerAction<T>(turn: string, action: () => T, manual: boolean): T {
+  if (manual) lastUndoTurn = turn;
+  applyingTurn = turn;
+  try { return action(); } finally { applyingTurn = undefined; }
+}
+
+function blankWithProfile(profile: UserProfile) {
+  return { ...createBlankTrip(), origin: profile.homeCity.trim() || 'Delhi',
+    accessibility: profile.accessibility, dietary: profile.dietary };
 }
 
 const initialProfile = readStorage<UserProfile>('safar.profile.v1', DEFAULT_PROFILE);
@@ -241,7 +255,7 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
     accessibility: initialProfile.accessibility,
   },
 
-  trip: createBlankTrip(),
+  trip: blankWithProfile(initialProfile),
 
   research: {
     status: 'idle',
@@ -398,6 +412,8 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
       const next = { ...s.preferences.profile, ...patch };
       writeStorage('safar.profile.v1', next);
       return {
+        ...(s.trip.phase === 'arrival' ? { trip: { ...s.trip, origin: next.homeCity.trim() || 'Delhi',
+          dietary: next.dietary, accessibility: next.accessibility } } : {}),
         preferences: {
           ...s.preferences,
           profile: next,
@@ -423,17 +439,24 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
     set((s) => {
       const nextTrip: TripState = {
         ...s.trip,
+        ...(patch.month && patch.month !== s.trip.month ? { startDate: null } : {}),
         ...patch,
         updatedAt: 'Just now',
       };
+      const tracked = applyingTurn ? applyingTurn !== lastUndoTurn : !skipHistory;
+      if (applyingTurn) lastUndoTurn = applyingTurn;
+      const invalidates = ['destinationId', 'days', 'month', 'startDate', 'origin', 'travellers', 'transportMode',
+        'stayStyle', 'selectedExperienceIds', 'budgetPerPerson', 'dateFlexibility'].some(key => key in patch);
       const nextHistory =
-        !skipHistory && s.trip.phase !== 'arrival'
+        tracked && s.trip.phase !== 'arrival'
           ? [...s.ui.history.slice(-14), { trip: s.trip, label }]
           : s.ui.history;
 
       const syncedTurns = patch.conversation ?? s.conversation.turns;
       return {
         trip: { ...nextTrip, conversation: syncedTurns },
+        ...('destinationId' in patch || 'transportMode' in patch || 'origin' in patch
+          ? { map: { ...s.map, routePoints: [] } } : {}),
         conversation: { ...s.conversation, turns: syncedTurns },
         preferences: {
           ...s.preferences,
@@ -442,12 +465,16 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
           dietary: nextTrip.dietary,
           accessibility: nextTrip.accessibility,
         },
-        agent: { ...s.agent, stateRevision: s.agent.stateRevision + 1 },
-        ui: { ...s.ui, history: nextHistory },
+        agent: { ...s.agent, stateRevision: s.agent.stateRevision + (applyingTurn ? 0 : 1) },
+        ui: { ...s.ui, history: nextHistory, ...(invalidates ? { pendingConfirmation: null } : {}) },
+        ...(invalidates ? { booking: { status: 'idle' as const, bookingRef: null, preview: null, confirmedAt: null, error: null } } : {}),
       };
     }),
 
   loadTrip: (loaded) => {
+    if (loaded.destinationProfile) {
+      get().upsertDestination(loaded.destinationProfile);
+    }
     const dest = loaded.destinationId ? get().research.destinationsById[loaded.destinationId] : null;
     set((s) => ({
       trip: { ...loaded },
@@ -474,6 +501,7 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
       },
       map: {
         ...s.map,
+        routePoints: [],
         center: dest?.coords ?? { lat: 26.8, lng: 77.2 },
         showRoute: Boolean(dest),
         mode: dest ? 'corridor' : 'regional',
@@ -502,7 +530,9 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
 
   resetTrip: () =>
     set((s) => ({
-      trip: createBlankTrip(),
+      trip: blankWithProfile(s.preferences.profile),
+      preferences: { ...s.preferences, interests: [], comfortLevel: 'Balanced',
+        dietary: s.preferences.profile.dietary, accessibility: s.preferences.profile.accessibility },
       conversation: { turns: [], quickPrompts: [] },
       research: {
         ...s.research,
@@ -559,9 +589,13 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
     if (history.length === 0) return false;
     const last = history[history.length - 1];
     set((s) => ({
-      trip: last.trip,
-      conversation: { ...s.conversation, turns: last.trip.conversation },
-      ui: { ...s.ui, history: history.slice(0, -1) },
+      trip: { ...last.trip, conversation: s.conversation.turns },
+      preferences: { ...s.preferences, interests: last.trip.interests, comfortLevel: last.trip.comfortLevel,
+        dietary: last.trip.dietary, accessibility: last.trip.accessibility },
+      booking: { status: 'idle', bookingRef: null, preview: null, confirmedAt: null, error: null },
+      map: { ...s.map, routePoints: [], showRoute: Boolean(last.trip.destinationId) },
+      conversation: { ...s.conversation, turns: s.conversation.turns },
+      ui: { ...s.ui, pendingConfirmation: null, history: history.slice(0, -1) },
       agent: { ...s.agent, status: 'idle', stateRevision: s.agent.stateRevision + 1 },
     }));
     get().syncResearchFromDestination(last.trip.destinationId, last.trip.month);
@@ -570,10 +604,14 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
 
   saveCurrentTrip: () =>
     set((s) => {
+      const dest = s.trip.destinationId ? s.research.destinationsById[s.trip.destinationId] : null;
+      const isDynamic = Boolean(dest && !DESTINATIONS[dest.id]);
       const next: TripState = {
         ...s.trip,
         conversation: s.conversation.turns,
         researchSteps: s.research.steps,
+        pendingInspiration: null,
+        destinationProfile: isDynamic ? dest : null,
         updatedAt: 'Saved just now',
       };
       const idx = s.ui.savedTrips.findIndex((t) => t.id === next.id);
@@ -652,37 +690,6 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
   patchBooking: (patch) =>
     set((s) => ({ booking: { ...s.booking, ...patch } })),
 
-  // Explicit user-only confirmation gate — cannot be invoked directly by an unconfirmed agent event
-  confirmBookingExplicitly: () => {
-    const { booking } = get();
-    if (!booking.preview) return { ok: false };
-    const ref = `SFR-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
-    set((s) => ({
-      booking: {
-        ...s.booking,
-        status: 'confirmed',
-        confirmedAt: new Date().toISOString(),
-        bookingRef: ref,
-        error: null,
-      },
-      ui: {
-        ...s.ui,
-        pendingConfirmation:
-          s.ui.pendingConfirmation?.kind === 'booking' ||
-          s.ui.pendingConfirmation?.kind === 'payment'
-            ? null
-            : s.ui.pendingConfirmation,
-      },
-      agent: {
-        ...s.agent,
-        status: 'idle',
-        statusMessage: `Sample booking reference ${ref} recorded.`,
-        stateRevision: s.agent.stateRevision + 1,
-      },
-    }));
-    return { ok: true, ref };
-  },
-
   clearConfirmation: () =>
     set((s) => ({
       ui: { ...s.ui, pendingConfirmation: null },
@@ -714,12 +721,14 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
         candidateDestinationIds: s.trip.candidateDestinationIds,
         travellers: s.trip.travellers,
         month: s.trip.month,
+        startDate: s.trip.startDate,
         days: s.trip.days,
         dateFlexibility: s.trip.dateFlexibility,
         budgetPerPerson: s.trip.budgetPerPerson,
         transportMode: s.trip.transportMode,
         stayStyle: s.trip.stayStyle,
         selectedExperienceIds: s.trip.selectedExperienceIds,
+        customItinerary: s.trip.customItinerary,
         savedExperienceIds: s.trip.savedExperienceIds,
         dismissedExperienceIds: s.trip.dismissedExperienceIds,
       },

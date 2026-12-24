@@ -1,6 +1,6 @@
 import { AgentEventSchema, type AgentEvent } from '../schemas/events';
 import { executeUiAction } from '../actions/uiActionRegistry';
-import { useSafarStore } from '../store/useSafarStore';
+import { applyServerAction, useSafarStore } from '../store/useSafarStore';
 
 export interface DispatchResult {
   accepted: boolean;
@@ -86,6 +86,9 @@ export async function dispatchAgentEvent(rawEvent: unknown): Promise<DispatchRes
     return { accepted: false, reason: 'stale_revision', event };
   }
 
+  if (event.enforceRevision && event.turnId && event.turnId !== store.agent.activeTurnId) {
+    return { accepted: false, reason: 'superseded_turn', event };
+  }
   store.recordEventId(event.eventId);
   store.appendLog({
     direction: 'in',
@@ -114,6 +117,7 @@ export async function dispatchAgentEvent(rawEvent: unknown): Promise<DispatchRes
     }
 
     case 'agent.message.delta': {
+      if (!activeMessageBuffers.has(event.messageId)) activeMessageBuffers.clear();
       const prev = activeMessageBuffers.get(event.messageId) ?? '';
       const next = prev + event.delta;
       activeMessageBuffers.set(event.messageId, next);
@@ -150,6 +154,9 @@ export async function dispatchAgentEvent(rawEvent: unknown): Promise<DispatchRes
           ...(event.meta ? { meta: event.meta } : {}),
         });
       }
+      if (event.source === 'agent') {
+        window.dispatchEvent(new CustomEvent('safar:reply', { detail: { text: event.text, turnId: event.turnId } }));
+      }
       if (event.quickPrompts) {
         store.setQuickPrompts(event.quickPrompts);
       }
@@ -161,7 +168,8 @@ export async function dispatchAgentEvent(rawEvent: unknown): Promise<DispatchRes
     }
 
     case 'agent.action': {
-      const res = await executeUiAction(event.action, event.payload, event.source);
+      const run = () => executeUiAction(event.action, event.payload, event.source);
+      const res = await (event.enforceRevision && event.turnId ? applyServerAction(event.turnId, run, !!event.originIntent && !['user.voice', 'user.message'].includes(event.originIntent)) : run());
       if (!res.ok) {
         return { accepted: false, reason: res.error, event };
       }
@@ -177,6 +185,17 @@ export async function dispatchAgentEvent(rawEvent: unknown): Promise<DispatchRes
       return { accepted: res.ok, reason: res.error, event };
     }
 
+    case 'agent.preview.resolved': {
+      if (event.confirmationId !== store.ui.pendingConfirmation?.id || event.approved !== Boolean(event.reference)) {
+        return { accepted: false, reason: 'preview_mismatch', event };
+      }
+      store.clearConfirmation();
+      store.patchBooking(event.approved
+        ? { status: 'confirmed', bookingRef: event.reference, confirmedAt: event.timestamp, error: null }
+        : { status: 'idle', preview: null, bookingRef: null, confirmedAt: null });
+      return { accepted: true, event };
+    }
+
     case 'agent.cancelled': {
       store.cancelTurn(event.turnId, event.reason ?? 'Cancelled.');
       return { accepted: true, event };
@@ -188,6 +207,10 @@ export async function dispatchAgentEvent(rawEvent: unknown): Promise<DispatchRes
         error: event.message,
         isResearching: false,
       });
+      if (store.booking.status === 'loading' || event.code === 'preview_expired') {
+        store.clearConfirmation();
+        store.patchBooking({ status: 'error', error: event.message, preview: null });
+      }
       store.patchUi({ errorBanner: event.message });
       return { accepted: true, event };
     }

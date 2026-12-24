@@ -105,7 +105,7 @@ export function TicketsView({
           {isConfirmed ? (
             <>
               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Confirmed · {bookingRef}
+              Sample approved · {bookingRef}
             </>
           ) : (
             <>
@@ -171,12 +171,25 @@ export function TicketsView({
                       {opt.duration}
                     </td>
                     <td className="px-4 py-3 font-meta font-medium whitespace-nowrap text-[var(--color-ink)]">
-                      {formatINR(opt.costPerPersonRoundTrip)}
+                      <span>{formatINR(opt.costPerPersonRoundTrip)}</span>
+                      <span className="ml-1.5 text-[0.6875rem] font-normal text-[var(--color-muted)]">
+                        {opt.confidence === 'verified' ? 'live' : 'est.'}
+                      </span>
+                      {opt.bookingUrl && (
+                        <a
+                          href={opt.bookingUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="ml-2 text-[0.7rem] font-normal text-[var(--color-ink-secondary)] underline underline-offset-2 hover:text-[var(--color-ink)]"
+                        >
+                          Check
+                        </a>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right">
                       {selected ? (
                         <span className="inline-flex items-center gap-1 rounded-[var(--radius-full)] bg-[var(--color-ink)] px-2.5 py-1 text-[0.72rem] font-medium text-[var(--color-paper-raised)]">
-                          {isConfirmed ? 'Booked' : 'Selected'}
+                          {isConfirmed ? 'Sample approved' : 'Selected'}
                         </span>
                       ) : (
                         <button
@@ -197,6 +210,11 @@ export function TicketsView({
       </section>
 
       {/* Safety-Gated Booking Preview & Action */}
+      <div className="flex gap-4 text-sm underline">
+        <a href="https://www.irctc.co.in/nget/train-search" target="_blank" rel="noreferrer">Check trains</a>
+        <a href="https://www.redbus.in/" target="_blank" rel="noreferrer">Check buses</a>
+        <a href="https://www.google.com/travel/flights" target="_blank" rel="noreferrer">Check flights</a>
+      </div>
       <BookingPreviewPanel
         status={bookingStatus}
         preview={bookingPreview}

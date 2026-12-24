@@ -20,7 +20,7 @@ interface BookingPreviewPanelProps {
 /**
  * Safety-gated booking preview & explicit user confirmation surface.
  * No agent event can mark a booking confirmed or process payment — only
- * clicking the manual confirmation control triggers `confirmBookingExplicitly()`.
+ * the server can acknowledge a matching manual approval.
  */
 export function BookingPreviewPanel({
   status,

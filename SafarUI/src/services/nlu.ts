@@ -498,27 +498,17 @@ export function matchInspiration(input: {
   sourceType: 'image' | 'link';
   label: string;
   rawInput?: string;
-}): { destinationId: string; confidenceNote: string } {
+}): { destinationId: string; confidenceNote: string } | null {
   const combined = `${input.label} ${input.rawInput ?? ''}`.toLowerCase();
 
   for (const dest of DESTINATION_LIST) {
     if (dest.keywords.some((kw) => combined.includes(kw)) || combined.includes(dest.id)) {
       return {
         destinationId: dest.id,
-        confidenceNote: `Matched visual and place cues (${dest.visualCue.toLowerCase()}).`,
+        confidenceNote: `Possible match from the filename or link text (${dest.visualCue.toLowerCase()}).`,
       };
     }
   }
 
-  if (input.sourceType === 'image') {
-    return {
-      destinationId: 'gokarna',
-      confidenceNote: 'Sample visual match: coastal cliff ridge & calm crescent shoreline resemble Gokarna, Karnataka.',
-    };
-  }
-
-  return {
-    destinationId: 'rishikesh',
-    confidenceNote: 'Sample link match: mapped to Rishikesh foothills. Switch destination anytime if you meant elsewhere.',
-  };
+  return null;
 }

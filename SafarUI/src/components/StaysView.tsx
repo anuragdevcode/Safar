@@ -95,7 +95,7 @@ export function StaysView({
           {isConfirmed ? (
             <>
               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Confirmed · {bookingRef}
+              Sample approved · {bookingRef}
             </>
           ) : (
             <>
@@ -150,7 +150,7 @@ export function StaysView({
                         : 'bg-[var(--color-paper-raised)]/92 text-[var(--color-ink)]'
                   }`}
                 >
-                  {selected ? (isConfirmed ? 'Confirmed stay' : 'Selected suggestion') : stay.comfort}
+                  {selected ? (isConfirmed ? 'Sample approved' : 'Selected suggestion') : stay.comfort}
                 </span>
               </div>
 
@@ -168,7 +168,9 @@ export function StaysView({
                     <p className="font-meta text-[0.95rem] font-semibold text-[var(--color-ink)]">
                       {formatINR(stay.costPerPersonPerNight)}
                     </p>
-                    <p className="font-meta text-[0.6875rem] text-[var(--color-muted)]">/ night</p>
+                    <p className="font-meta text-[0.6875rem] text-[var(--color-muted)]">
+                      / night{stay.confidence === 'verified' ? ' · live' : ' · est.'}
+                    </p>
                   </div>
                 </div>
 
@@ -204,6 +206,16 @@ export function StaysView({
                     >
                       <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
+                    {stay.bookingUrl && (
+                      <a
+                        href={stay.bookingUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[0.75rem] font-medium text-[var(--color-ink-secondary)] underline underline-offset-2 hover:text-[var(--color-ink)] px-1"
+                      >
+                        Check
+                      </a>
+                    )}
                     <button
                       type="button"
                       onClick={() => onSelectStay(stay.style)}
@@ -231,6 +243,7 @@ export function StaysView({
             ? `Approved sample preview reference ${bookingRef}. No payment was charged.`
             : 'All stays shown are suggested estimates. Confirm in the booking summary before any reservation.'}
         </p>
+        <a className="text-sm underline" href={'https://www.booking.com/searchresults.html?ss=' + encodeURIComponent(destination.name)} target="_blank" rel="noreferrer">Check availability</a>
         {!isConfirmed && (
           <button
             type="button"

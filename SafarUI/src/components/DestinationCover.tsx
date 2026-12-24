@@ -22,6 +22,7 @@ const IMAGE_LABELS: Record<string, string> = {
   '/images/jaipur.jpg': 'Amber stepwell',
   '/images/kasol.jpg': 'Parvati valley',
   '/images/gokarna.jpg': 'Om Beach tide',
+  '/images/tokyo.svg': 'Tokyo skyline',
   '/images/udaipur.jpg': 'Lake Pichola',
 };
 
@@ -155,7 +156,7 @@ export function DestinationCover({
               <p className="font-meta font-medium">
                 {weather.tempLow}° to {weather.tempHigh}°C
               </p>
-              <p className="font-eyebrow text-[0.625rem] opacity-85 mt-0.5">{month}</p>
+              <p className="font-eyebrow text-[0.625rem] opacity-85 mt-0.5">{weather.monthLabel || month} · {weather.confidence === 'sample' ? 'Seasonal sample' : 'Open-Meteo'}</p>
             </div>
           )}
         </div>

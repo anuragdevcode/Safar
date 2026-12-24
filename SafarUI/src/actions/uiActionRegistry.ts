@@ -5,7 +5,7 @@ import {
   type UiActionPayloadMap,
 } from '../schemas/events';
 import { useSafarStore } from '../store/useSafarStore';
-import { buildItinerary, computeBudget, formatINR } from '../services/budget';
+import { buildItinerary, formatINR } from '../services/budget';
 
 export interface ActionExecutionResult {
   ok: boolean;
@@ -103,6 +103,12 @@ export function runUiAction<K extends UiActionName>(
 let highlightTimer: number | null = null;
 
 function bootstrapCoreActions(): void {
+  registerUiAction('undoTrip', {
+    schema: UI_ACTION_SCHEMAS.undoTrip,
+    description: 'Undo the last change to this trip.',
+    execute: () => { useSafarStore.getState().undoTrip(); },
+  });
+
   // 1. setDestination()
   registerUiAction('setDestination', {
     schema: UI_ACTION_SCHEMAS.setDestination,
@@ -235,6 +241,12 @@ function bootstrapCoreActions(): void {
     description: 'Update transport options list, loading/error state, and selected mode.',
     execute: (payload) => {
       const store = useSafarStore.getState();
+      if (payload.options && payload.options.length > 0 && store.trip.destinationId) {
+        const currentDest = store.research.destinationsById[store.trip.destinationId];
+        if (currentDest) {
+          store.upsertDestination({ ...currentDest, transportOptions: payload.options });
+        }
+      }
       store.patchResearch({
         ...(payload.options ? { transportOptions: payload.options } : {}),
         transportStatus: payload.status ?? (payload.options?.length === 0 ? 'empty' : 'success'),
@@ -264,6 +276,12 @@ function bootstrapCoreActions(): void {
     description: 'Update accommodation options, async state, and selected stay style.',
     execute: (payload) => {
       const store = useSafarStore.getState();
+      if (payload.hotels && payload.hotels.length > 0 && store.trip.destinationId) {
+        const currentDest = store.research.destinationsById[store.trip.destinationId];
+        if (currentDest) {
+          store.upsertDestination({ ...currentDest, stayOptions: payload.hotels });
+        }
+      }
       store.patchResearch({
         ...(payload.hotels ? { stayOptions: payload.hotels } : {}),
         hotelsStatus: payload.status ?? (payload.hotels?.length === 0 ? 'empty' : 'success'),
@@ -435,7 +453,7 @@ function bootstrapCoreActions(): void {
         const tmpTime = current[idx].time;
         current[idx] = { ...current[idx], day: current[swapIdx].day, time: current[swapIdx].time };
         current[swapIdx] = { ...current[swapIdx], day: tmpDay, time: tmpTime };
-        current.sort((a, b) => a.day - b.day || a.time.localeCompare(b.time));
+        [current[idx], current[swapIdx]] = [current[swapIdx], current[idx]];
         store.commitTrip({ customItinerary: current }, 'Reordered itinerary stop');
       }
     },
@@ -546,6 +564,7 @@ function bootstrapCoreActions(): void {
         },
         'Compared destination candidates'
       );
+      store.syncResearchFromDestination(null);
       store.patchMap({ mode: 'regional', showRoute: false });
     },
   });
@@ -560,72 +579,3 @@ function bootstrapCoreActions(): void {
 }
 
 bootstrapCoreActions();
-
-/** Helper to construct a real booking preview from current store state. */
-export function buildCurrentBookingPreview(): void {
-  const store = useSafarStore.getState();
-  const dest = store.trip.destinationId
-    ? store.research.destinationsById[store.trip.destinationId]
-    : null;
-  if (!dest) return;
-  const transport =
-    store.research.transportOptions.find((t) => t.mode === store.trip.transportMode) ??
-    dest.transportOptions[0];
-  const stay =
-    store.research.stayOptions.find((s) => s.style === store.trip.stayStyle) ??
-    dest.stayOptions[0];
-  const budget = computeBudget(store.trip, store.research.destinationsById);
-
-  const items = [
-    {
-      id: 'bk-transit',
-      kind: 'transport' as const,
-      label: transport.label,
-      detail: `${transport.originHub} to ${transport.destinationHub} round-trip`,
-      amountPerPerson: budget.transportPerPerson,
-      confidence: transport.confidence,
-    },
-    {
-      id: 'bk-stay',
-      kind: 'stay' as const,
-      label: stay.name,
-      detail: `${stay.area}, ${stay.comfort.toLowerCase()} stay`,
-      amountPerPerson: budget.stayPerPerson,
-      confidence: stay.confidence,
-    },
-    {
-      id: 'bk-acts',
-      kind: 'activity' as const,
-      label: `${store.trip.selectedExperienceIds.length} selected experiences`,
-      detail: 'Guided slots and entry estimates',
-      amountPerPerson: budget.activitiesPerPerson,
-      confidence: 'estimated' as const,
-    },
-    {
-      id: 'bk-food',
-      kind: 'taxes_buffer' as const,
-      label: 'Estimated meals & buffer',
-      detail: 'Local meals plus 4% contingency',
-      amountPerPerson: budget.foodEstimatePerPerson + budget.bufferPerPerson,
-      confidence: 'estimated' as const,
-    },
-  ];
-
-  void runUiAction('showBookingPreview', {
-    status: 'ready',
-    preview: {
-      id: `preview_${Date.now()}`,
-      destinationName: dest.name,
-      origin: store.trip.origin,
-      datesLabel: `${store.trip.month}, ${store.trip.days} days`,
-      travellers: store.trip.travellers,
-      items,
-      totalPerPerson: budget.totalPerPerson,
-      groupTotal: budget.groupTotal,
-      currency: 'INR',
-      confidence: 'estimated',
-      cancellationPolicy: 'Prototype preview: review real provider cancellation windows before confirming.',
-      disclaimer: 'All prices shown are sample estimates — no payment or live reservation occurs.',
-    },
-  });
-}

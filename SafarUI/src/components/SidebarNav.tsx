@@ -308,7 +308,7 @@ function SidebarContent({
                       {!active && item.showConfirmedDot && bookingConfirmed && (
                         <span
                           className="h-1.5 w-1.5 rounded-full bg-[var(--color-forest)]"
-                          title="Confirmed booking"
+                          title="Approved sample preview"
                         />
                       )}
                       {active && (

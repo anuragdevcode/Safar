@@ -228,7 +228,11 @@ export function TransitTicket({
               </span>
             )}
             <span className="rounded-[var(--radius-sm)] border border-current/25 px-2 py-0.5 font-meta text-[0.6875rem] font-medium">
-              {transport.confidence === 'sample' ? 'Sample est.' : 'Est. fare'}
+              {transport.confidence === 'verified'
+                ? 'Live price'
+                : transport.confidence === 'sample'
+                  ? 'Sample est.'
+                  : 'Est. fare'}
             </span>
           </div>
         </div>

@@ -55,7 +55,7 @@ export class SafarWsClient {
     this.socket.onmessage = (msg) => {
       try {
         const parsed: unknown = JSON.parse(String(msg.data));
-        void dispatchAgentEvent(parsed);
+        if ((parsed as { type?: string })?.type !== 'server.pong') void dispatchAgentEvent(parsed);
       } catch {
         useSafarStore.getState().appendLog({
           direction: 'error',
@@ -77,6 +77,12 @@ export class SafarWsClient {
       if (this.manuallyClosed) {
         useSafarStore.getState().patchAgent({ connectionStatus: 'disconnected' });
         return;
+      }
+      const current = useSafarStore.getState();
+      if (current.agent.isResearching || ['understanding', 'speaking'].includes(current.agent.status) || current.booking.status === 'loading') {
+        current.cancelTurn(current.agent.activeTurnId ?? undefined, 'Connection interrupted');
+        current.patchUi({ errorBanner: 'Connection interrupted. Please repeat the last request.' });
+        if (current.booking.status === 'loading') current.patchBooking({ status: 'error', error: 'Request interrupted. Retry the preview.' });
       }
       this.scheduleReconnect();
     };
@@ -152,7 +158,7 @@ export class SafarWsClient {
 
 const configuredWs =
   (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
-    ?.VITE_SAFAR_WS_URL ?? '';
+    ?.VITE_SAFAR_WS_URL ?? window.location.origin.replace(/^http/, 'ws') + '/ws/safar';
 
 export function createConfiguredWsClient(sessionId: string): SafarWsClient | null {
   return configuredWs ? new SafarWsClient({ url: configuredWs, sessionId }) : null;

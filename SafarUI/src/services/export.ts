@@ -37,30 +37,31 @@ export function formatShareSummary(
 export function downloadCalendarIcs(
   trip: TripState,
   dest: DestinationProfile,
-  stops: ItineraryStop[]
+  stops: ItineraryStop[],
+  firstDay: string,
 ): void {
-  const year = 2027;
-  const monthNames = [
-    'January', 'February', 'March', 'April', 'May', 'June',
-    'July', 'August', 'September', 'October', 'November', 'December',
-  ];
-  const monthIdx = Math.max(0, monthNames.indexOf(trip.month));
-  const pad = (n: number) => String(n).padStart(2, '0');
-
+  const [year, month, day] = firstDay.split('-').map(Number);
+  const escape = (text: string) => text.replace(/\\/g, '\\\\').replace(/[\r\n]+/g, '\\n').replace(/[,;]/g, '\\$&');
+  const stamp = (d: Date) => d.toISOString().replace(/[-:]/g, '').slice(0, 15);
+  const now = stamp(new Date()) + 'Z';
+  const transport = getSelectedTransport(trip, dest);
   const events = stops.map((stop, idx) => {
-    const dayNum = 12 + stop.day - 1;
-    const [hh, mm] = stop.time.split(':').map((v) => parseInt(v, 10) || 9);
-    const start = `${year}${pad(monthIdx + 1)}${pad(dayNum)}T${pad(hh)}${pad(mm)}00`;
-    const endHour = Math.min(23, hh + 2);
-    const end = `${year}${pad(monthIdx + 1)}${pad(dayNum)}T${pad(endHour)}${pad(mm)}00`;
+    const previousNight = stop.id.startsWith('stop-dep-') && transport.arrival < transport.departure;
+    const [hours, minutes] = stop.time.split(':').map(Number);
+    const duration = Number(stop.duration.match(/(\d+)h/)?.[1] ?? 0) * 60 +
+      Number(stop.duration.match(/(\d+)m/)?.[1] ?? 0);
+    // Floating destination-local times. UTC arithmetic handles midnight and month rollovers.
+    const start = new Date(Date.UTC(year, month - 1, day + stop.day - 1 - Number(previousNight), hours, minutes));
+    const end = new Date(start.getTime() + (duration || 60) * 60000);
     return [
       'BEGIN:VEVENT',
       `UID:safar-${trip.id}-${idx}@safar.app`,
-      `DTSTART:${start}`,
-      `DTEND:${end}`,
-      `SUMMARY:${stop.title.replace(/,/g, '\\,')}`,
-      `LOCATION:${stop.area.replace(/,/g, '\\,')}, ${dest.name}`,
-      `DESCRIPTION:${stop.note.replace(/\n/g, ' ')}`,
+      `DTSTAMP:${now}`,
+      `DTSTART:${stamp(start)}`,
+      `DTEND:${stamp(end)}`,
+      `SUMMARY:${escape(stop.title)}`,
+      `LOCATION:${escape(stop.area + ', ' + dest.name)}`,
+      `DESCRIPTION:${escape(stop.note)}`,
       'END:VEVENT',
     ].join('\r\n');
   });

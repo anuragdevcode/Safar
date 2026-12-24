@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { X, ArrowRight, Bookmark, Trash2, Mic, Volume2 } from 'lucide-react';
 import { DESTINATIONS } from '../data/destinations';
-import type { ConversationTurn, TripState, UserProfile } from '../types/trip';
+import type { ConversationTurn, DestinationProfile, TripState, UserProfile } from '../types/trip';
 import { formatINR } from '../services/budget';
 
 export type DrawerKind = 'trips' | 'saved' | 'profile' | 'transcript' | null;
@@ -11,6 +11,7 @@ interface DrawerSheetProps {
   onClose: () => void;
   savedTrips: TripState[];
   activeTrip: TripState;
+  destinationsById?: Record<string, DestinationProfile>;
   savedExperienceIds: string[];
   profile: UserProfile;
   conversation: ConversationTurn[];
@@ -25,6 +26,7 @@ export function DrawerSheet({
   onClose,
   savedTrips,
   activeTrip,
+  destinationsById = DESTINATIONS,
   savedExperienceIds,
   profile,
   conversation,
@@ -33,7 +35,7 @@ export function DrawerSheet({
   onAddSavedToTrip,
   onUpdateProfile,
 }: DrawerSheetProps) {
-  const allSavedExps = Object.values(DESTINATIONS).flatMap((d) =>
+  const allSavedExps = Object.values(destinationsById).flatMap((d) =>
     d.experiences
       .filter((e) => savedExperienceIds.includes(e.id))
       .map((exp) => ({ exp, dest: d }))
@@ -100,7 +102,7 @@ export function DrawerSheet({
                     </p>
                   ) : (
                     savedTrips.map((t) => {
-                      const dest = t.destinationId ? DESTINATIONS[t.destinationId] : null;
+                      const dest = t.destinationProfile ?? (t.destinationId ? destinationsById[t.destinationId] : null);
                       return (
                         <div
                           key={t.id}
@@ -216,7 +218,7 @@ export function DrawerSheet({
                     </label>
                     <input
                       type="text"
-                      value={profile.name}
+                      value={profile.name} maxLength={100}
                       onChange={(e) => onUpdateProfile({ name: e.target.value })}
                       className="h-9 w-full rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] px-3 text-[0.875rem]"
                     />
@@ -227,7 +229,7 @@ export function DrawerSheet({
                     </label>
                     <input
                       type="text"
-                      value={profile.homeCity}
+                      value={profile.homeCity} maxLength={100}
                       onChange={(e) => onUpdateProfile({ homeCity: e.target.value })}
                       className="h-9 w-full rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] px-3 text-[0.875rem]"
                     />
@@ -238,7 +240,7 @@ export function DrawerSheet({
                     </label>
                     <input
                       type="text"
-                      value={profile.dietary}
+                      value={profile.dietary} maxLength={100}
                       onChange={(e) => onUpdateProfile({ dietary: e.target.value })}
                       className="h-9 w-full rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] px-3 text-[0.875rem]"
                     />
@@ -267,7 +269,7 @@ export function DrawerSheet({
                     <label className="flex cursor-pointer items-center justify-between gap-3 text-[0.875rem]">
                       <span className="inline-flex items-center gap-2">
                         <Volume2 className="h-4 w-4 text-[var(--color-ink-secondary)]" aria-hidden="true" />
-                        Speak Safar replies aloud
+                        Read text chat replies aloud
                       </span>
                       <input
                         type="checkbox"
@@ -277,7 +279,7 @@ export function DrawerSheet({
                       />
                     </label>
                     <p className="rounded-[var(--radius-md)] bg-[var(--color-surface)] p-3 text-[0.75rem] text-[var(--color-ink-secondary)] leading-relaxed">
-                      Prototype mode runs browser Web Speech API locally with a Sarvam AI adapter ready for Saarika STT and Bulbul TTS. Prices shown are sample estimates rather than live inventory.
+                      When Sarvam is configured, your voice and trip request are sent to Sarvam for processing. Otherwise, speech uses your browser’s provider. Prices are sample estimates.
                     </p>
                   </div>
                 </div>
@@ -297,7 +299,6 @@ export function DrawerSheet({
                             {turn.role === 'user' ? 'You' : 'Safar'}
                           </span>
                           <span className="flex items-center gap-2 font-meta">
-                            {/* [TEMP LOCAL LLM TEST] Displays local model tag + latency when reply comes from llama.py */}
                             {turn.meta && (
                               <span className="rounded-[var(--radius-sm)] bg-[var(--color-accent-soft)] px-1.5 py-0.5 text-[0.6875rem] text-[var(--color-ink)]">
                                 {turn.meta}

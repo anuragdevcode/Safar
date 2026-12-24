@@ -59,7 +59,9 @@ export function ItineraryPanel({
   onCompleteJournal,
 }: ItineraryPanelProps) {
   const isConfirmed = bookingStatus === 'confirmed';
-  const days = Array.from(new Set(stops.map((s) => s.day))).sort((a, b) => a - b);
+  const days = Array.from({ length: trip.days }, (_, i) => i + 1);
+  const unscheduled = destination.experiences.filter(e => trip.selectedExperienceIds.includes(e.id) &&
+    !stops.some(stop => stop.experienceId === e.id));
   const nights = getNights(trip, transport);
   const changedSet = new Set(trip.lastChange?.affectedIds ?? []);
   const savesNight = transport.mode === 'bus' && trip.days >= 3 && transport.departure >= '20:00';
@@ -81,7 +83,7 @@ export function ItineraryPanel({
               {isConfirmed ? (
                 <>
                   <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                  Confirmed · {bookingRef}
+                  Sample approved · {bookingRef}
                 </>
               ) : (
                 <>
@@ -143,7 +145,7 @@ export function ItineraryPanel({
                     : 'bg-[var(--color-surface)] text-[var(--color-muted)]'
                 }`}
               >
-                {isConfirmed ? 'Booked' : 'Suggested'}
+                {isConfirmed ? 'Sample approved' : 'Suggested'}
               </span>
             </div>
             <p className="text-[0.8125rem] text-[var(--color-ink-secondary)]">{stay.summary}</p>
@@ -175,6 +177,11 @@ export function ItineraryPanel({
         </div>
       </div>
 
+      {unscheduled.length > 0 && (
+        <p className="rounded-md bg-[var(--color-surface)] p-3 text-sm" role="status">
+          Still in the budget, outside available hours · {unscheduled.map(e => e.title).join(', ')}. Add a day or remove a stop.
+        </p>
+      )}
       {/* Day-by-day timeline */}
       <div className="space-y-5">
         {days.map((day) => {
@@ -191,6 +198,7 @@ export function ItineraryPanel({
               </div>
 
               <div className="relative pl-5 space-y-2.5 before:absolute before:left-[7px] before:top-2 before:bottom-2 before:w-px before:bg-[var(--color-border-strong)]">
+                {!dayStops.length && <p className="text-sm text-[var(--color-muted)]">Free day</p>}
                 {dayStops.map((stop, idx) => {
                   const isHighlighted = activeTargetId === stop.experienceId || activeTargetId === stop.id;
                   const isChanged = Boolean(stop.changedTag) || (stop.experienceId && changedSet.has(stop.experienceId));
@@ -236,7 +244,7 @@ export function ItineraryPanel({
                                     : 'bg-[var(--color-surface)] text-[var(--color-muted)]'
                                 }`}
                               >
-                                {isConfirmed ? 'Confirmed' : 'Suggested'}
+                                {isConfirmed ? 'Sample approved' : 'Suggested'}
                               </span>
                             ) : (
                               <span className="rounded-[var(--radius-full)] bg-[var(--color-surface)] px-1.5 py-0.5 font-eyebrow text-[0.55rem] text-[var(--color-muted)]">
