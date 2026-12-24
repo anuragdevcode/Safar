@@ -1,0 +1,348 @@
+"""Unit and integration tests for the integrated dual-brain voice harness."""
+
+import asyncio
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from safar.main import app
+from safar.voice_harness import (
+    SentenceChunker,
+    VoiceHarnessSession,
+    decode_pcm_frame,
+    encode_pcm_frame,
+    mock_route_utterance,
+    reset_phrase_cache,
+    route_utterance,
+    split_and_encode_pcm_frames,
+    warm_delegation_ack_cache,
+)
+from safar.voice_harness.tts import PcmFrame
+
+
+@pytest.fixture(autouse=True)
+def _force_voice_mock(monkeypatch):
+    monkeypatch.setenv("VOICE_MOCK_MODE", "true")
+    monkeypatch.setenv("SAFAR_LIVE_RESEARCH", "false")
+    reset_phrase_cache()
+    yield
+    reset_phrase_cache()
+
+
+def test_sentence_chunker_early_first_clause_and_decimals():
+    chunker = SentenceChunker(clause_word_threshold=12, first_clause_word_threshold=5)
+    emitted = []
+    for delta in [
+        "Sounds great, ",
+        "Rishikesh is lovely ",
+        "in March at 24.5 ",
+        "degrees! ",
+        "Enjoy the river.",
+    ]:
+        emitted.extend(chunker.push(delta))
+    emitted.extend(chunker.flush())
+    assert emitted == [
+        "Sounds great,",
+        "Rishikesh is lovely in March at 24.5 degrees!",
+        "Enjoy the river.",
+    ]
+
+
+def test_sentence_chunker_splits_first_clause_early():
+    chunker = SentenceChunker(clause_word_threshold=12, first_clause_word_threshold=5)
+    first = chunker.push("Sure thing I can help, ")
+    first.extend(chunker.push("and we can book trains later."))
+    assert first == ["Sure thing I can help,", "and we can book trains later."]
+
+
+def test_pcm_codec_alignment_and_frame_splitting():
+    payload = bytes(range(256)) * 600  # 153,600 bytes (> 60,000 chunk cap)
+    frames = split_and_encode_pcm_frames(7, 2, 22_050, payload, max_payload_bytes=60_000)
+    assert len(frames) == 3
+    reconstructed = bytearray()
+    for pkt in frames:
+        assert len(pkt) <= 60_012
+        decoded = decode_pcm_frame(pkt)
+        assert decoded is not None
+        turn_id, seq, rate, pcm = decoded
+        assert (turn_id, seq, rate) == (7, 2, 22_050)
+        assert len(pcm) % 2 == 0
+        reconstructed.extend(pcm)
+    assert bytes(reconstructed) == payload
+
+    tiny = encode_pcm_frame(1, 0, 16_000, b"\x01\x02\x03\x04")
+    assert decode_pcm_frame(tiny) == (1, 0, 16_000, b"\x01\x02\x03\x04")
+
+
+def test_mock_router_decisions():
+    assert mock_route_utterance("uh...")["decision"] == "CONTINUE_LISTENING"
+    assert mock_route_utterance("hmm")["decision"] == "CONTINUE_LISTENING"
+    assert mock_route_utterance("hello there how are you")["decision"] == "QUICK_REPLY"
+    assert mock_route_utterance("Plan a 3-day trip to Rishikesh")["decision"] == (
+        "DELEGATE_DEEP_WORK"
+    )
+    assert mock_route_utterance("Switch to bus please")["decision"] == "DELEGATE_DEEP_WORK"
+
+
+def test_live_router_overrides_low_confidence_hold_and_questions(monkeypatch):
+    monkeypatch.setenv("VOICE_MOCK_MODE", "false")
+    monkeypatch.setenv("SAFAR_ENABLE_SARVAM", "true")
+    monkeypatch.setenv("SARVAM_API_KEY", "test-key")
+
+    class FakeResp:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeHttp:
+        def __init__(self, choice, probs):
+            self._payload = {"answers": {"gate": {"choice": choice, "probabilities": probs}}}
+
+        async def post(self, *args, **kwargs):
+            return FakeResp(self._payload)
+
+    res = asyncio.run(
+        route_utterance(
+            "uh, can you continue?",
+            "",
+            FakeHttp(
+                "CONTINUE_LISTENING",
+                {"CONTINUE_LISTENING": 0.69, "QUICK_REPLY": 0.25, "DELEGATE_DEEP_WORK": 0.06},
+            ),
+        )
+    )
+    assert res["decision"] == "QUICK_REPLY"
+
+    promoted = asyncio.run(
+        route_utterance(
+            "Plan a trip to Jaipur",
+            "",
+            FakeHttp(
+                "QUICK_REPLY",
+                {"CONTINUE_LISTENING": 0.02, "QUICK_REPLY": 0.88, "DELEGATE_DEEP_WORK": 0.10},
+            ),
+        )
+    )
+    assert promoted["decision"] == "DELEGATE_DEEP_WORK"
+
+
+def test_session_delegates_to_agent_with_cached_ack_and_idle_injection():
+    async def run():
+        await warm_delegation_ack_cache()
+        events: list[dict] = []
+        audio: list[bytes] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(frame):
+            audio.append(frame)
+
+        async def fake_runner(job_id, prompt, emit):
+            await emit(
+                {
+                    "eventId": f"ev_{job_id}",
+                    "sessionId": "sess_test",
+                    "turnId": f"vt_{job_id}",
+                    "timestamp": "2026-12-24T00:00:00Z",
+                    "type": "agent.status",
+                    "source": "agent",
+                    "status": "idle",
+                }
+            )
+            return "Rishikesh is set for 3 days with rafting and camp stays."
+
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            session_id="sess_test",
+            deep_runner=fake_runner,
+        )
+        await session.init()
+        await session.handle_client_message(
+            {"type": "text_input", "text": "Plan a 3-day trip to Rishikesh"}
+        )
+
+        # Wait for cached ack + background job completion.
+        for _ in range(30):
+            if any(
+                e.get("type") == "job_update" and e["job"]["status"] == "completed" for e in events
+            ):
+                break
+            await asyncio.sleep(0.03)
+
+        assert any(
+            e.get("type") == "assistant_start" and e.get("mode") == "delegation_ack" for e in events
+        )
+        assert any(e.get("type") == "agent_event" for e in events)
+        ack_done = next(e for e in events if e.get("type") == "assistant_complete")
+        assert ack_done["waterfall"]["phraseCacheHit"] is True
+
+        # Signal playback completion so idle-turn job announcement fires without overlap.
+        await session.handle_client_message({"type": "playback_idle", "turnId": ack_done["turnId"]})
+        for _ in range(40):
+            if any(
+                e.get("type") == "assistant_start" and e.get("mode") == "job_announcement"
+                for e in events
+            ):
+                break
+            await asyncio.sleep(0.03)
+        await asyncio.sleep(0.15)
+        assert any(
+            e.get("type") == "assistant_start" and e.get("mode") == "job_announcement"
+            for e in events
+        )
+        assert audio
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_session_echo_filter_and_backchannel_tone():
+    async def run():
+        events: list[dict] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        async def fake_bc(_text, _http):
+            return ("Oh nice, keep going!", "excited")
+
+        async def fake_bc_tts(_text, _tone):
+            yield PcmFrame(pcm=b"\x00\x00" * 100, sample_rate=22_050)
+
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            backchannel_fn=fake_bc,
+            backchannel_tts_fn=fake_bc_tts,
+        )
+        await session.init()
+        session._record_assistant_spoken("I'm doing well thanks how can I help you today")
+        assert session.is_lexical_echo("doing well thanks how can I help")
+        await session.handle_final_utterance("doing well thanks how can I help")
+        assert any(
+            e.get("type") == "echo_suppressed" and e.get("source") == "transcript" for e in events
+        )
+
+        # Bare ASR onset during speaker playback must not abort the active turn.
+        session._state = "SPEAKING"
+        await session._handle_vad("speech_start", "asr")
+        assert any(e.get("type") == "echo_suppressed" and e.get("source") == "asr" for e in events)
+
+        # Dynamic tone-matched backchannel fires cleanly on CONTINUE_LISTENING.
+        session._state = "IDLE"
+        session._active_turn_task = None
+        session._awaiting_playback_turn = None
+        await session.handle_final_utterance(
+            "We are really excited about visiting Goa and...",
+            simulate_incomplete=True,
+        )
+        for _ in range(20):
+            if any(
+                e.get("type") == "assistant_start" and e.get("mode") == "backchannel"
+                for e in events
+            ):
+                break
+            await asyncio.sleep(0.02)
+        bc = next(
+            e
+            for e in events
+            if e.get("type") == "assistant_start" and e.get("mode") == "backchannel"
+        )
+        assert bc["tone"] == "excited"
+        assert bc["turnId"] >= 100_000
+
+        # Switching to headphones mode bypasses lexical echo suppression.
+        await session.handle_client_message({"type": "set_audio_mode", "mode": "headphones"})
+        assert session.is_lexical_echo("doing well thanks how can I help") is False
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_barge_in_truncates_heard_context():
+    async def run():
+        events: list[dict] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        session = VoiceHarnessSession(send_json, send_binary)
+        await session.init()
+        session._active_turn_id = 3
+        session._active_turn_sentences = ["First sentence.", "Second sentence.", "Third sentence."]
+        session._active_turn_played_seq = 0
+        session._awaiting_playback_turn = 3
+
+        await session.trigger_barge_in("User spoke")
+        assert session._history[-1] == {
+            "role": "assistant",
+            "content": "First sentence. [interrupted]",
+        }
+        assert any(e.get("type") == "barge_in" and e.get("abortedTurnId") == 3 for e in events)
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_ws_voice_requires_cookie_and_runs_end_to_end(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path}/voice.sqlite")
+    monkeypatch.delenv("SAFAR_ENABLE_SARVAM", raising=False)
+    with TestClient(app) as client:
+        # Unauthenticated WS must be rejected.
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect("/ws/voice?sessionId=sess_missing"):
+                pass
+        assert exc_info.value.code == 1008
+
+        # Create authenticated session and connect to /ws/voice.
+        created = client.post(
+            "/api/sessions",
+            json={
+                "snapshot": {
+                    "sessionId": "pending",
+                    "stateRevision": 1,
+                    "trip": {"id": "voice-trip"},
+                }
+            },
+        )
+        assert created.status_code == 200
+        sid = created.json()["sessionId"]
+
+        with client.websocket_connect(f"/ws/voice?sessionId={sid}") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "ready"
+            assert ready["sessionId"] == sid
+
+            ws.send_text(json.dumps({"type": "ping", "ts": 42}))
+            assert ws.receive_json() == {"type": "pong", "ts": 42}
+
+            ws.send_text(json.dumps({"type": "text_input", "text": "hello"}))
+            seen_complete = False
+            seen_binary = False
+            for _ in range(80):
+                pkt = ws.receive()
+                if pkt.get("bytes") is not None:
+                    decoded = decode_pcm_frame(pkt["bytes"])
+                    assert decoded is not None
+                    seen_binary = True
+                elif pkt.get("text"):
+                    data = json.loads(pkt["text"])
+                    if data.get("type") == "assistant_complete":
+                        seen_complete = True
+                        break
+            assert seen_complete
+            assert seen_binary
