@@ -12,6 +12,7 @@ export default defineConfig({
       '/api': backend,
       '/health': backend,
       '/ws/safar': { target: backend, ws: true },
+      '/ws/voice': { target: backend, ws: true },
     },
   },
 });

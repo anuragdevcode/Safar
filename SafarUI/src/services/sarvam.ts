@@ -4,149 +4,19 @@ let remote = false;
 let sessionId = '';
 export function configureSpeech(enabled: boolean, session: string) { remote = enabled; sessionId = session; }
 
-export function hasRemoteSpeech() { return remote; }
 export type Language = 'en-IN' | 'hi-IN';
-
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
-}
-
-interface SpeechRecognitionResultLike {
-  isFinal: boolean;
-  0: SpeechRecognitionAlternativeLike;
-}
-
-interface SpeechRecognitionEventLike {
-  resultIndex: number;
-  results: ArrayLike<SpeechRecognitionResultLike>;
-}
-
-interface SpeechRecognitionLike {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  maxAlternatives: number;
-  onresult: ((e: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((e: { error: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-function getSpeechCtor(): SpeechRecognitionCtor | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  };
-  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
-}
 
 function getSynth(): SpeechSynthesis | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
   return window.speechSynthesis;
 }
 
-export function hasBrowserRecognition() {
-  return Boolean(getSpeechCtor());
-}
-
 export function isVoiceRecognitionSupported() {
   return Boolean(
-    getSpeechCtor() ||
-      (typeof AudioWorkletNode !== 'undefined' &&
-        typeof navigator !== 'undefined' &&
-        navigator.mediaDevices)
+    typeof AudioWorkletNode !== 'undefined' &&
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices?.getUserMedia,
   );
-}
-
-let speechPrimed = false;
-// Call during the click/tap that starts voice mode so the browser unlocks synthesis.
-export function primeSpeech() {
-  const synth = getSynth();
-  if (!synth) return;
-  try {
-    synth.getVoices();
-    if (speechPrimed) return;
-    speechPrimed = true;
-    if (typeof SpeechSynthesisUtterance === 'undefined') return;
-    const utterance = new SpeechSynthesisUtterance(' ');
-    utterance.volume = 0;
-    synth.speak(utterance);
-  } catch {
-    // Synthesis is best-effort; the reply remains available as text.
-  }
-}
-
-// Browser-only fallback. Pause recognition during synthesis to avoid a feedback loop.
-export function browserListen(language: Language, interim: (value: string) => void,
-  final: (value: string) => void, fail: (message: string) => void) {
-  const Ctor = getSpeechCtor();
-  if (!Ctor) throw new Error('unsupported');
-  const recognition = new Ctor();
-  let stopped = false;
-  let settled = false;
-  let timer = 0;
-  let words = '';
-  const stop = () => {
-    stopped = true;
-    window.clearTimeout(timer);
-    try {
-      recognition.abort();
-    } catch {
-      // Already ended.
-    }
-  };
-  const finish = () => {
-    if (stopped || settled) return;
-    settled = true;
-    stop();
-    final(words.trim());
-  };
-  recognition.lang = language;
-  recognition.continuous = true;
-  recognition.interimResults = true;
-  recognition.maxAlternatives = 1;
-  recognition.onresult = event => {
-    if (stopped || settled) return;
-    words = Array.from(event.results, r => r[0].transcript).join(' ').trim();
-    interim(words);
-    window.clearTimeout(timer);
-    timer = window.setTimeout(finish, 1400);
-  };
-  recognition.onerror = event => {
-    if (stopped || settled) return;
-    if (event.error === 'no-speech' || event.error === 'aborted') return;
-    stop();
-    fail(
-      event.error.endsWith('not-allowed') || event.error === 'service-not-allowed'
-        ? 'Allow microphone access in your browser to start voice mode.'
-        : event.error === 'audio-capture'
-          ? 'No microphone was found. Connect one and start voice again.'
-          : 'Browser voice recognition stopped. Check your connection or use text.'
-    );
-  };
-  recognition.onend = finish;
-  try {
-    recognition.start();
-  } catch {
-    stop();
-    fail('Browser voice recognition could not start. Try again.');
-  }
-  return stop;
-}
-
-export async function transcribe(audio: Blob, signal: AbortSignal): Promise<string> {
-  const response = await fetch(configuredBase + '/api/voice/transcribe', {
-    method: 'POST', credentials: 'include', headers: { 'X-Safar-Session': sessionId },
-    body: audio, signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
-  });
-  if (!response.ok) throw new Error('transcription failed');
-  const { text } = await response.json();
-  return text.trim();
 }
 
 export function stopAllSpeech() {

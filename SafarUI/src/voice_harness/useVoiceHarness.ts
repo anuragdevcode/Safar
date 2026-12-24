@@ -1,0 +1,436 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { dispatchAgentEvent } from '../services/eventDispatcher';
+import { initRealtimeTransport } from '../services/intentRouter';
+import { useSafarStore } from '../store/useSafarStore';
+import type { CompanionState } from '../types/trip';
+import { AudioPlayer } from './AudioPlayer';
+import { MicStreamer } from './MicStreamer';
+import type {
+  AudioOutputMode,
+  BackchannelTone,
+  ServerMessage,
+  VoicePhase,
+  VoiceState,
+} from './protocol';
+
+const getStore = useSafarStore.getState;
+
+function resolveVoiceWsUrl(sessionId: string): string {
+  const configured = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
+    ?.VITE_SAFAR_WS_URL;
+  const base = configured
+    ? configured.replace(/\/ws\/safar\/?$/, '/ws/voice')
+    : `${window.location.origin.replace(/^http/, 'ws')}/ws/voice`;
+  return `${base}${base.includes('?') ? '&' : '?'}sessionId=${encodeURIComponent(sessionId)}`;
+}
+
+function nowLabel(): string {
+  return new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+}
+
+export interface VoiceHarnessControls extends VoiceState {
+  label: string;
+  end: () => void;
+  mute: () => void;
+  setAudioMode: (mode: AudioOutputMode) => void;
+  interrupt: () => void;
+}
+
+/**
+ * Primary hands-free voice harness hook wired to FastAPI `/ws/voice`.
+ * Connects microphone capture (32 ms 16 kHz PCM + adaptive echo rejection),
+ * gapless Int16 PCM playback, dynamic tone-matched backchannels, and live
+ * `agent_event` dispatching into Safar's Zustand store & UI action registry.
+ */
+export function useVoiceHarness() {
+  const wsRef = useRef<WebSocket | null>(null);
+  const micRef = useRef<MicStreamer | null>(null);
+  const playerRef = useRef<AudioPlayer | null>(null);
+  const toneTimerRef = useRef<number | null>(null);
+  const echoTimerRef = useRef<number | null>(null);
+  const syncUnsubRef = useRef<(() => void) | null>(null);
+  const activeRef = useRef(false);
+  const turnModesRef = useRef<Map<number, string>>(new Map());
+  const voiceTurnIdsRef = useRef<Map<number, string>>(new Map());
+  const audioModeRef = useRef<AudioOutputMode>('speakers');
+  const mutedRef = useRef(false);
+
+  const [voice, setVoice] = useState<VoiceState | null>(null);
+
+  const clearTimers = () => {
+    if (toneTimerRef.current) window.clearTimeout(toneTimerRef.current);
+    if (echoTimerRef.current) window.clearTimeout(echoTimerRef.current);
+    toneTimerRef.current = null;
+    echoTimerRef.current = null;
+  };
+
+  const sendJson = useCallback((payload: Record<string, unknown>) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const syncSnapshot = useCallback(() => {
+    sendJson({ type: 'sync_snapshot', snapshot: getStore().serializeWorkspaceState() });
+  }, [sendJson]);
+
+  const stop = useCallback(() => {
+    activeRef.current = false;
+    clearTimers();
+    syncUnsubRef.current?.();
+    syncUnsubRef.current = null;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'stop_listening' }));
+    }
+    micRef.current?.stop();
+    micRef.current = null;
+    playerRef.current?.dispose();
+    playerRef.current = null;
+    wsRef.current?.close();
+    wsRef.current = null;
+    turnModesRef.current.clear();
+    voiceTurnIdsRef.current.clear();
+    mutedRef.current = false;
+    setVoice(null);
+    getStore().patchAgent({ amplitude: 0, liveTranscript: '' });
+  }, []);
+
+  const interrupt = useCallback(() => {
+    if (!activeRef.current) return;
+    playerRef.current?.flush();
+    sendJson({ type: 'barge_in_request', reason: 'User tapped compass to interrupt' });
+    setVoice((prev) => (prev ? { ...prev, phase: 'listening' } : prev));
+  }, [sendJson]);
+
+  const mute = useCallback(() => {
+    if (!activeRef.current) return;
+    const next = !mutedRef.current;
+    mutedRef.current = next;
+    micRef.current?.setMuted(next);
+    setVoice((prev) => (prev ? { ...prev, muted: next } : prev));
+  }, []);
+
+  const setAudioMode = useCallback(
+    (mode: AudioOutputMode) => {
+      audioModeRef.current = mode;
+      micRef.current?.setAudioMode(mode);
+      sendJson({ type: 'set_audio_mode', mode });
+      setVoice((prev) => (prev ? { ...prev, audioMode: mode } : prev));
+    },
+    [sendJson],
+  );
+
+  const handleServerMessage = useCallback(
+    (msg: ServerMessage) => {
+      const store = getStore();
+      switch (msg.type) {
+        case 'ready':
+          syncSnapshot();
+          setVoice((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  phase: 'listening',
+                  activeJobs: msg.telemetry.activeJobCount,
+                }
+              : prev,
+          );
+          break;
+
+        case 'state_change': {
+          const phase: VoicePhase =
+            msg.state === 'SPEAKING'
+              ? 'speaking'
+              : msg.state === 'THINKING'
+                ? 'thinking'
+                : msg.state === 'LISTENING'
+                  ? 'capturing'
+                  : 'listening';
+          setVoice((prev) => (prev ? { ...prev, phase } : prev));
+          break;
+        }
+
+        case 'transcript':
+          store.patchAgent({ liveTranscript: msg.isFinal ? '' : msg.text });
+          if (msg.isFinal && msg.text.trim()) {
+            store.appendTurn({
+              id: `vu_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+              role: 'user',
+              text: msg.text.trim(),
+              timestamp: nowLabel(),
+              source: 'voice',
+            });
+          }
+          break;
+
+        case 'echo_suppressed':
+          setVoice((prev) => (prev ? { ...prev, echoBlocked: true } : prev));
+          if (echoTimerRef.current) window.clearTimeout(echoTimerRef.current);
+          echoTimerRef.current = window.setTimeout(() => {
+            setVoice((prev) => (prev ? { ...prev, echoBlocked: false } : prev));
+          }, 1100);
+          break;
+
+        case 'assistant_start':
+          turnModesRef.current.set(msg.turnId, msg.mode);
+          if (msg.mode === 'backchannel' && msg.tone) {
+            setVoice((prev) =>
+              prev ? { ...prev, backchannelTone: msg.tone as BackchannelTone } : prev,
+            );
+            if (toneTimerRef.current) window.clearTimeout(toneTimerRef.current);
+            toneTimerRef.current = window.setTimeout(() => {
+              setVoice((prev) => (prev ? { ...prev, backchannelTone: null } : prev));
+            }, 2200);
+          } else {
+            const uiId = `va_${msg.turnId}_${Date.now().toString(36)}`;
+            voiceTurnIdsRef.current.set(msg.turnId, uiId);
+            store.appendTurn({
+              id: uiId,
+              role: 'safar',
+              text: '',
+              timestamp: nowLabel(),
+              meta:
+                msg.mode === 'delegation_ack'
+                  ? 'Safar Voice · Updating trip'
+                  : msg.mode === 'job_announcement'
+                    ? 'Safar Voice · Trip update'
+                    : 'Safar Voice',
+            });
+          }
+          break;
+
+        case 'llm_delta': {
+          if (turnModesRef.current.get(msg.turnId) === 'backchannel') return;
+          const uiId = voiceTurnIdsRef.current.get(msg.turnId);
+          if (uiId) store.updateTurn(uiId, { text: msg.text });
+          break;
+        }
+
+        case 'assistant_complete': {
+          const mode = turnModesRef.current.get(msg.turnId);
+          turnModesRef.current.delete(msg.turnId);
+          if (mode === 'backchannel') return;
+          const uiId = voiceTurnIdsRef.current.get(msg.turnId);
+          voiceTurnIdsRef.current.delete(msg.turnId);
+          if (uiId) store.updateTurn(uiId, { text: msg.text });
+          break;
+        }
+
+        case 'barge_in':
+          playerRef.current?.flush(msg.abortedTurnId > 0 ? msg.abortedTurnId : undefined);
+          setVoice((prev) => (prev ? { ...prev, phase: 'listening' } : prev));
+          break;
+
+        case 'job_update':
+          setVoice((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeJobs:
+                    msg.job.status === 'queued' || msg.job.status === 'running'
+                      ? Math.max(prev.activeJobs, 1)
+                      : Math.max(0, prev.activeJobs - 1),
+                }
+              : prev,
+          );
+          break;
+
+        case 'agent_event': {
+          // Real Safar Agent events execute live on the canvas while the voice loop stays open.
+          // Use source='ws' (valid Zod enum) so dispatchAgentEvent does not trigger legacy speakReply.
+          const evt = { ...msg.event, enforceRevision: false, source: 'ws' };
+          void dispatchAgentEvent(evt);
+          break;
+        }
+
+        case 'telemetry':
+          setVoice((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeJobs: msg.telemetry.activeJobCount,
+                  audioMode: msg.telemetry.audioMode,
+                }
+              : prev,
+          );
+          break;
+
+        case 'error':
+          store.patchUi({ errorBanner: msg.message });
+          break;
+
+        default:
+          break;
+      }
+    },
+    [syncSnapshot],
+  );
+
+  const start = useCallback(async () => {
+    if (activeRef.current) return;
+    activeRef.current = true;
+    mutedRef.current = false;
+
+    const store = getStore();
+    store.patchUi({ errorBanner: null });
+    store.patchAgent({ liveTranscript: '', error: null });
+    setVoice({
+      phase: 'connecting',
+      muted: false,
+      audioMode: audioModeRef.current,
+      backchannelTone: null,
+      echoBlocked: false,
+      activeJobs: 0,
+    });
+
+    const player = new AudioPlayer({
+      onPlaybackProgress: (turnId, playedSeq) =>
+        sendJson({ type: 'playback_progress', turnId, playedSeq }),
+      onPlaybackIdle: (turnId) => sendJson({ type: 'playback_idle', turnId }),
+    });
+    player.unlock();
+    playerRef.current = player;
+
+    const ok = await initRealtimeTransport();
+    if (!activeRef.current || !ok) {
+      if (activeRef.current) {
+        stop();
+        getStore().patchUi({ errorBanner: 'Cannot reach Safar backend for voice mode.' });
+      }
+      return;
+    }
+
+    const sessionId = getStore().agent.sessionId;
+    const ws = new WebSocket(resolveVoiceWsUrl(sessionId));
+    ws.binaryType = 'arraybuffer';
+    wsRef.current = ws;
+
+    const mic = new MicStreamer(
+      {
+        onPcmChunk: (chunk) => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(chunk);
+        },
+        onLevel: (level) => {
+          getStore().patchAgent({ amplitude: level });
+        },
+        onPossibleSpeech: () => player.setDucking(true),
+        onFalseAlarm: () => player.setDucking(false),
+        onEchoSuppressed: () => {
+          setVoice((prev) => (prev ? { ...prev, echoBlocked: true } : prev));
+          if (echoTimerRef.current) window.clearTimeout(echoTimerRef.current);
+          echoTimerRef.current = window.setTimeout(() => {
+            setVoice((prev) => (prev ? { ...prev, echoBlocked: false } : prev));
+          }, 1100);
+        },
+        onSpeechStart: (energy) => sendJson({ type: 'vad_speech_start', energy }),
+        onConfirmedBargeIn: () => {
+          player.flush();
+          sendJson({ type: 'barge_in_request', reason: 'Echo-verified user speech' });
+        },
+        onSpeechEnd: () => sendJson({ type: 'vad_speech_end' }),
+        onError: (message) => {
+          getStore().patchUi({ errorBanner: message });
+          stop();
+        },
+      },
+      () => player.isInEchoWindow(),
+      () => player.getPlaybackRms(),
+      () => player.getPlaybackAgeMs(),
+    );
+    mic.setAudioMode(audioModeRef.current);
+    micRef.current = mic;
+
+    ws.onopen = async () => {
+      if (!activeRef.current || wsRef.current !== ws) return;
+      sendJson({ type: 'set_audio_mode', mode: audioModeRef.current });
+      syncSnapshot();
+      const started = await mic.start();
+      if (!activeRef.current) {
+        mic.stop();
+        return;
+      }
+      if (!started) {
+        stop();
+        return;
+      }
+      sendJson({ type: 'start_listening' });
+      setVoice((prev) => (prev ? { ...prev, phase: 'listening' } : prev));
+    };
+
+    ws.onmessage = (event) => {
+      if (!activeRef.current) return;
+      if (event.data instanceof ArrayBuffer) {
+        player.enqueueBinaryFrame(event.data);
+        return;
+      }
+      try {
+        handleServerMessage(JSON.parse(String(event.data)) as ServerMessage);
+      } catch {
+        // Ignore malformed control frame.
+      }
+    };
+
+    ws.onerror = () => {
+      if (activeRef.current) {
+        getStore().patchUi({ errorBanner: 'Voice connection interrupted. Tap the compass to retry.' });
+      }
+    };
+
+    ws.onclose = () => {
+      if (wsRef.current === ws && activeRef.current) {
+        stop();
+      }
+    };
+
+    let syncTimer = 0;
+    syncUnsubRef.current = useSafarStore.subscribe((next, prev) => {
+      if (next.trip !== prev.trip) {
+        window.clearTimeout(syncTimer);
+        syncTimer = window.setTimeout(() => {
+          if (activeRef.current) syncSnapshot();
+        }, 250);
+      }
+    });
+  }, [handleServerMessage, sendJson, stop, syncSnapshot]);
+
+  useEffect(() => stop, [stop]);
+
+  const canInterrupt = !!voice && ['thinking', 'speaking'].includes(voice.phase);
+  const toggle = useCallback(() => {
+    if (activeRef.current) {
+      if (canInterrupt) interrupt();
+      else stop();
+      return;
+    }
+    void start();
+  }, [canInterrupt, interrupt, start, stop]);
+
+  const status: CompanionState | undefined = !voice
+    ? undefined
+    : voice.phase === 'speaking'
+      ? 'speaking'
+      : voice.phase === 'listening' || voice.phase === 'capturing'
+        ? voice.muted
+          ? 'idle'
+          : 'listening'
+        : 'understanding';
+
+  const controls: VoiceHarnessControls | null = voice
+    ? {
+        ...voice,
+        end: stop,
+        mute,
+        setAudioMode,
+        interrupt,
+        label: canInterrupt ? 'Interrupt Safar' : 'End voice mode',
+      }
+    : null;
+
+  return {
+    controls,
+    toggle,
+    end: stop,
+    status,
+    active: activeRef.current || voice !== null,
+  };
+}
