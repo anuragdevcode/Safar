@@ -60,3 +60,6 @@ Desktop.ini
 *.swp
 *.swo
 *~
+
+# Local UI review screenshots
+SafarUI/assets/
