@@ -1,0 +1,88 @@
+import { motion } from 'motion/react';
+import { Check, Loader2, Square, Circle } from 'lucide-react';
+import type { ResearchStep } from '../types/trip';
+
+interface ResearchStripProps {
+  steps: ResearchStep[];
+  isResearching: boolean;
+  onInterrupt: () => void;
+  onBuildItinerary: () => void;
+  allDone: boolean;
+}
+
+export function ResearchStrip({
+  steps,
+  isResearching,
+  onInterrupt,
+  onBuildItinerary,
+  allDone,
+}: ResearchStripProps) {
+  if (steps.length === 0) return null;
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.28 }}
+      className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]/75 p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div className="flex items-center gap-2">
+          <span className="text-[0.8125rem] font-medium text-[var(--color-ink)]">
+            {isResearching ? 'Researching your journey' : 'Research snapshot'}
+          </span>
+          <span className="rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-canvas)] px-1.5 py-0.5 font-meta text-[0.6875rem] text-[var(--color-ink-secondary)]">
+            Sample estimates
+          </span>
+        </div>
+        {isResearching ? (
+          <button
+            type="button"
+            onClick={onInterrupt}
+            className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-border-strong)] bg-[var(--color-canvas)] px-2.5 text-[0.75rem] font-medium text-[var(--color-ink)] hover:border-[var(--color-ink)]"
+          >
+            <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+            Interrupt
+          </button>
+        ) : (
+          allDone && (
+            <button
+              type="button"
+              onClick={onBuildItinerary}
+              className="inline-flex h-8 items-center rounded-[var(--radius-sm)] bg-[var(--color-ink)] px-3 text-[0.8125rem] font-medium text-[var(--color-canvas)] hover:bg-[var(--color-forest)]"
+            >
+              Arrange itinerary
+            </button>
+          )
+        )}
+      </div>
+
+      <div className="grid gap-2 sm:grid-cols-2">
+        {steps.map((step) => (
+          <div
+            key={step.id}
+            className="flex items-start gap-2.5 rounded-[var(--radius-sm)] bg-[var(--color-canvas)]/90 px-3 py-2"
+          >
+            <span className="mt-0.5 shrink-0">
+              {step.status === 'done' ? (
+                <Check className="h-3.5 w-3.5 text-[var(--color-forest-text)]" aria-hidden="true" />
+              ) : step.status === 'active' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-accent)]" aria-hidden="true" />
+              ) : (
+                <Circle className="h-3 w-3 text-[var(--color-muted)]" aria-hidden="true" />
+              )}
+            </span>
+            <div className="min-w-0">
+              <p className="text-[0.8125rem] font-medium text-[var(--color-ink)] leading-tight">
+                {step.label}
+              </p>
+              <p className="text-[0.75rem] text-[var(--color-ink-secondary)] leading-snug mt-0.5">
+                {step.detail}
+              </p>
+            </div>
+          </div>
+        ))}
+      </div>
+    </motion.div>
+  );
+}

@@ -1,0 +1,247 @@
+import { Check, CheckCircle2, Clock3, Compass, CreditCard, MapPin, Sparkles } from 'lucide-react';
+import type {
+  DestinationProfile,
+  StayOption,
+  StayStyle,
+  TransportOption,
+  TripState,
+} from '../schemas/events';
+import type { BookingStatus } from '../store/useSafarStore';
+import { formatINR, getNights } from '../services/budget';
+
+interface StaysViewProps {
+  trip: TripState;
+  destination: DestinationProfile | null;
+  stayOptions: StayOption[];
+  activeStay: StayOption | null;
+  activeTransport: TransportOption | null;
+  bookingStatus: BookingStatus;
+  bookingRef: string | null;
+  onSelectStay: (style: StayStyle) => void;
+  onFocusMap: (stayId: string) => void;
+  onRequestBookingPreview: () => void;
+  onGoExplore: () => void;
+}
+
+/**
+ * Dedicated Reservations → Stays view.
+ * Lets travellers compare shortlisted stays, see nights saved by overnight transit,
+ * focus pins on the map, and distinguish Suggested stays from Confirmed bookings.
+ */
+export function StaysView({
+  trip,
+  destination,
+  stayOptions,
+  activeStay,
+  activeTransport,
+  bookingStatus,
+  bookingRef,
+  onSelectStay,
+  onFocusMap,
+  onRequestBookingPreview,
+  onGoExplore,
+}: StaysViewProps) {
+  const isConfirmed = bookingStatus === 'confirmed';
+
+  if (!destination || stayOptions.length === 0) {
+    return (
+      <div className="rounded-[var(--radius-xl)] border border-dashed border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] p-10 text-center">
+        <Compass className="mx-auto h-6 w-6 text-[var(--color-muted)]" aria-hidden="true" />
+        <h2 className="font-editorial mt-3 text-[2rem] leading-none text-[var(--color-ink)]">
+          No stays shortlisted yet
+        </h2>
+        <p className="mx-auto mt-2 max-w-[40ch] text-[0.875rem] text-[var(--color-ink-secondary)]">
+          Pick a destination in Explore to compare stays matched to your budget and pace.
+        </p>
+        <button
+          type="button"
+          onClick={onGoExplore}
+          className="mt-5 inline-flex h-9 items-center rounded-[var(--radius-full)] bg-[var(--color-ink)] px-5 text-[0.8125rem] font-medium text-[var(--color-paper-raised)] hover:bg-[var(--color-accent)] hover:text-[var(--color-ink)]"
+        >
+          Go to Explore
+        </button>
+      </div>
+    );
+  }
+
+  const nights = activeTransport ? getNights(trip, activeTransport) : Math.max(1, trip.days - 1);
+  const savesNight =
+    activeTransport?.mode === 'bus' && trip.days >= 3 && activeTransport.departure >= '20:00';
+
+  return (
+    <div className="space-y-6 pb-4">
+      {/* Header + Reservation Status Badge */}
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--color-border)] pb-4">
+        <div>
+          <p className="font-eyebrow text-[var(--color-muted)]">
+            RESERVATIONS / STAYS
+          </p>
+          <h2 className="font-editorial mt-0.5 text-[2.45rem] leading-[0.96] text-[var(--color-ink)]">
+            Where you’ll stay
+          </h2>
+          <p className="mt-1.5 text-[0.875rem] text-[var(--color-ink-secondary)]">
+            {destination.name} · {nights} {nights === 1 ? 'night' : 'nights'} · {trip.travellers}{' '}
+            {trip.travellers === 1 ? 'traveller' : 'travellers'}
+          </p>
+        </div>
+
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-[var(--radius-full)] border px-3 py-1 font-eyebrow text-[0.625rem] ${
+            isConfirmed
+              ? 'border-[var(--color-forest)]/45 bg-[var(--color-forest-soft)] text-[var(--color-forest-text)]'
+              : 'border-[var(--color-border-strong)] bg-[var(--color-surface)] text-[var(--color-ink-secondary)]'
+          }`}
+        >
+          {isConfirmed ? (
+            <>
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              Confirmed · {bookingRef}
+            </>
+          ) : (
+            <>
+              <Clock3 className="h-3.5 w-3.5" aria-hidden="true" />
+              Suggested · Estimated
+            </>
+          )}
+        </span>
+      </div>
+
+      {/* Overnight transit savings callout */}
+      {savesNight && (
+        <div className="flex items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-accent)]/65 bg-[var(--color-accent-soft)] px-4 py-2.5 text-[0.8125rem] text-[var(--color-ink)]">
+          <Sparkles className="h-4 w-4 shrink-0 text-[var(--color-accent-text)]" aria-hidden="true" />
+          <span>
+            Overnight AC Volvo Bus covers night one in transit—budgeting{' '}
+            <strong className="font-medium">
+              {nights} {nights === 1 ? 'night' : 'nights'}
+            </strong>{' '}
+            instead of {nights + 1}.
+          </span>
+        </div>
+      )}
+
+      {/* Stay Option Cards */}
+      <div className="grid gap-4 sm:grid-cols-2">
+        {stayOptions.map((stay) => {
+          const selected = activeStay?.id === stay.id;
+          const totalPerPerson = stay.costPerPersonPerNight * nights;
+          return (
+            <article
+              key={stay.id}
+              onMouseEnter={() => onFocusMap(stay.id)}
+              className={`flex flex-col overflow-hidden rounded-[var(--radius-xl)] border bg-[var(--color-paper-raised)] transition-colors ${
+                selected
+                  ? 'border-[var(--color-ink)] shadow-[var(--shadow-subtle)]'
+                  : 'border-[var(--color-border)] hover:border-[var(--color-border-strong)]'
+              }`}
+            >
+              <div className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--color-surface)]">
+                <img
+                  src={stay.image}
+                  alt={stay.name}
+                  className="h-full w-full object-cover"
+                />
+                <span
+                  className={`font-eyebrow absolute left-3 top-3 rounded-[var(--radius-full)] px-2.5 py-1 text-[0.6rem] ${
+                    selected && isConfirmed
+                      ? 'bg-[var(--color-forest)] text-[var(--color-forest-ink)]'
+                      : selected
+                        ? 'bg-[var(--color-ink)] text-[var(--color-paper-raised)]'
+                        : 'bg-[var(--color-paper-raised)]/92 text-[var(--color-ink)]'
+                  }`}
+                >
+                  {selected ? (isConfirmed ? 'Confirmed stay' : 'Selected suggestion') : stay.comfort}
+                </span>
+              </div>
+
+              <div className="flex flex-1 flex-col p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-[1.05rem] font-semibold leading-snug text-[var(--color-ink)]">
+                      {stay.name}
+                    </h3>
+                    <p className="font-eyebrow mt-0.5 text-[0.6rem] text-[var(--color-muted)]">
+                      {stay.style} · {stay.area}
+                    </p>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <p className="font-meta text-[0.95rem] font-semibold text-[var(--color-ink)]">
+                      {formatINR(stay.costPerPersonPerNight)}
+                    </p>
+                    <p className="font-meta text-[0.6875rem] text-[var(--color-muted)]">/ night</p>
+                  </div>
+                </div>
+
+                <p className="mt-2.5 text-[0.8125rem] leading-snug text-[var(--color-ink-secondary)]">
+                  {stay.summary}
+                </p>
+
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {stay.amenities.slice(0, 4).map((item) => (
+                    <span
+                      key={item}
+                      className="rounded-[var(--radius-sm)] bg-[var(--color-surface)] px-2 py-0.5 text-[0.72rem] text-[var(--color-ink-secondary)]"
+                    >
+                      {item}
+                    </span>
+                  ))}
+                </div>
+
+                <div className="mt-auto flex items-center justify-between gap-2 border-t border-[var(--color-border)] pt-3.5 mt-4">
+                  <div className="text-[0.75rem] text-[var(--color-ink-secondary)]">
+                    <span className="font-meta font-medium text-[var(--color-ink)]">
+                      {formatINR(totalPerPerson)}
+                    </span>{' '}
+                    for {nights}n / person
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onFocusMap(stay.id)}
+                      aria-label={`Locate ${stay.name} on map`}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-full)] border border-[var(--color-border-strong)] text-[var(--color-ink-secondary)] hover:border-[var(--color-ink)] hover:text-[var(--color-ink)]"
+                    >
+                      <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSelectStay(stay.style)}
+                      className={`inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] px-3.5 text-[0.78rem] font-medium transition-colors ${
+                        selected
+                          ? 'bg-[var(--color-forest)] text-[var(--color-forest-ink)]'
+                          : 'bg-[var(--color-ink)] text-[var(--color-paper-raised)] hover:bg-[var(--color-accent)] hover:text-[var(--color-ink)]'
+                      }`}
+                    >
+                      {selected && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
+                      {selected ? 'Selected' : 'Choose stay'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+
+      {/* Review CTA */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]/70 px-4 py-3.5">
+        <p className="text-[0.8125rem] text-[var(--color-ink-secondary)]">
+          {isConfirmed
+            ? `Approved sample preview reference ${bookingRef}. No payment was charged.`
+            : 'All stays shown are suggested estimates. Confirm in the booking summary before any reservation.'}
+        </p>
+        {!isConfirmed && (
+          <button
+            type="button"
+            onClick={onRequestBookingPreview}
+            className="inline-flex h-9 shrink-0 items-center gap-2 rounded-[var(--radius-full)] bg-[var(--color-ink)] px-4 text-[0.8125rem] font-medium text-[var(--color-paper-raised)] hover:bg-[var(--color-accent)] hover:text-[var(--color-ink)]"
+          >
+            <CreditCard className="h-4 w-4" aria-hidden="true" />
+            Review booking summary
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

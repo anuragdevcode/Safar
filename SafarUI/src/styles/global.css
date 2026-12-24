@@ -1,0 +1,363 @@
+@import './tokens.css';
+@import 'tailwindcss';
+
+@theme inline {
+  --color-canvas: var(--color-canvas);
+  --color-paper-raised: var(--color-paper-raised);
+  --color-surface: var(--color-surface);
+  --color-sand: var(--color-sand);
+  --color-sand-soft: var(--color-sand-soft);
+  --color-border: var(--color-border);
+  --color-border-strong: var(--color-border-strong);
+  --color-ink: var(--color-ink);
+  --color-ink-secondary: var(--color-ink-secondary);
+  --color-muted: var(--color-muted);
+  --color-accent: var(--color-accent);
+  --color-accent-hover: var(--color-accent-hover);
+  --color-accent-text: var(--color-accent-text);
+  --color-accent-soft: var(--color-accent-soft);
+  --color-accent-ink: var(--color-accent-ink);
+  --color-forest: var(--color-forest);
+  --color-forest-text: var(--color-forest-text);
+  --color-forest-soft: var(--color-forest-soft);
+  --color-forest-ink: var(--color-forest-ink);
+  --color-danger: var(--color-danger);
+  --color-danger-text: var(--color-danger-text);
+  --color-danger-soft: var(--color-danger-soft);
+  --color-warning: var(--color-warning);
+  --color-warning-soft: var(--color-warning-soft);
+  --font-sans: var(--font-sans);
+  --font-serif: var(--font-serif);
+  --font-mono: var(--font-mono);
+}
+
+@layer base {
+  html,
+  body {
+    overflow-x: clip;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.48;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    caret-color: var(--color-ink);
+    scrollbar-color: var(--color-border-strong) transparent;
+  }
+
+  ::selection {
+    background-color: var(--color-accent);
+    color: var(--color-accent-ink);
+  }
+
+  button,
+  a,
+  input,
+  textarea,
+  select {
+    font-family: inherit;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+
+  button:not(:disabled),
+  a[href] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  input:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+
+  button:not(:disabled):active {
+    transform: translateY(1px);
+  }
+}
+
+/* Warm ivory editorial paper canvas with delicate sunlit undertone */
+.safar-paper-surface {
+  position: relative;
+  background-color: var(--color-canvas);
+  background-image: var(--sunwash-subtle);
+  background-attachment: fixed;
+}
+
+/* Signature diagonal sunlit-yellow brand wash (Arrival hero, brand cards, keepsake stub) */
+.safar-sunwash {
+  background-color: var(--color-canvas);
+  background-image: var(--sunwash-bg);
+}
+
+.safar-sunwash-stub {
+  background-color: var(--color-canvas);
+  background-image: var(--sunwash-stub);
+}
+
+/* Controlled frosted glass surface utilities — warm ivory chrome */
+.safar-glass {
+  background-color: var(--glass-bg);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid var(--glass-edge);
+  box-shadow: var(--glass-shadow);
+}
+
+.safar-glass-strong {
+  background-color: var(--glass-bg-strong);
+  backdrop-filter: blur(22px) saturate(150%);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  border: 1px solid var(--glass-edge);
+  box-shadow: var(--glass-shadow);
+}
+
+/* Fluid frosted-glass lens surface for unchanged VoiceCompanion compass */
+.safar-lens-glass {
+  background: radial-gradient(
+      115% 110% at 28% 18%,
+      var(--lens-stop-1) 0%,
+      var(--lens-stop-2) 56%,
+      var(--lens-stop-3) 100%
+    );
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  box-shadow: var(--glass-lens-shadow);
+}
+
+/* 3-Voice Editorial Typography Utilities */
+.font-brand-serif {
+  font-family: var(--font-logo);
+  font-weight: 400;
+  letter-spacing: 0.04em;
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+  font-weight: 400;
+  letter-spacing: -0.022em;
+  overflow-wrap: break-word;
+  min-width: 0;
+  text-wrap: balance;
+}
+
+.font-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  line-height: 1.25;
+}
+
+.font-meta {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle ticket perforation divider */
+.ticket-divider {
+  position: relative;
+  border-top: 1px dashed var(--color-border-strong);
+}
+
+/* Scrollbar styling */
+.safar-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-strong) transparent;
+}
+
+.safar-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.safar-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--color-border-strong);
+  border-radius: var(--radius-full);
+}
+
+.safar-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Leaflet map warm silver-ivory editorial cartography */
+.safar-leaflet .leaflet-tile-pane {
+  filter: sepia(0.14) saturate(0.75) contrast(0.96) brightness(1.01);
+}
+
+.safar-leaflet .leaflet-container {
+  background-color: var(--color-map-ground);
+  font-family: var(--font-sans);
+}
+
+.safar-leaflet .leaflet-control-attribution {
+  background: var(--color-attribution-bg);
+  color: var(--color-ink-secondary);
+  font-size: 10px;
+  padding: var(--space-1) var(--space-2);
+  border-top-left-radius: var(--radius-sm);
+}
+
+.safar-leaflet .leaflet-control-attribution a {
+  color: var(--color-ink-secondary);
+}
+
+.safar-pin-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  background-color: var(--glass-bg-strong);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--color-ink);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-full);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-1);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: var(--shadow-pin);
+  transition: transform var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out);
+}
+
+.safar-pin-button:hover {
+  transform: translateY(-2px);
+}
+
+.safar-pin-button.is-active {
+  background-color: var(--color-accent);
+  color: var(--color-accent-ink);
+  border-color: var(--color-ink);
+  transform: translateY(-2px) scale(1.04);
+}
+
+.safar-pin-button.is-saved {
+  border-color: var(--color-forest);
+}
+
+.safar-pin-button.is-compact {
+  padding: 2px;
+  gap: 0;
+}
+
+.safar-pin-button.is-accent {
+  background-color: var(--color-accent);
+  color: var(--color-accent-ink);
+  border-color: var(--color-ink);
+}
+
+.safar-pin-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-full);
+  background-color: var(--color-surface);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.safar-pin-button.is-active .safar-pin-dot,
+.safar-pin-button.is-accent .safar-pin-dot {
+  background-color: var(--color-ink);
+  color: var(--color-paper-raised);
+}
+
+/* Custom range slider for budget control */
+.safar-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  background: var(--color-border);
+  border-radius: var(--radius-full);
+  outline: none;
+}
+
+.safar-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-full);
+  background: var(--color-accent);
+  border: 2px solid var(--color-ink);
+  box-shadow: var(--shadow-thumb);
+  cursor: pointer;
+}
+
+.safar-range::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-full);
+  background: var(--color-accent);
+  border: 2px solid var(--color-ink);
+  box-shadow: var(--shadow-thumb);
+  cursor: pointer;
+}
+
+/* Swipeable mobile cards */
+.safar-snap-row {
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+}
+
+.safar-snap-card {
+  scroll-snap-align: start;
+}
+
+/* Print stylesheet for Completed Journey document */
+@media print {
+  .no-print {
+    display: none !important;
+  }
+
+  body,
+  html {
+    background: #ffffff !important;
+    overflow: visible !important;
+  }
+
+  .print-full {
+    position: static !important;
+    height: auto !important;
+    overflow: visible !important;
+    width: 100% !important;
+    max-width: none !important;
+  }
+}
+
+/* Reduced motion support */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
