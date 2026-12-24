@@ -45,23 +45,22 @@ For UI development, run `npm run dev` in `SafarUI` alongside FastAPI. Open port 
 4. Review the sample estimate from Tickets, Stays or Itinerary. Approval generates a sample reference. Change a priced item to clear the preview. There is no purchase, payment or supplier reservation.
 5. Save from Journal. Reopen from My Trips in the same browser. Update the saved copy by saving again. The journal also exports text, calendar events and a print view.
 
-## Voice mode
+## Voice mode (Dual-Brain Voice Harness)
 
-Tap the compass or microphone once, allow microphone access and wait for **Listening**. Say “Plan a trip to Rishikesh.” Pause for a reply, then say “Four friends” and “Make that five.” The call keeps looping: listen, plan, speak aloud, then listen again automatically. Profile controls read-aloud for typed chat separately.
+Tap the compass or microphone once, allow microphone access and wait for **Listening**. All voice harness code and settings live strictly in `safar/voice_harness/` (backend) and `SafarUI/src/voice_harness/` (frontend), communicating over `WS /ws/voice?sessionId=...` (authenticated by the `safar_workspace` cookie):
 
-- With Sarvam enabled, Saaras v4 handles speech recognition, Sarvam 105B plans and narrates, and Bulbul v3 speaks replies. A single microphone stream stays open across turns and screen changes. Safar detects a pause of about 1.6 seconds. Long utterances are split into short WAV clips and combined into one message. Transcription, planning and speech synthesis take time after each pause.
-- When `SAFAR_ENABLE_SARVAM=false` (local mode), no Sarvam requests are made. Supported browsers use browser speech recognition and speech synthesis, and the backend uses its local planner and template replies. Recognition pauses during replies, so tap the compass to interrupt. Sending typed text, changing trips, pressing Escape outside a drawer or leaving the page ends the call.
-- Speak over Safar or tap the compass while it is thinking or speaking to interrupt. **Mute** discards unfinished microphone input. **End voice** releases the mic. Headphones help if speakers trigger interruptions.
-- Use a current browser on localhost or HTTPS. Browser speech may use the browser vendor’s service.
-- Text and voice share up to 12 completed exchanges per session and trip, stored in the backend database. The working history expires after 24 hours of inactivity. Starting voice again on the same trip keeps that context. New trips have separate histories. A saved trip opened in a fresh session can supply up to eight recent messages from its saved transcript. The server does not retain raw mic recordings.
-
-## Architecture
+- **Streaming Loop:** `saaras:v4` streaming ASR (`audio/wav`-wrapped 32 ms PCM chunks) feeds `sarvam-prism` (`POST /v2/systemone`) in parallel with speculative `sarvam-105b-conversations`, streaming raw binary Int16 PCM from a persistent warm `bulbul:v4-flash` WebSocket back into Web Audio.
+- **Echo Guard & Backchannels:** Toggle **Speakers** (3-layer Pearson cross-correlation echo rejection + server lexical filter) or **Headphones** (instant barge-in). During long monologues, dynamic tone-matched active-listening reactions play softly on a secondary gain path.
+- **Non-Blocking Agent Delegation:** Trip-planning commands play a pre-cached delegation ack immediately while `JobManager` runs the real `safar.agent.Agent` in the background, emitting live `agent_event` updates to the canvas and announcing the summary after `playback_idle`.
+- **Typed-Chat Read-Aloud:** Profile `ttsEnabled` remains available separately via `POST /api/voice/speak` (`bulbul:v3` or browser speech synthesis).
+- **Local / Mock Mode:** When `SAFAR_ENABLE_SARVAM=false` or `VOICE_MOCK_MODE=true`, `/ws/voice` uses deterministic local routing, harmonic mock PCM, and mock energy VAD with zero paid Sarvam requests.
 
 | Component | Responsibility |
 | --- | --- |
-| `safar/main.py` | FastAPI REST, sockets, session ownership, throttling, cancellation and audio |
+| `safar/main.py` | FastAPI REST, `/ws/safar` + `/ws/voice` sockets, session ownership, throttling, cancellation |
 | `safar/models.py` | Pydantic contracts for snapshots, changes, stops and saved work |
-| `safar/config.py` | Runtime env settings, Sarvam stack config, and `AGENT_PACKAGE` / `AGENT_MCP_MODULE` paths |
+| `safar/config.py` | Runtime env settings, Sarvam stack config, and `AGENT_PACKAGE` / `VOICE_HARNESS_PACKAGE` paths |
+| `safar/voice_harness/` | Dual-brain voice harness (`settings`, `protocol`, `chunker`, `asr`, `router`, `backchannel`, `fast_llm`, `tts`, `job_manager`, `session`) |
 | `safar/agent/language.py` | Sarvam structured decisions, streamed narration and fallback commands |
 | `safar/agent/orchestrator.py` | Trip changes, progressive tool execution, UI events and preview workflow |
 | `safar/agent/planning.py` | INR arithmetic, activity scheduling, transfer allowances and preview totals |
@@ -95,12 +94,10 @@ From SafarBackend, after installing the UI dependencies, run
 .venv/bin/ruff format --check safar tests
 ```
 
-To check voice turn handling offline, run these commands from SafarBackend.
+To check voice harness and conversation handling offline, run:
 
 ```sh
-.venv/bin/python -m pytest -q tests/test_conversation.py
-../SafarUI/node_modules/.bin/esbuild tests/voice_session.ts --bundle --platform=node --format=esm --outfile=/tmp/safar-voice-session.mjs
-node /tmp/safar-voice-session.mjs
+.venv/bin/python -m pytest -q tests/test_voice_harness.py tests/test_conversation.py
 ```
 
 Tests use temporary SQLite databases, disable Sarvam and avoid external network requests. The contract test bundles the real UI dispatcher and checks event acceptance, stale edits and budget agreement. It skips when the frontend toolchain is absent.

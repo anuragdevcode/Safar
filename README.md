@@ -12,7 +12,7 @@ A voice-first, AI-native travel planning workspace pairing a React 19 spatial UI
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Vite](https://img.shields.io/badge/Vite-6-646CFF?style=flat-square&logo=vite&logoColor=white)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind-4-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white)
-![Sarvam AI](https://img.shields.io/badge/Sarvam_AI-Saaras_v4_·_105B_·_Bulbul_v3-FED415?style=flat-square)
+![Sarvam AI](https://img.shields.io/badge/Sarvam_AI-Saaras_v4_·_Prism_·_105B_·_Bulbul_v4-FED415?style=flat-square)
 ![MCP](https://img.shields.io/badge/FastMCP-stdio_%26_in--process-191814?style=flat-square)
 
 </div>
@@ -59,7 +59,7 @@ Instead of letting an LLM mutate UI state directly or invent prices, Safar enfor
 
 | Area | What It Does |
 | --- | --- |
-| **Multilingual Voice-First Loop** | Hands-free continuous conversation (listen → plan → speak → listen) with barge-in interruption and mute. Supports English, Hindi (Devanagari), and Hinglish via **Sarvam AI** (`saaras:v4`, `sarvam-105b-conversations`, `bulbul:v3`) or local browser Web Speech fallback. |
+| **Dual-Brain Voice Harness** | Pressing the compass or mic launches a low-latency full-stack voice harness (`saaras:v4` streaming ASR, `sarvam-prism` gate, speculative `sarvam-105b-conversations`, warm `bulbul:v4-flash` binary PCM TTS, dynamic tone-matched backchannels, and 3-layer speaker echo rejection) that delegates trip actions asynchronously to the real `safar.agent.Agent`. |
 | **Unified Spatial Workspace** | Six synchronized views: **Explore** (cover, live journey board, research strip, experience cards), **Map** (interactive Leaflet map with regional/corridor/local modes and day filtering), **Tickets** (transit passes), **Stays**, **Itinerary** (conflict-aware scheduler with transfer time estimates and manual reordering), and **Journal** (packing checklist, transcript, save/update). |
 | **Destination Discovery** | Plans **any destination worldwide** dynamically via the **ServicesPool** (geocoding, real photos, POIs, weather, stays, transit) alongside 7 curated catalog destinations and a **Destination Compare** view for open-ended prompts. |
 | **Deterministic INR Budgeting** | Computes transport, overnight-bus night savings, stay, activity, daily meals, and a rounded 4% contingency buffer. Flags budget conflicts with one-click cheaper alternatives and undo history. |
@@ -78,7 +78,7 @@ Instead of letting an LLM mutate UI state directly or invent prices, Safar enfor
 flowchart LR
     subgraph Browser["SafarUI (React 19 + TypeScript + Vite)"]
         direction TB
-        Voice["Voice Pipeline (AudioWorklet / Web Speech)"]
+        Voice["voice_harness/ (pcm-worklet + Echo Guard + PCM Player)"]
         UI["Workspace Views & Manual Controls"]
         Router["intentRouter.ts (emitUserIntent)"]
         Clients["wsClient.ts / apiClient.ts"]
@@ -106,7 +106,11 @@ flowchart LR
             Pool["providers/ (ServicesPool: live, open, catalog, fallback)"]
         end
 
-        Main --> Agent
+        subgraph VoicePkg["safar/voice_harness/"]
+            VH["session.py (ASR + Prism + Speculative Fast LLM + Warm TTS + Jobs)"]
+        end
+        Main --> VH
+        VH -->|"non-blocking JobManager"| Agent
         Agent --> Lang
         Agent --> Plan
         Agent --> MCP
@@ -128,8 +132,9 @@ flowchart LR
     end
 
     Clients <-->|"JSON over WS /ws/safar & REST /api/*"| Main
+    Voice <-->|"Binary Int16 PCM + JSON over WS /ws/voice"| VH
     Main -->|"AgentEvent envelopes"| Dispatch
-    Voice -.->|"/api/voice/transcribe & /speak"| Main
+    VH -.-> Sarvam
     Lang -.-> Sarvam
     Main -.-> Sarvam
     MCP -.-> Meteo
@@ -260,22 +265,24 @@ Built with **Python 3.13+**, **FastAPI**, **Pydantic v2**, **SQLAlchemy 2**, **F
 
 ---
 
-## Voice Pipeline
+## Voice Architecture (`safar/voice_harness/` + `SafarUI/src/voice_harness/`)
 
-Tapping the compass or microphone opens a single persistent voice session (`src/useVoiceMode.ts` + `src/services/voiceSession.ts`) that stays live across turns and view changes:
+Pressing the **compass or microphone button** anywhere in Safar hands off directly to the integrated **Dual-Brain Voice Harness** over `WS /ws/voice?sessionId=...` (authenticated with the same `safar_workspace` HTTP-only cookie and origin checks as `/ws/safar`). All voice harness files and settings are isolated in dedicated folders:
 
-1. **Sarvam Mode (`SAFAR_ENABLE_SARVAM=true`)**
-   - Opens one `getUserMedia` mono mic stream with echo cancellation, noise suppression, and auto-gain control.
-   - A custom **AudioWorklet** (`SafarUI/public/voice-capture.js`) emits ~20 ms PCM frames.
-   - **`SpeechGate`** (`src/services/voiceInput.ts`) performs adaptive RMS voice-activity detection: tracks a dynamic room noise floor, raises onset thresholds during TTS playback (with a 300 ms post-playback echo guard) for speaker barge-in, ends turns after **~1.6 s** of silence (`80` frames), and splits long utterances smoothly at 20–25 s without ending the user turn.
-   - Encodes speech segments client-side into **16 kHz, 16-bit mono WAV** blobs and POSTs them to `/api/voice/transcribe` (up to 8 clips combined into one turn). Raw audio is never stored on the server.
-   - Plays replies from `/api/voice/speak` via Web Audio `AudioContext`. Speaking over Safar or tapping the compass interrupts playback and cancels the active backend turn.
-2. **Local Mode (`SAFAR_ENABLE_SARVAM=false`)**
-   - Uses browser `SpeechRecognition` and `SpeechSynthesis` with zero Sarvam requests.
-   - Recognition pauses during synthesis to prevent feedback loops; tap the compass to interrupt.
-3. **Session Exit & Context**
-   - Sending typed text, switching trips, pressing `Escape` (outside a drawer), clicking **End voice**, or leaving the page closes the session and releases the mic. **Mute** discards unfinished input.
-   - Profile settings expose a separate read-aloud toggle (`ttsEnabled`) for typed chat.
+- **Backend:** `SafarBackend/safar/voice_harness/` (`settings.py`, `protocol.py`, `chunker.py`, `asr.py`, `router.py`, `backchannel.py`, `fast_llm.py`, `tts.py`, `job_manager.py`, `session.py`)
+- **Frontend:** `SafarUI/src/voice_harness/` (`protocol.ts`, `MicStreamer.ts`, `AudioPlayer.ts`, `useVoiceHarness.ts`) + `SafarUI/public/pcm-worklet.js`
+
+### How the Dual-Brain Loop Works
+
+1. **Continuous Streaming ASR (`saaras:v4`)** — `MicStreamer` captures 16 kHz mono Int16 PCM (`512` samples = `32 ms` via `AudioWorkletNode`, with `ScriptProcessor` fallback) and streams binary chunks to `safar/voice_harness/asr.py`, wrapped as `audio/wav` for Sarvam's streaming WebSocket (`SARVAM_ASR_REALTIME=true` switches to `/speech-to-text-realtime/ws`).
+2. **3-Layer Speaker Echo Rejection & Audio Mode Toggle** — `MicStreamer` runs real-time Pearson cross-correlation (`0..320 ms` room delay) against live downlink speaker energy (`AnalyserNode`) plus adaptive room echo-gain estimation, zeroing correlated echo frames before uploading to `saaras:v4`. The server adds a lexical self-echo overlap filter and ignores bare ASR onset during speaker playback. Toggle between **Speakers** (echo guard active) and **Headphones** (instant barge-in) directly in `VoiceControls`.
+3. **Fast Interaction Gate (`sarvam-prism`) + Speculative LLM** — Every final utterance hits `POST /v2/systemone` (`CONTINUE_LISTENING` | `QUICK_REPLY` | `DELEGATE_DEEP_WORK`) **in parallel** with speculative `sarvam-105b-conversations` streaming to hide gate latency on quick replies. Low-confidence holds and questions/explicit continue requests automatically resolve to `QUICK_REPLY`, with a 4.5 s hold auto-resume timer.
+4. **Warm Streaming TTS (`bulbul:v4-flash`) + Binary PCM** — Keeps one pre-warmed WebSocket per session (`send_completion_event=true`), chunks the first speakable clause early (`~5` words), pre-caches delegation ack clips at startup (`ttfa ≈ 0 ms`), strips the 44-byte RIFF header once, and streams raw **binary Int16 PCM** (12-byte header, split ≤ `60 KB` per frame) straight into Web Audio `Float32Array` buffers.
+5. **Dynamic Tone-Matched Active Listening** — During long monologues or `CONTINUE_LISTENING` pauses, `backchannel.py` asks `sarvam-105b-conversations` (JSON mode) for a 1–5 word reaction matched to the speaker's content and tone (`warm`, `curious`, `empathetic`, `excited`, `thoughtful`, `calm`), synthesized with matching `bulbul:v4-flash` prosody on a gentle 72% secondary gain bus.
+6. **Non-Blocking Delegation to Real `safar.agent.Agent`** — On `DELEGATE_DEEP_WORK` (or any trip-mutating command), `JobManager` speaks a cached ack immediately and executes the real `safar.agent.Agent` asynchronously against the live DB snapshot. Real `AgentEvent` frames stream back as `{ "type": "agent_event", "event": ... }` into `dispatchAgentEvent()` so the map, cover, tickets, stays, itinerary, and journal update live while you keep talking; once `playback_idle` fires, the voice loop naturally announces the summary.
+7. **Soft-Duck → Hard-Cancel Barge-In & Context Truncation** — Ducks playback to 28% on suspected speech, hard-aborts with a 5 ms anti-click fade-out on confirmed speech, recycles the TTS socket so stale frames never leak, and truncates conversation history to heard sentences tagged `[interrupted]`.
+
+> Typed-chat replies keep their separate optional `ttsEnabled` read-aloud toggle via `POST /api/voice/speak` (`bulbul:v3` or browser `SpeechSynthesis`). When `SAFAR_ENABLE_SARVAM=false` (or `VOICE_MOCK_MODE=true`), the entire `/ws/voice` harness runs locally with zero paid API calls.
 
 ---
 
@@ -357,9 +364,9 @@ When `SafarUI/dist/index.html` exists, FastAPI serves the built SPA at `/` along
 | `PUT /api/profile` | Persist profile edits |
 | `PUT /api/trips/{key}` | Save or update a trip journal |
 | `DELETE /api/trips/{key}` | Delete a saved trip journal |
-| `POST /api/voice/transcribe` | Transcribe raw `audio/webm`, `audio/mp4`, `audio/ogg`, or `audio/wav` (≤ 4 MiB, requires `X-Safar-Session`) |
-| `POST /api/voice/speak` | Synthesize `{ text, language }` to `audio/wav` (requires `X-Safar-Session`) |
-| `WS /ws/safar?sessionId=...` | Real-time bidirectional channel (≤ 128 KiB/frame) |
+| `POST /api/voice/speak` | Synthesize `{ text, language }` to `audio/wav` for optional typed-chat read-aloud (requires `X-Safar-Session`) |
+| `WS /ws/safar?sessionId=...` | Real-time structured intent & `AgentEvent` channel (≤ 128 KiB/frame) |
+| `WS /ws/voice?sessionId=...` | Dual-brain voice harness WebSocket: binary Int16 PCM audio + JSON control, telemetry, and live `agent_event` frames (≤ 128 KiB/frame) |
 
 **WebSocket client frames:**
 - `{ "type": "client.intent", "intent": UserIntent, "snapshot": WorkspaceStateSnapshot }`
@@ -478,10 +485,21 @@ Safar/
 │   ├── data/
 │   │   └── places.json              # Shared 7-destination catalog (used by backend & UI)
 │   ├── safar/
-│   │   ├── main.py                  # FastAPI REST/WS server, cookies, rate limits, voice routes
-│   │   ├── config.py                # Env loading, Sarvam opt-in gate, model defaults, agent settings
+│   │   ├── main.py                  # FastAPI REST/WS server (/ws/safar, /ws/voice), cookies, rate limits
+│   │   ├── config.py                # Env loading, Sarvam opt-in gate, package layout paths
 │   │   ├── models.py                # Pydantic wire contracts & strict validation
 │   │   ├── storage.py               # SQLAlchemy repository (sessions, replay, memory, saves, previews, destinations)
+│   │   ├── voice_harness/           # Dedicated dual-brain voice harness package (all voice settings & adapters)
+│   │   │   ├── settings.py          # Voice models, prosody map, chunk/hold/backchannel thresholds
+│   │   │   ├── protocol.py          # 12-byte binary Int16 PCM frame codec (≤ 60 KB chunks)
+│   │   │   ├── chunker.py           # Early first-clause sentence chunker
+│   │   │   ├── asr.py               # saaras:v4 streaming WebSocket adapter (+ mock VAD)
+│   │   │   ├── router.py            # sarvam-prism System-1 gate + confidence/question guard
+│   │   │   ├── backchannel.py       # Dynamic tone-matched active-listening reactions
+│   │   │   ├── fast_llm.py          # sarvam-105b-conversations SSE streamer
+│   │   │   ├── tts.py               # Persistent warm bulbul:v4-flash WSS + phrase cache
+│   │   │   ├── job_manager.py       # Non-blocking queue executing real safar.agent.Agent
+│   │   │   └── session.py           # Dual-brain state machine, echo filter, barge-in truncation
 │   │   └── agent/                   # Dedicated AI agent package (all backend agent calls go here)
 │   │       ├── __init__.py          # Public agent exports (Agent, event, pool, planning, language)
 │   │       ├── orchestrator.py      # Turn orchestration, concurrent research, event emission
@@ -493,21 +511,26 @@ Safar/
 │       ├── test_safar.py            # API, WS cancellation, budgets, previews, fallback, config tests
 │       ├── test_conversation.py     # Shared voice/text memory & follow-up resolution tests
 │       ├── test_providers.py        # ServicesPool, circuit breaker, live adapters, dynamic destinations
-│       ├── ui_contract.ts           # Bundled contract test against the real UI dispatcher
-│       └── voice_session.ts         # Offline VoiceSession state-machine & barge-in test
+│       ├── test_voice_harness.py    # Dual-brain voice harness, echo guard, backchannel, /ws/voice tests
+│       └── ui_contract.ts           # Bundled contract test against the real UI dispatcher
 └── SafarUI/
     ├── package.json                 # React 19, Vite 6, Tailwind 4, Zustand 5, Zod 4, Leaflet
-    ├── vite.config.ts               # Dev proxy (/api, /health, /ws/safar) & shared catalog access
+    ├── vite.config.ts               # Dev proxy (/api, /health, /ws/safar, /ws/voice) & shared catalog access
     ├── FRONTEND_ARCHITECTURE.md     # Detailed UI layers & store slices
     ├── BACKEND_INTEGRATION.md       # Session lifecycle & wire integration notes
     ├── EVENT_CONTRACTS.md           # AgentEvent & UserIntent JSON contract specs
     ├── AGENT_ACTIONS.md             # UI Action Registry payload reference
     ├── public/
     │   ├── images/                  # Destination imagery & paper texture
-    │   └── voice-capture.js         # AudioWorkletProcessor emitting 20 ms mono PCM frames
+    │   └── pcm-worklet.js           # AudioWorkletProcessor emitting 32 ms 16 kHz mono Int16 PCM frames
     ├── src/
     │   ├── App.tsx                  # Workspace shell & view composition
-    │   ├── useVoiceMode.ts          # React hook binding VoiceSession to store & TTS
+    │   ├── useVoiceMode.ts          # Unified voice hook delegating compass/mic directly to voice_harness
+    │   ├── voice_harness/           # Dedicated frontend voice harness module
+    │   │   ├── protocol.ts          # Shared types & 12-byte binary PCM frame decoder
+    │   │   ├── MicStreamer.ts       # 32 ms PCM capture + Pearson cross-correlation echo rejection
+    │   │   ├── AudioPlayer.ts       # Gapless Float32 PCM scheduler + soft-duck + backchannel bus
+    │   │   └── useVoiceHarness.ts   # /ws/voice hook dispatching live agent_event frames
     │   ├── actions/
     │   │   └── uiActionRegistry.ts  # 18 allowlisted, Zod-validated UI action handlers
     │   ├── components/              # 23 UI components (ArrivalCanvas, CompanionDock, SafarMap,
@@ -516,7 +539,7 @@ Safar/
     │   ├── data/destinations.ts     # Imports SafarBackend/data/places.json & trip factories
     │   ├── schemas/events.ts        # Zod schemas & TS types for events, intents, actions, previews
     │   ├── services/                # apiClient, wsClient, eventDispatcher, intentRouter, budget,
-    │   │                            #   export, nlu, sarvam, voiceInput, voiceSession, mockBackend (dev)
+    │   │                            #   export, nlu, sarvam (typed-chat TTS), mockBackend (dev)
     │   ├── store/useSafarStore.ts   # 8-slice Zustand store with undo history & serialization
     │   └── styles/                  # Brand tokens (tokens.css) & global styles (global.css)
     └── llama.py                     # Legacy standalone local-LLM test script (unused by the app)
@@ -532,15 +555,10 @@ All automated tests run offline against temporary SQLite databases with Sarvam a
 cd SafarBackend
 .venv/bin/python -m pip install -r requirements-dev.txt
 
-# Backend tests + lint + formatting
+# Backend tests (includes voice harness & UI contract parity) + lint + formatting
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check safar tests
 .venv/bin/ruff format --check safar tests
-
-# Offline voice session state-machine test (requires SafarUI node_modules)
-../SafarUI/node_modules/.bin/esbuild tests/voice_session.ts \
-  --bundle --platform=node --format=esm --outfile=/tmp/safar-voice-session.mjs
-node /tmp/safar-voice-session.mjs
 ```
 
 `test_ui_contract` in `tests/test_safar.py` bundles `tests/ui_contract.ts` against the real frontend `eventDispatcher` and `budget` modules to verify event acceptance, stale-edit rejection, and exact Python/TypeScript budget parity (skipped automatically if frontend dependencies aren't installed).
