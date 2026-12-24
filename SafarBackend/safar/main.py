@@ -1,0 +1,437 @@
+"""Same-origin REST and WebSocket API. One worker owns the live cancellation registry."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import os
+import secrets
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager, suppress
+from time import monotonic
+from typing import Annotated
+
+import httpx
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+from sarvamai import AsyncSarvamAI
+
+from .agent import Agent, event, pool, register_destination
+from .config import (
+    AGENT_MCP_MODULE,
+    AGENT_PACKAGE,
+    llm_model,
+    sarvam_models,
+    sarvam_ready,
+    stt_language,
+    stt_mode,
+    stt_model,
+    tts_model,
+    tts_speaker,
+)
+from .models import ROOT, Profile, RequestTurn, SavedTrip, Snapshot, Speech
+from .storage import Store
+
+logger = logging.getLogger("safar")
+origins = os.getenv(
+    "SAFAR_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000,http://localhost:4173,http://127.0.0.1:4173",
+).split(",")
+COOKIE = "safar_workspace"
+MAX_FRAME = 128 * 1024
+
+
+async def clean(db):
+    while True:
+        await asyncio.sleep(3600)
+        await asyncio.to_thread(db.cleanup)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.db = Store()
+    for profile in await app.state.db.load_destinations():
+        register_destination(profile)
+    app.state.active = {}
+    app.state.calls = defaultdict(deque)
+    key = os.getenv("SARVAM_API_KEY", "").strip()
+    async with httpx.AsyncClient(timeout=15) as client:
+        app.state.ai = (
+            AsyncSarvamAI(api_subscription_key=key, httpx_client=client) if sarvam_ready() else None
+        )
+        cleaner = asyncio.create_task(clean(app.state.db))
+        try:
+            yield
+        finally:
+            cleaner.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleaner
+            app.state.db.engine.dispose()
+
+
+app = FastAPI(title="Safar", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Content-Type", "X-Safar-Session"],
+)
+
+
+def limit(key, count):
+    calls = app.state.calls
+    queue = calls[key]
+    now = monotonic()
+    while queue and queue[0] < now - 60:
+        queue.popleft()
+    if len(queue) >= count:
+        raise HTTPException(429, "Please slow down and try again.")
+    queue.append(now)
+    if len(calls) > 4096:
+        for k, q in list(calls.items()):
+            if not q or q[-1] < now - 60:
+                del calls[k]
+
+
+@app.middleware("http")
+async def bounds(request, call_next):
+    if request.url.path.startswith("/api/"):
+        if request.headers.get("origin") and request.headers["origin"] not in origins:
+            return JSONResponse({"detail": "Origin denied"}, 403)
+        if request.method in ("POST", "PUT") and not request.url.path.endswith("/cancel"):
+            size = request.headers.get("content-length", "")
+            cap = 4 * 1024 * 1024 if request.url.path == "/api/voice/transcribe" else 512 * 1024
+            if not size.isdecimal() or len(size) > 9 or int(size) > cap:
+                return JSONResponse({"detail": "Unsupported request size"}, 413)
+        try:
+            limit(("ip", request.client.host if request.client else "local"), 300)
+        except HTTPException:
+            return JSONResponse({"detail": "Too many requests"}, 429)
+    result = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        result.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(request, exc):
+    return JSONResponse({"detail": "Invalid Safar request"}, 422)
+
+
+def invalid_number(_value):
+    raise ValueError("Invalid number")
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def owner(request: Request):
+    token = request.cookies.get(COOKIE)
+    if not token:
+        raise HTTPException(401, "Create a session first.")
+    return digest(token)
+
+
+Owner = Annotated[str, Depends(owner)]
+
+
+async def check(sid, user):
+    snap = await app.state.db.session(sid, user)
+    if not snap:
+        raise HTTPException(404, "Session not found")
+    return snap
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "model": llm_model() if app.state.ai else "catalog",
+        "sarvam": bool(app.state.ai),
+        "models": sarvam_models(),
+        "agent": {"package": AGENT_PACKAGE, "mcpModule": AGENT_MCP_MODULE},
+    }
+
+
+@app.get("/api/services")
+async def services():
+    """Inspect active travel service pool providers and capabilities (no secrets exposed)."""
+    return {
+        "capabilities": pool.summary_by_capability(),
+        "providers": pool.status(),
+    }
+
+
+@app.post("/api/sessions")
+async def create(
+    request: Request,
+    response: Response,
+    snapshot: Annotated[Snapshot, Body(embed=True)],
+):
+    token = request.cookies.get(COOKIE) or secrets.token_urlsafe(32)
+    sid = await app.state.db.create(digest(token), snapshot)
+    response.set_cookie(
+        COOKIE,
+        token,
+        max_age=60 * 60 * 24 * 90,
+        httponly=True,
+        samesite="strict",
+        secure=request.url.scheme == "https",
+    )
+    return {"sessionId": sid, "sarvam": bool(app.state.ai)}
+
+
+@app.get("/api/sessions/{sid}/snapshot")
+async def get_snapshot(sid: str, user: Owner):
+    return await check(sid, user)
+
+
+@app.put("/api/sessions/{sid}/snapshot")
+async def save_snapshot(sid: str, snapshot: Snapshot, user: Owner):
+    await check(sid, user)
+    if snapshot.sessionId != sid:
+        raise HTTPException(409, "Session mismatch")
+    return {"accepted": await app.state.db.sync(snapshot)}
+
+
+@app.get("/api/workspace")
+async def workspace(user: Owner):
+    docs = await app.state.db.documents(user)
+    return {"profile": docs.pop("profile", None), "trips": list(docs.values())}
+
+
+@app.put("/api/profile")
+async def profile(body: Profile, user: Owner):
+    await app.state.db.save(user, "profile", body.model_dump())
+    return {"saved": True}
+
+
+@app.put("/api/trips/{key}")
+async def save_trip(key: str, body: SavedTrip, user: Owner):
+    if key != body.id:
+        raise HTTPException(409, "Trip mismatch")
+    if body.destinationProfile:
+        register_destination(body.destinationProfile)
+        await app.state.db.save_destination(body.destinationProfile)
+    await app.state.db.save(user, "trip-" + key, body.model_dump())
+    return {"saved": True}
+
+
+@app.delete("/api/trips/{key}")
+async def remove_trip(key: str, user: Owner):
+    await app.state.db.save(user, "trip-" + key, None)
+    return {"deleted": True}
+
+
+def abort(sid, tid):
+    running = app.state.active.get(sid)
+    if running and running[0] == tid:
+        running[2].cancel()
+        return True
+    return False
+
+
+@app.post("/api/sessions/{sid}/turns/{tid}/cancel")
+async def cancel(sid: str, tid: str, user: Owner):
+    await check(sid, user)
+    return {"cancelled": abort(sid, tid)}
+
+
+async def run(frame, send):
+    i = frame.intent
+    db = app.state.db
+    agent = Agent(frame, db, app.state.ai, send)
+    try:
+        older = await db.replay(i)
+        if older:
+            for e in older:
+                await send(e)
+            return
+        if not await db.sync(frame.snapshot):
+            return await agent.error("stale", "The trip changed. Please retry.")
+        async with asyncio.timeout(45):
+            await agent.run()
+        await db.finish(i, agent.events, frame.snapshot.trip.id, agent.history)
+    except asyncio.CancelledError:
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await agent.emit("cancelled", reason="Stopped this turn.")
+    except Exception as exc:
+        if isinstance(exc, WebSocketDisconnect) or "websocket" in str(exc).lower():
+            return
+        logger.warning("Turn failed (%s)", type(exc).__name__)
+        await agent.error("turn_failed", "I couldn’t complete this change. Retry your request.")
+
+
+async def start(frame, send):
+    i = frame.intent
+    running = app.state.active
+    sid = i.sessionId
+    if i.type == "user.turn.cancel":
+        abort(sid, i.payload.get("turnId", i.turnId))
+        return
+    prior = running.get(sid)
+    if prior:
+        if prior[1] > i.stateRevision:
+            return
+        if prior[3] == i.intentId:
+            await asyncio.shield(prior[2])
+            for e in await app.state.db.replay(i) or []:
+                await send(e)
+            return
+        prior[2].cancel()
+    task = asyncio.create_task(run(frame, send))
+    running[sid] = (i.turnId, i.stateRevision, task, i.intentId)
+    try:
+        await task
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():
+            raise
+    finally:
+        if running.get(sid) and running[sid][2] is task:
+            running.pop(sid, None)
+
+
+@app.post("/api/intents")
+async def intents(frame: RequestTurn, user: Owner):
+    await check(frame.intent.sessionId, user)
+    limit(("turn", user), 120)
+    events = []
+
+    async def collect(e):
+        events.append(e)
+
+    await start(frame, collect)
+    return {"events": events}
+
+
+@app.websocket("/ws/safar")
+async def socket(ws: WebSocket, sessionId: str):
+    token = ws.cookies.get(COOKIE)
+    if not token or (ws.headers.get("origin") and ws.headers["origin"] not in origins):
+        return await ws.close(code=1008)
+    user = digest(token)
+    if not await app.state.db.session(sessionId, user):
+        return await ws.close(code=1008)
+    await ws.accept()
+    tasks = set()
+    try:
+        while True:
+            raw = await ws.receive_text()
+            if len(raw) > MAX_FRAME:
+                return await ws.close(code=1009)
+            try:
+                limit(("socket", user), 200)
+                data = json.loads(raw, parse_constant=invalid_number)
+                if not isinstance(data, dict):
+                    raise ValueError()
+                if data.get("type") == "client.ping":
+                    await ws.send_json(
+                        {
+                            "type": "server.pong",
+                            "ts": data.get("ts") if isinstance(data.get("ts"), int) else 0,
+                        }
+                    )
+                elif (
+                    data.get("type") == "client.cancel_turn" and data.get("sessionId") == sessionId
+                ):
+                    abort(sessionId, data.get("turnId"))
+                elif data.get("type") == "client.intent":
+                    frame = RequestTurn.model_validate(data)
+                    if frame.intent.sessionId != sessionId:
+                        raise ValueError()
+                    limit(("turn", user), 120)
+                    task = asyncio.create_task(start(frame, ws.send_json))
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
+                else:
+                    raise ValueError()
+            except HTTPException:
+                return await ws.close(code=1008)
+            except (ValueError, ValidationError, RecursionError):
+                await ws.send_json(
+                    event(
+                        sessionId,
+                        "invalid",
+                        "error",
+                        code="invalid_frame",
+                        message="Invalid trip request.",
+                        retryable=True,
+                    )
+                )
+    except WebSocketDisconnect:
+        pass
+    except KeyError:
+        await ws.close(code=1003)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def voice(request: Request, user: Owner):
+    if not app.state.ai:
+        raise HTTPException(503, "Sarvam is not configured.")
+    sid = request.headers.get("x-safar-session")
+    if not sid:
+        raise HTTPException(401, "Missing session")
+    await check(sid, user)
+    limit(("voice", user), 30)
+    return app.state.ai
+
+
+@app.post("/api/voice/transcribe")
+async def transcribe(request: Request, ai=Depends(voice)):
+    mime = request.headers.get("content-type", "").split(";")[0]
+    if mime not in ("audio/webm", "audio/mp4", "audio/ogg", "audio/wav"):
+        raise HTTPException(415, "Unsupported audio format.")
+    data = await request.body()
+    if not data:
+        raise HTTPException(422, "Empty recording")
+    try:
+        result = await ai.speech_to_text.transcribe(
+            file=("voice." + mime.split("/")[-1], data, mime),
+            model=stt_model(),
+            language_code=stt_language(),
+            mode=stt_mode(),
+            request_options={"max_retries": 0},
+        )
+        return {"text": result.transcript[:2000]}
+    except Exception:
+        raise HTTPException(502, "Could not transcribe this recording. Try typing.") from None
+
+
+@app.post("/api/voice/speak")
+async def speak(body: Speech, ai=Depends(voice)):
+    try:
+        result = await ai.text_to_speech.convert(
+            text=body.text,
+            language_code=body.language,
+            model=tts_model(),
+            speaker=tts_speaker(),
+            output_audio_codec="wav",
+            request_options={"max_retries": 0},
+        )
+        return Response(base64.b64decode(result.audios[0], validate=True), media_type="audio/wav")
+    except Exception:
+        raise HTTPException(502, "Voice playback unavailable.") from None
+
+
+dist = ROOT.parent / "SafarUI" / "dist"
+if (dist / "index.html").exists():
+    app.mount("/", StaticFiles(directory=dist, html=True))

@@ -1,0 +1,319 @@
+"""Small transactional repository. All blocking DB work runs outside the event loop."""
+
+import asyncio
+import os
+import time
+from uuid import uuid4
+
+from sqlalchemy import (
+    JSON,
+    Column,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    create_engine,
+    delete,
+    insert,
+    select,
+    update,
+)
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+from .models import ROOT
+
+meta = MetaData()
+sessions = Table(
+    "sessions",
+    meta,
+    Column("id", String, primary_key=True),
+    Column("owner", String, index=True),
+    Column("revision", Integer),
+    Column("snapshot", JSON),
+    Column("updated", Integer, index=True),
+)
+turns = Table(
+    "turns",
+    meta,
+    Column("session", String, primary_key=True),
+    Column("intent", String, primary_key=True),
+    Column("events", JSON),
+    Column("created", Integer, index=True),
+)
+conversations = Table(
+    "conversations",
+    meta,
+    Column("session", String, primary_key=True),
+    Column("trip", String, primary_key=True),
+    Column("history", JSON, nullable=False),
+    Column("updated", Integer, index=True),
+)
+docs = Table(
+    "workspace",
+    meta,
+    Column("owner", String, primary_key=True),
+    Column("id", String, primary_key=True),
+    Column("document", JSON),
+    Column("updated", Integer),
+)
+previews = Table(
+    "previews",
+    meta,
+    Column("session", String, primary_key=True),
+    Column("token", String),
+    Column("selection", JSON),
+    Column("preview", JSON),
+    Column("expires", Integer),
+    Column("reference", String),
+)
+destinations = Table(
+    "destinations",
+    meta,
+    Column("id", String, primary_key=True),
+    Column("profile", JSON, nullable=False),
+    Column("updated", Integer, index=True),
+)
+
+
+def background(fn):
+    async def run(*args, **kwargs):
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    return run
+
+
+def selection(t):
+    return t.model_dump(
+        exclude={
+            "customItinerary",
+            "candidateDestinationIds",
+            "savedExperienceIds",
+            "dismissedExperienceIds",
+        }
+    )
+
+
+class Store:
+    def __init__(self):
+        if not os.getenv("DATABASE_URL"):
+            path = ROOT / "safar.sqlite"
+            path.touch(mode=0o600, exist_ok=True)
+            path.chmod(0o600)
+        self.engine = create_engine(
+            os.getenv("DATABASE_URL") or f"sqlite:///{ROOT / 'safar.sqlite'}",
+            pool_pre_ping=True,
+        )
+        self.upsert = pg_insert if self.engine.dialect.name == "postgresql" else sqlite_insert
+        meta.create_all(self.engine)
+        self.cleanup()
+
+    def cleanup(self):
+        with self.engine.begin() as db:
+            now = int(time.time())
+            db.execute(delete(sessions).where(sessions.c.updated < now - 86400))
+            db.execute(delete(conversations).where(conversations.c.updated < now - 86400))
+            db.execute(delete(turns).where(turns.c.created < now - 86400))
+            db.execute(delete(previews).where(previews.c.expires < now - 86400))
+            db.execute(delete(destinations).where(destinations.c.updated < now - 86400 * 30))
+
+    @background
+    def create(self, owner, snap):
+        sid = "sess_" + uuid4().hex
+        with self.engine.begin() as db:
+            db.execute(
+                insert(sessions).values(
+                    id=sid,
+                    owner=owner,
+                    revision=snap.stateRevision,
+                    snapshot={**snap.model_dump(), "sessionId": sid},
+                    updated=int(time.time()),
+                )
+            )
+        return sid
+
+    @background
+    def session(self, sid, owner):
+        with self.engine.connect() as db:
+            return db.scalar(
+                select(sessions.c.snapshot).where(
+                    sessions.c.id == sid,
+                    sessions.c.owner == owner,
+                    sessions.c.updated > time.time() - 86400,
+                )
+            )
+
+    @background
+    def sync(self, snap):
+        with self.engine.begin() as db:
+            result = db.execute(
+                update(sessions)
+                .where(
+                    sessions.c.id == snap.sessionId,
+                    sessions.c.revision <= snap.stateRevision,
+                )
+                .values(
+                    snapshot=snap.model_dump(),
+                    revision=snap.stateRevision,
+                    updated=int(time.time()),
+                )
+            )
+            return result.rowcount == 1
+
+    @background
+    def replay(self, i):
+        with self.engine.connect() as db:
+            return db.scalar(
+                select(turns.c.events).where(
+                    turns.c.session == i.sessionId, turns.c.intent == i.intentId
+                )
+            )
+
+    @background
+    def history(self, snapshot):
+        with self.engine.connect() as db:
+            history = db.scalar(
+                select(conversations.c.history).where(
+                    conversations.c.session == snapshot.sessionId,
+                    conversations.c.trip == snapshot.trip.id,
+                    conversations.c.updated > time.time() - 86400,
+                )
+            )
+        if history:
+            return history
+        # Saved trips may be opened in a fresh session. Never import system instructions.
+        turns = snapshot.recentConversation
+        return [
+            message.model_dump()
+            for a, b in zip(turns, turns[1:], strict=False)
+            if a.role == "user" and b.role == "safar"
+            for message in (a, b)
+        ]
+
+    @background
+    def finish(self, i, events, trip_id=None, history=None):
+        with self.engine.begin() as db:
+            inserted = db.execute(
+                self.upsert(turns)
+                .values(
+                    session=i.sessionId,
+                    intent=i.intentId,
+                    events=events,
+                    created=int(time.time()),
+                )
+                .on_conflict_do_nothing()
+            )
+
+            # Commit a full exchange and its replay record together, exactly once.
+            if not inserted.rowcount or history is None or not trip_id:
+                return
+            reply = next(
+                (e["text"] for e in reversed(events) if e["type"] == "agent.message.complete"), None
+            )
+            if not reply or i.type not in ("user.message", "user.voice"):
+                return
+            messages = [
+                *history,
+                {"role": "user", "text": (i.unfinished + " " + i.payload["text"]).strip()[-2000:]},
+                {"role": "safar", "text": reply},
+            ]
+            values = dict(history=messages[-24:], updated=int(time.time()))
+            db.execute(
+                self.upsert(conversations)
+                .values(session=i.sessionId, trip=trip_id, **values)
+                .on_conflict_do_update(index_elements=["session", "trip"], set_=values)
+            )
+
+    @background
+    def issue(self, sid, t, preview):
+        token = uuid4().hex
+        data = dict(
+            token=token,
+            selection=selection(t),
+            preview=preview,
+            expires=int(time.time()) + 600,
+            reference=None,
+        )
+        with self.engine.begin() as db:
+            db.execute(
+                self.upsert(previews)
+                .values(session=sid, **data)
+                .on_conflict_do_update(index_elements=["session"], set_=data)
+            )
+        return token
+
+    @background
+    def respond(self, sid, token, t, approved):
+        with self.engine.begin() as db:
+            query = (
+                (previews.c.session == sid)
+                & (previews.c.token == token)
+                & (previews.c.expires >= int(time.time()))
+                & previews.c.reference.is_(None)
+            )
+            row = db.execute(select(previews).where(query)).first()
+            if not row or row.selection != selection(t):
+                return None
+            ref = "SAMPLE-" + uuid4().hex[:10].upper() if approved else "rejected"
+            # Single-use token even under simultaneous confirmation attempts.
+            if db.execute(update(previews).where(query).values(reference=ref)).rowcount != 1:
+                return None
+            return ref
+
+    @background
+    def documents(self, owner):
+        with self.engine.connect() as db:
+            return dict(
+                db.execute(
+                    select(docs.c.id, docs.c.document)
+                    .where(docs.c.owner == owner)
+                    .order_by(docs.c.updated.desc())
+                ).all()
+            )
+
+    @background
+    def save(self, owner, key, value):
+        with self.engine.begin() as db:
+            if value is None:
+                db.execute(delete(docs).where(docs.c.owner == owner, docs.c.id == key))
+            else:
+                data = dict(document=value, updated=int(time.time()))
+                db.execute(
+                    self.upsert(docs)
+                    .values(owner=owner, id=key, **data)
+                    .on_conflict_do_update(index_elements=["owner", "id"], set_=data)
+                )
+
+    @background
+    def save_destination(self, profile: dict):
+        key = profile.get("id")
+        if not isinstance(key, str) or not key:
+            return
+        with self.engine.begin() as db:
+            data = dict(profile=profile, updated=int(time.time()))
+            db.execute(
+                self.upsert(destinations)
+                .values(id=key, **data)
+                .on_conflict_do_update(index_elements=["id"], set_=data)
+            )
+
+    @background
+    def load_destination(self, dest_id: str):
+        with self.engine.connect() as db:
+            return db.scalar(
+                select(destinations.c.profile).where(
+                    destinations.c.id == dest_id,
+                    destinations.c.updated > time.time() - 86400 * 30,
+                )
+            )
+
+    @background
+    def load_destinations(self):
+        with self.engine.connect() as db:
+            return list(
+                db.scalars(
+                    select(destinations.c.profile).where(
+                        destinations.c.updated > time.time() - 86400 * 30
+                    )
+                ).all()
+            )
