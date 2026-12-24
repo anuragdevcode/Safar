@@ -1,0 +1,747 @@
+"""Turn orchestration. Only this module translates plans into allowed UI actions."""
+
+import asyncio
+import json
+import re
+import time
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from ..models import PLACES, Decision, Preferences, RequestTurn, Trip
+from . import research
+from .language import MODEL, decide, narrate
+from .planning import choices, estimate_budget_with_live, itinerary, preview
+from .providers import get_destination, register_destination
+
+
+def uid():
+    return uuid4().hex
+
+
+def event(sid, turn, kind, **body):
+    return dict(
+        eventId=uid(),
+        timestamp=datetime.now(UTC).isoformat(),
+        sessionId=sid,
+        turnId=turn,
+        type="agent." + kind,
+        source="agent",
+        **body,
+    )
+
+
+def money(value):
+    return f"₹{value:,}"
+
+
+async def tool(name, **kwargs):
+    # Use the same validated FastMCP registry as the standalone stdio server.
+    content = await research.mcp.call_tool(name, kwargs)
+    return json.loads(content[0].text)
+
+
+def revise(s, d):
+    """Merge validated changes without erasing manual choices or unrelated preferences."""
+    t = s.trip.model_copy(deep=True)
+    pref = s.preferences.model_copy(deep=True)
+    changing = bool(d.destinationId and d.destinationId != t.destinationId)
+    if changing:
+        t.destinationId = d.destinationId
+        t.days = get_destination(d.destinationId)["defaultDays"]
+        t.selectedExperienceIds = []
+        t.customItinerary = None
+    if d.month and d.month != t.month:
+        t.startDate = None
+    for key, value in d.model_dump(exclude_none=True).items():
+        if key in Trip.model_fields:
+            setattr(t, key, value)
+        if key in Preferences.model_fields:
+            setattr(pref, key, value)
+    dest = get_destination(t.destinationId)
+    if not dest:
+        return t, pref
+    tr, stay, _ = choices(t)
+    t.transportMode = tr["mode"]
+    t.stayStyle = stay["style"]
+    if d.task == "cheaper":
+        t.transportMode = min(dest["transportOptions"], key=lambda a: a["costPerPersonRoundTrip"])[
+            "mode"
+        ]
+        t.stayStyle = min(dest["stayOptions"], key=lambda a: a["costPerPersonPerNight"])["style"]
+    if d.comfortLevel and not d.stayStyle:
+        alt = next(
+            (
+                x
+                for x in dest["stayOptions"]
+                if x["style"] == ("guesthouse" if d.comfortLevel == "Comfort" else "hostel")
+            ),
+            None,
+        )
+        if alt:
+            t.stayStyle = alt["style"]
+    eligible = [a for a in dest["experiences"] if a["id"] not in t.dismissedExperienceIds]
+    available = {a["id"] for a in eligible}
+    selected = t.selectedExperienceIds
+    if changing or d.interests:
+        recommended = sorted(
+            eligible,
+            key=lambda a: (
+                a["category"] not in pref.interests,
+                a["effort"] == "Active" and pref.accessibility != "Standard access",
+                a["id"] not in t.savedExperienceIds,
+            ),
+        )
+        if changing:
+            selected = [a["id"] for a in recommended[: min(3, t.days * 2)]]
+        elif d.interests:
+            for interest in d.interests:
+                item = next((a for a in recommended if a["category"] == interest), None)
+                if item:
+                    selected.append(item["id"])
+    if d.task == "relax":
+        selected = [a["id"] for a in eligible if a["id"] in selected and a["effort"] != "Active"]
+        selected.extend(a["id"] for a in eligible if a["category"] == "calm")
+    t.selectedExperienceIds = list(
+        dict.fromkeys(x for x in selected + d.add if x in available and x not in d.remove)
+    )
+    return t, pref
+
+
+class Agent:
+    def __init__(self, frame: RequestTurn, db, ai, send):
+        self.i = frame.intent
+        self.s = frame.snapshot
+        self.db = db
+        self.ai = ai
+        self.send = send
+        self.events = []
+        self.history = None
+        self.meta = "Catalog planner"
+
+    def dialogue(self):
+        if self.i.unfinished:
+            return [*self.history, {"role": "user", "text": self.i.unfinished}]
+        return self.history
+
+    async def emit(self, kind, **data):
+        e = event(
+            self.i.sessionId,
+            self.i.turnId,
+            kind,
+            stateRevision=self.i.stateRevision,
+            enforceRevision=True,
+            originIntent=self.i.type,
+            **data,
+        )
+        self.events.append(e)
+        await self.send(e)
+
+    async def action(self, name, **payload):
+        await self.emit(
+            "action",
+            action=name,
+            payload=payload,
+            partial=payload.get("status") == "partial",
+        )
+
+    async def status(self, status, message=""):
+        await self.emit(
+            "status",
+            status=status,
+            message=message,
+            isResearching=status == "researching",
+        )
+
+    async def error(self, code, message):
+        await self.emit("error", code=code, message=message, retryable=True)
+
+    async def reply(self, text, prompts=None, request=None):
+        mid = uid()
+        if request and self.meta == MODEL:
+            full = ""
+            try:
+                async for chunk in narrate(
+                    self.ai,
+                    request,
+                    self.s,
+                    text,
+                    self.dialogue(),
+                    voice=self.i.type == "user.voice",
+                ):
+                    if len(full) + len(chunk) > 1500:
+                        break
+                    full += chunk
+                    await self.emit("message.delta", messageId=mid, delta=chunk, partial=True)
+                # An interrupted or token-limited final sentence must not reach TTS.
+                complete = re.match(r"(?s)^(.+[.!?।])(?:\s+[^.!?।]*)?$", full.strip())
+                if complete:
+                    text = complete[1]
+                elif full.strip() and len(full) < 500:
+                    text = full.strip()
+            except Exception:
+                self.meta = "Catalog planner · narration unavailable"
+        await self.emit(
+            "message.complete",
+            messageId=mid,
+            text=text[:4000],
+            meta=self.meta,
+            quickPrompts=prompts or [],
+        )
+
+    async def investigate(self, t, pref, today, *, reuse_resolved=False):
+        dest = get_destination(t.destinationId)
+        await self.status("researching", f"Checking {dest['name']} for {t.month}")
+        jobs = {
+            "activities": (
+                "Activities",
+                "search_activities",
+                dict(interests=pref.interests),
+            ),
+            "weather": (
+                "Weather",
+                "get_weather",
+                dict(month=t.month, today=today, start_date=t.startDate, days=t.days),
+            ),
+            "route": (
+                "Route",
+                "calculate_route",
+                dict(mode=t.transportMode, origin=t.origin),
+            ),
+        }
+        if not reuse_resolved:
+            jobs["transit"] = (
+                "Transport options",
+                "search_transport",
+                dict(
+                    origin=t.origin,
+                    start_date=t.startDate,
+                    days=t.days,
+                    travellers=t.travellers,
+                ),
+            )
+            jobs["stay"] = (
+                "Stays",
+                "search_hotels",
+                dict(start_date=t.startDate, days=t.days, travellers=t.travellers),
+            )
+        steps = {
+            k: dict(id=k, label=v[0], status="active", detail="Checking…") for k, v in jobs.items()
+        }
+        live_options = dest["transportOptions"] if reuse_resolved else None
+        live_hotels = dest["stayOptions"] if reuse_resolved else None
+        if reuse_resolved:
+            tr_src = (dest.get("sources") or {}).get("transport") or "Safar services pool"
+            st_src = (dest.get("sources") or {}).get("stays") or "Safar services pool"
+            tr_live = any(o.get("confidence") == "verified" for o in live_options)
+            st_live = any(h.get("confidence") == "verified" for h in live_hotels)
+            await self.action("showTransportOptions", options=live_options, status="success")
+            await self.action("showHotels", hotels=live_hotels, status="success")
+            steps["transit"] = dict(
+                id="transit",
+                label="Transport options",
+                status="done",
+                detail=f"{tr_src} · {len(live_options)} {'live' if tr_live else 'est.'} options",
+                source=tr_src,
+            )
+            steps["stay"] = dict(
+                id="stay",
+                label="Stays",
+                status="done",
+                detail=f"{st_src} · {len(live_hotels)} {'live' if st_live else 'est.'} stays",
+                source=st_src,
+            )
+        await self.action(
+            "setResearchProgress",
+            steps=list(steps.values()),
+            status="partial",
+            isResearching=True,
+        )
+
+        async def lookup(k, name, args):
+            return k, await tool(name, destination=t.destinationId, **args)
+
+        weather = None
+        async with asyncio.TaskGroup() as group:
+            tasks = [
+                group.create_task(lookup(k, name, args)) for k, (_, name, args) in jobs.items()
+            ]
+            for completed in asyncio.as_completed(tasks):
+                key, data = await completed
+                detail = data["source"]
+                if key == "transit":
+                    live_options = data["options"]
+                    await self.action(
+                        "showTransportOptions",
+                        options=data["options"],
+                        status="success",
+                    )
+                    tag = "live" if data.get("livePriced") else "est."
+                    detail += f" · {len(data['options'])} {tag} options"
+                elif key == "stay":
+                    live_hotels = data["hotels"]
+                    await self.action("showHotels", hotels=data["hotels"], status="success")
+                    tag = "live" if data.get("livePriced") else "est."
+                    detail += f" · {len(data['hotels'])} {tag} stays"
+                elif key == "activities":
+                    await self.action(
+                        "setExperienceResults",
+                        experiences=data["activities"],
+                        status="success",
+                    )
+                    detail += f" · {len(data['activities'])} ideas"
+                elif key == "weather":
+                    weather = data["weather"]
+                    if weather:
+                        detail += f" · {weather['monthLabel']}, {weather['tempLow']}–{weather['tempHigh']}°C"
+                elif key == "route":
+                    await self.action(
+                        "displayRoute",
+                        destinationId=t.destinationId,
+                        routePoints=data["points"],
+                        visible=bool(data["points"]),
+                    )
+                    if "km" in data:
+                        detail += f" · ~{data['km']} km, {data['minutes']} min driving"
+                steps[key] = {
+                    **steps[key],
+                    "status": "done",
+                    "detail": detail,
+                    "source": data["source"],
+                    "retrievedAt": data["retrievedAt"],
+                }
+                await self.action(
+                    "setResearchProgress",
+                    steps=list(steps.values()),
+                    status="partial",
+                    isResearching=True,
+                    weather=weather,
+                )
+        cost = estimate_budget_with_live(
+            t, transport_options=live_options, stay_options=live_hotels
+        )
+        steps["budget"] = dict(
+            id="budget",
+            label="Estimated budget",
+            status="done",
+            detail=f"{money(cost['totalPerPerson'])} each · {money(cost['groupTotal'])} group",
+        )
+        await self.action(
+            "setResearchProgress",
+            steps=list(steps.values()),
+            status="success",
+            isResearching=False,
+            weather=weather,
+        )
+        return weather, live_options, live_hotels
+
+    async def booking(self, t, *, transport_options=None, stay_options=None):
+        is_dynamic = t.destinationId not in PLACES
+        if transport_options is None or stay_options is None:
+            tr_res, st_res = await asyncio.gather(
+                tool(
+                    "search_transport",
+                    destination=t.destinationId,
+                    origin=t.origin,
+                    start_date=t.startDate,
+                    days=t.days,
+                    travellers=t.travellers,
+                ),
+                tool(
+                    "search_hotels",
+                    destination=t.destinationId,
+                    start_date=t.startDate,
+                    days=t.days,
+                    travellers=t.travellers,
+                ),
+            )
+            transport_options = transport_options or tr_res.get("options") or None
+            stay_options = stay_options or st_res.get("hotels") or None
+        transit_pick, _, _ = choices(
+            t, transport_options=transport_options, stay_options=stay_options
+        )
+        has_verified_origin = transit_pick.get("confidence") == "verified"
+        if (
+            not is_dynamic
+            and not has_verified_origin
+            and (not t.origin or t.origin.lower() not in ("delhi", "new delhi"))
+        ):
+            return await self.error(
+                "origin",
+                "The catalog has sample fares from Delhi only. Check your route with the operator.",
+            )
+        draft = preview(t, transport_options=transport_options, stay_options=stay_options)
+        token = await self.db.issue(self.i.sessionId, t, draft)
+        if self.s.view in ("stays", "map"):
+            await self.action("generateItineraryView", view="tickets")
+        await self.action("showBookingPreview", preview=draft, status="awaiting_confirmation")
+        await self.emit(
+            "confirmation.requested",
+            confirmation=dict(
+                id=token,
+                kind="booking",
+                title="Approve this sample estimate?",
+                description=f"{money(draft['groupTotal'])} for the group. Expires in 10 minutes.",
+                confirmLabel="Approve sample",
+                rejectLabel="Keep editing",
+                irreversible=False,
+            ),
+        )
+        await self.reply(
+            "Review the itemized estimate. Only the approval button saves a sample reference. No tickets will be booked."
+        )
+        await self.status("awaiting_confirmation", "Review your estimate")
+
+    async def confirm(self):
+        p = self.i.payload
+        token = p["confirmationId"]
+        ref = None
+        if token == self.s.pendingConfirmationId:
+            ref = await self.db.respond(self.i.sessionId, token, self.s.trip, p["approved"])
+        if not ref:
+            return await self.error(
+                "preview_expired",
+                "This estimate has changed, expired or already been used. Request a new preview.",
+            )
+        await self.emit(
+            "preview.resolved",
+            confirmationId=token,
+            approved=p["approved"],
+            reference=ref if p["approved"] else None,
+        )
+        await self.reply(
+            f"Saved {ref}. No reservation or payment was made."
+            if p["approved"]
+            else "Preview closed. You can keep editing."
+        )
+        await self.status("idle")
+
+    async def run(self):
+        i, s = self.i, self.s
+        p = i.payload
+        kind = i.type.removeprefix("user.")
+        if s.trip.destinationId and not get_destination(s.trip.destinationId):
+            cached = await self.db.load_destination(s.trip.destinationId)
+            if cached:
+                register_destination(cached)
+        if kind == "confirmation.respond":
+            return await self.confirm()
+        if kind == "booking.request":
+            if not s.trip.destinationId or not get_destination(s.trip.destinationId):
+                return await self.error("destination", "Choose a destination first.")
+            return await self.booking(s.trip)
+        chat = kind in ("voice", "message")
+        text = p.get("text", "") if chat else ""
+        if kind == "voice":
+            await self.emit("transcript", text=text, isFinal=True)
+        if chat:
+            await self.status("understanding", "Reading your trip details")
+            self.history = await self.db.history(s)
+            d, self.meta = await decide(self.ai, text, s, self.dialogue())
+            if d.task == "conversation":
+                # Greetings and recall questions must not trigger research or change the trip.
+                await self.reply("What would you like to explore about your trip?", request=text)
+                return await self.status("idle")
+        else:
+            # Manual intents include the post-edit snapshot. Do not apply toggles twice.
+            d = Decision()
+            if kind in ("destination.select", "inspiration.submit"):
+                key = p.get("destinationId") or p.get("matchedDestinationId")
+                if isinstance(key, str) and get_destination(key):
+                    d.destinationId = key
+                elif isinstance(key, str) and key.strip():
+                    d.destinationQuery = key.replace("-", " ").strip()
+                else:
+                    d.task = "compare"
+            elif kind == "map.select":
+                d.focus = p.get("experienceId")
+            elif kind in ("cover.select", "experience.save", "itinerary.edit", "undo"):
+                return await self.status("idle")
+            elif kind == "trip.update":
+                if p.get("view") in ("journal", "itinerary"):
+                    d.view = p["view"]
+                if "interests" in p:
+                    d.interests = s.preferences.interests
+        if d.task == "undo":
+            await self.action("undoTrip")
+            if chat:
+                await self.reply("I’ve requested an undo of the last trip change.")
+            return await self.status("idle")
+        # Dynamically resolve any destination outside the 7 curated catalog places.
+        just_resolved = False
+        query_name = d.destinationQuery or (
+            d.destinationId.replace("-", " ")
+            if d.destinationId and not get_destination(d.destinationId)
+            else None
+        )
+        if query_name:
+            await self.status("researching", f"Researching {query_name} across services")
+            resolved = await tool(
+                "resolve_destination",
+                query=query_name,
+                origin=d.origin or s.trip.origin,
+                start_date=d.startDate or s.trip.startDate,
+                days=d.days or s.trip.days,
+                travellers=d.travellers or s.trip.travellers,
+                month=d.month or s.trip.month,
+            )
+            profile = resolved.get("destination")
+            if profile:
+                register_destination(profile)
+                if resolved.get("isDynamic"):
+                    await self.db.save_destination(profile)
+                    just_resolved = True
+                d.destinationId = profile["id"]
+                d.destinationQuery = None
+            else:
+                await self.reply(
+                    f"I couldn’t locate {query_name} right now. Try another city name or compare catalog trips.",
+                    request=text,
+                )
+                return await self.status("idle")
+        t, pref = revise(s, d)
+        changes = {
+            k: v
+            for k, v in {**t.model_dump(), **pref.model_dump()}.items()
+            if k
+            in (
+                "origin",
+                "travellers",
+                "month",
+                "startDate",
+                "days",
+                "budgetPerPerson",
+                "transportMode",
+                "stayStyle",
+                "dateFlexibility",
+                "dietary",
+                "accessibility",
+                "comfortLevel",
+                "interests",
+            )
+            and v != getattr(s.trip, k, getattr(s.preferences, k, None))
+        }
+        if d.task == "compare" or not t.destinationId:
+            if changes:
+                await self.action("updateTripDetails", **changes)
+            matches = (
+                await tool(
+                    "search_places",
+                    budget=t.budgetPerPerson,
+                    month=t.month,
+                    interests=pref.interests,
+                )
+            )["places"]
+            await self.action(
+                "setCandidateDestinations",
+                destinationIds=[a["id"] for a in matches],
+                budgetPerPerson=t.budgetPerPerson,
+            )
+            intro = (
+                "I couldn’t identify a destination from the filename or link. "
+                if kind == "inspiration.submit"
+                else ""
+            )
+            await self.reply(
+                intro
+                + "I can compare these catalog trips from Delhi. "
+                + ", ".join(
+                    f"{a['name']} (~{money(a['typicalWeekendBudget'])})" for a in matches[:3]
+                )
+                + ". Which one sounds good?",
+                ["Plan a trip to " + a["name"] for a in matches[:3]],
+                text,
+            )
+            return await self.status("idle")
+        dest = get_destination(t.destinationId)
+        is_dynamic = t.destinationId not in PLACES
+        changing = t.destinationId != s.trip.destinationId
+        if changing:
+            extra = {"destination": dest} if is_dynamic else {}
+            await self.action(
+                "setDestination",
+                destinationId=t.destinationId,
+                phase="conversation",
+                view="explore",
+                **extra,
+            )
+            changes["days"] = t.days
+        if chat and d.task == "plan" and not d.view and (changing or s.view == "explore"):
+            if d.interests or d.add or d.remove or d.transportMode or d.stayStyle:
+                changes["phase"] = "discovery"
+            elif d.travellers or d.month or d.budgetPerPerson:
+                changes["phase"] = "details"
+        if changes:
+            await self.action("updateTripDetails", **changes)
+        selected = changing or t.selectedExperienceIds != s.trip.selectedExperienceIds
+        if selected:
+            await self.action(
+                "setExperienceResults",
+                experiences=dest["experiences"],
+                selectedIds=t.selectedExperienceIds,
+                status="success",
+            )
+        transit, stay, acts = choices(t)
+        cost = estimate_budget_with_live(t)
+        view = d.view or ("explore" if changing else s.view)
+        if d.task == "relax":
+            view = "itinerary"
+        rebuild = (
+            selected
+            or bool(changes.keys() & {"origin", "days", "transportMode", "stayStyle"})
+            or kind
+            in (
+                "destination.select",
+                "inspiration.submit",
+                "transport.select",
+                "stay.select",
+                "experience.toggle",
+                "experience.dismiss",
+                "retry",
+            )
+            or kind == "trip.update"
+            and any(
+                x in p for x in ("days", "origin", "alternativeId", "transportMode", "stayStyle")
+            )
+        )
+        unscheduled = []
+        if t.customItinerary and not rebuild:
+            scheduled_ids = {stop.experienceId for stop in t.customItinerary}
+            unscheduled = [a["title"] for a in acts if a["id"] not in scheduled_ids]
+        if d.view or rebuild or d.task == "relax":
+            args = {"view": view}
+            if rebuild or not t.customItinerary:
+                args["stops"], unscheduled = itinerary(t)
+            await self.action("generateItineraryView", **args)
+        if d.task == "preview":
+            return await self.booking(t)
+        focus = next((a for a in dest["experiences"] if a["id"] == d.focus), None)
+        if focus:
+            await self.action("highlightLocation", targetId=focus["id"], durationMs=5000)
+            await self.action(
+                "focusMap",
+                targetId=focus["id"],
+                center=focus["coords"],
+                zoom=13,
+                mode="local",
+            )
+        if d.task == "cover":
+            await self.action("setCoverImage", url=dest["galleryImages"][-1])
+        if chat and (selected or changes) and not changing:
+            await self.action(
+                "updateBudget",
+                highlightChange=dict(
+                    summary=f"{transit['label']} · {stay['name']}"[:200],
+                    details=[
+                        f"{money(cost['totalPerPerson'])} each for {len(acts)} activities, travel, meals and stay"
+                    ],
+                    affectedIds=(["transport", "stay"] + t.selectedExperienceIds)[:24],
+                    timestamp=int(time.time() * 1000),
+                ),
+            )
+        weather = dest["weather"].get(t.month, dest["weather"]["default"])
+        live_options = None
+        live_hotels = None
+        if (
+            changing
+            or d.task == "weather"
+            or kind in ("destination.select", "inspiration.submit", "retry", "transport.select")
+            or (bool(t.startDate) and ("days" in changes or "days" in p))
+            or "startDate" in changes
+            or "month" in changes
+            or "transportMode" in changes
+            or "origin" in changes
+            or (
+                bool(p.keys() & {"month", "origin", "alternativeId", "transportMode"})
+                and kind == "trip.update"
+            )
+            or d.interests
+        ):
+            weather, live_options, live_hotels = await self.investigate(
+                t,
+                pref,
+                bool(re.search("today|now|currently|आज", text, re.IGNORECASE)),
+                reuse_resolved=just_resolved,
+            )
+            if live_options or live_hotels:
+                if is_dynamic and not just_resolved:
+                    updated = {
+                        **dest,
+                        **({"transportOptions": live_options} if live_options else {}),
+                        **({"stayOptions": live_hotels} if live_hotels else {}),
+                    }
+                    register_destination(updated)
+                    await self.db.save_destination(updated)
+                    dest = updated
+                transit, stay, acts = choices(
+                    t, transport_options=live_options, stay_options=live_hotels
+                )
+                cost = estimate_budget_with_live(
+                    t, transport_options=live_options, stay_options=live_hotels
+                )
+        if chat or kind in ("inspiration.submit", "destination.select", "retry"):
+            has_live_price = (
+                transit.get("confidence") == "verified" or stay.get("confidence") == "verified"
+            )
+            summary = f"{t.origin} to {dest['name']} in {t.startDate or t.month}, {t.days} days for {t.travellers}. {transit['label']} and {stay['name']} bring the {'live/estimated mix' if has_live_price else 'estimate'} to {money(cost['totalPerPerson'])} each ({money(cost['groupTotal'])} total)."
+            intro = (
+                changing
+                and d.task == "plan"
+                and not any(
+                    [
+                        d.month,
+                        d.travellers,
+                        d.budgetPerPerson,
+                        d.days,
+                        d.interests,
+                        d.view,
+                        d.transportMode,
+                        d.stayStyle,
+                        d.add,
+                    ]
+                )
+            )
+            if intro:
+                summary = f"{dest['name']} works well in {', '.join(dest['bestMonths'][:3])}. How many people are travelling?"
+            elif focus and d.task == "details":
+                summary = f"{focus['title']} · {focus['rationale']} Allow {focus['duration']}, around {focus['bestTime']}. {focus['costLabel']}."
+            elif d.task == "weather":
+                summary = f"{dest['name']} · {weather['monthLabel']}, {weather['tempLow']}–{weather['tempHigh']}°C. {weather['summary']} Suggested months include {', '.join(dest['bestMonths'])}."
+            elif d.task == "playlist":
+                music = research.suggest_playlist(t.destinationId, t.transportMode)
+                summary = f"For your {music['duration']} ride, try {music['theme']}. Search Spotify for that theme."
+            elif view == "journal":
+                summary = "Your travel journal includes your route, budget and packing checklist. You can save it or export a copy."
+            elif view == "itinerary":
+                scheduled = [a["title"] for a in acts if a["title"] not in unscheduled]
+                if scheduled:
+                    summary += " Scheduled stops include " + ", ".join(scheduled[:4]) + "."
+            elif d.interests or d.add:
+                summary += " Picks include " + ", ".join(a["title"] for a in acts[:4]) + "."
+            elif d.travellers or d.month:
+                summary += " Which do you prefer, local food, trekking or quieter stops?"
+            if kind == "inspiration.submit":
+                summary = "This is a possible match based on the filename or link text. " + summary
+            if d.transportMode and d.transportMode != t.transportMode:
+                summary += f" I have no {d.transportMode} estimate for this route."
+            if d.stayStyle and d.stayStyle != t.stayStyle:
+                summary += f" No {d.stayStyle} is listed here."
+            if not is_dynamic and t.origin.lower() not in ("delhi", "new delhi"):
+                summary += " Travel figures are indicative from your origin; verify live fares."
+            elif is_dynamic and not has_live_price:
+                summary += (
+                    " Configure live pricing API keys in SafarBackend/.env for real-time fares."
+                )
+            if cost["isOverBudget"] and not intro:
+                summary += f" The estimate exceeds your target by {money(-cost['deltaFromTarget'])} per person."
+            if unscheduled and not intro:
+                summary += (
+                    " Still budgeted but outside available time: "
+                    + ", ".join(unscheduled)
+                    + ". Add a day or remove a stop."
+                )
+            if d.accessibility and d.accessibility != "Standard access":
+                summary += " " + dest["accessibilityNote"]
+            if d.dietary and d.dietary != "No restriction":
+                summary += " " + dest["dietaryNote"]
+            await self.reply(summary, request=text)
+        await self.status("idle")
