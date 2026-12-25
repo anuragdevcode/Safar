@@ -296,6 +296,16 @@ export default function App() {
             }
 
             if (data.mode === 'filename_fallback') {
+              if (
+                data.destinationId &&
+                attachDestination(
+                  data.destinationId,
+                  data.message || `Possible match from filename (${data.filenameHint ?? file.name}).`,
+                  'Inspiration photo matched'
+                )
+              ) {
+                return;
+              }
               const localMatch = matchInspiration({ sourceType: 'image', label: file.name });
               if (localMatch && attachDestination(localMatch.destinationId, localMatch.confidenceNote, 'Inspiration photo matched')) {
                 return;
@@ -312,7 +322,14 @@ export default function App() {
             return;
           }
 
-          // Offline / 503 / validation fallback to filename matching.
+          if (res.status === 400 || res.status === 413) {
+            URL.revokeObjectURL(previewUrl);
+            patchUi({ errorBanner: res.error });
+            void emitUserIntent('user.inspiration.submit', { sourceType: 'image' });
+            return;
+          }
+
+          // Offline / 503 / network fallback to filename matching.
           const fallback = matchInspiration({ sourceType: 'image', label: file.name });
           if (fallback && attachDestination(fallback.destinationId, fallback.confidenceNote, 'Inspiration photo matched')) {
             return;
@@ -321,9 +338,7 @@ export default function App() {
           URL.revokeObjectURL(previewUrl);
           patchUi({
             errorBanner:
-              res.status === 400 || res.status === 413
-                ? res.error
-                : 'Could not analyze that photo right now. Try typing the destination or uploading a smaller JPG, PNG, or WebP.',
+              'Could not analyze that photo right now. Try typing the destination or uploading a smaller JPG, PNG, or WebP.',
           });
           void emitUserIntent('user.inspiration.submit', { sourceType: 'image' });
         } finally {

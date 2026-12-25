@@ -180,6 +180,9 @@ export function JournalDocument({
   };
 
   useEffect(() => {
+    translateAbortRef.current?.abort();
+    translateAbortRef.current = null;
+    setTranslating(false);
     setTranslationCache({});
     setShowTranslated(false);
     setTranslateError(null);
@@ -304,7 +307,10 @@ export function JournalDocument({
         days: trip.days,
         travellers: trip.travellers,
         month: trip.month,
-        budgetPerPerson: budget.totalPerPerson,
+        budgetPerPerson:
+          budget.totalPerPerson >= 0 && budget.totalPerPerson <= 500000
+            ? budget.totalPerPerson
+            : null,
         transportMode: transport.mode,
         stayStyle: stay.style,
         language: selectedLang,

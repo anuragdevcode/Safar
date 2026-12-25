@@ -312,20 +312,37 @@ function handleUnauthorized(status: number) {
   }
 }
 
-function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+function createTimeoutSignal(
+  parent: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  if (parent?.aborted) {
+    controller.abort();
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  const onParentAbort = () => controller.abort();
+  parent?.addEventListener('abort', onParentAbort, { once: true });
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      window.clearTimeout(timer);
+      parent?.removeEventListener('abort', onParentAbort);
+    },
+  };
 }
 
 export async function translateJournalPlan(
   payload: JournalTranslateRequest,
   signal?: AbortSignal,
 ): Promise<ServiceResult<JournalTranslateResponse>> {
+  const reqSignal = createTimeoutSignal(signal, 35000);
   try {
     const res = await fetch(`${configuredBase}/api/journal/translate`, {
       method: 'POST',
       credentials: 'include',
-      signal: combineSignal(signal, 35000),
+      signal: reqSignal.signal,
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(payload),
     });
@@ -350,6 +367,8 @@ export async function translateJournalPlan(
       status: 0,
       error: 'Unable to reach translation service. Please try again.',
     };
+  } finally {
+    reqSignal.cleanup();
   }
 }
 
@@ -357,11 +376,12 @@ export async function fetchJournalRecapAudio(
   payload: JournalRecapAudioRequest,
   signal?: AbortSignal,
 ): Promise<ServiceResult<JournalRecapAudioResult>> {
+  const reqSignal = createTimeoutSignal(signal, 45000);
   try {
     const res = await fetch(`${configuredBase}/api/journal/recap-audio`, {
       method: 'POST',
       credentials: 'include',
-      signal: combineSignal(signal, 45000),
+      signal: reqSignal.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
@@ -404,6 +424,8 @@ export async function fetchJournalRecapAudio(
       status: 0,
       error: 'Unable to reach audio recap service. Please try again.',
     };
+  } finally {
+    reqSignal.cleanup();
   }
 }
 
@@ -438,12 +460,13 @@ export async function analyzeInspirationImage(
       error: 'Photo exceeds the 4 MB upload limit. Try a smaller image.',
     };
   }
+  const reqSignal = createTimeoutSignal(signal, 35000);
   try {
     const imageBase64 = await readFileAsDataUrl(file);
     const res = await fetch(`${configuredBase}/api/inspiration/analyze`, {
       method: 'POST',
       credentials: 'include',
-      signal: combineSignal(signal, 35000),
+      signal: reqSignal.signal,
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({
         filename: file.name,
@@ -470,5 +493,7 @@ export async function analyzeInspirationImage(
       status: 0,
       error: 'Unable to reach photo analysis service.',
     };
+  } finally {
+    reqSignal.cleanup();
   }
 }
