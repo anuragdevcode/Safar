@@ -192,6 +192,25 @@ export interface SafarStoreState {
 
   patchResearch: (patch: Partial<ResearchSlice>) => void;
   upsertDestination: (dest: DestinationProfile) => void;
+  patchDestinationMeta: (
+    destinationId: string,
+    patch: Partial<
+      Pick<
+        DestinationProfile,
+        | 'tagline'
+        | 'heroImage'
+        | 'galleryImages'
+        | 'weather'
+        | 'sources'
+        | 'pricingSummary'
+        | 'pricingExpiresAt'
+        | 'distanceFromOriginKm'
+        | 'countryCode'
+        | 'photoAttribution'
+        | 'bestMonths'
+      >
+    >
+  ) => void;
   syncResearchFromDestination: (destinationId: string | null, month?: string) => void;
 
   patchMap: (patch: Partial<MapSlice>) => void;
@@ -647,6 +666,43 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
       },
     })),
 
+  patchDestinationMeta: (destinationId, patch) =>
+    set((s) => {
+      const existing = s.research.destinationsById[destinationId];
+      if (!existing) return s;
+      const mergedWeather = patch.weather
+        ? { ...existing.weather, ...patch.weather }
+        : existing.weather;
+      const mergedSources = patch.sources
+        ? { ...(existing.sources ?? {}), ...patch.sources }
+        : existing.sources;
+      const mergedPricing = patch.pricingSummary
+        ? { ...(existing.pricingSummary ?? {}), ...patch.pricingSummary }
+        : existing.pricingSummary;
+      const updated: DestinationProfile = {
+        ...existing,
+        ...patch,
+        weather: mergedWeather,
+        sources: mergedSources,
+        pricingSummary: mergedPricing,
+      };
+      const isActive = s.trip.destinationId === destinationId;
+      const activeWeather = isActive
+        ? mergedWeather[s.trip.month] ?? mergedWeather.default ?? s.research.weather
+        : s.research.weather;
+      return {
+        research: {
+          ...s.research,
+          destinationsById: {
+            ...s.research.destinationsById,
+            [destinationId]: updated,
+          },
+          weather: activeWeather,
+          lastUpdatedAt: nowTime(),
+        },
+      };
+    }),
+
   syncResearchFromDestination: (destinationId, month) =>
     set((s) => {
       if (!destinationId) {
@@ -704,6 +760,19 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
     const dest = s.trip.destinationId ? s.research.destinationsById[s.trip.destinationId] : null;
     const budget = computeBudget(s.trip, s.research.destinationsById);
     const conflict = detectBudgetConflict(s.trip, s.research.destinationsById);
+    const isDynamicDestination = Boolean(dest && (dest.isDynamic || !DESTINATIONS[dest.id]));
+    const transportList =
+      s.research.transportOptions.length > 0
+        ? s.research.transportOptions
+        : dest?.transportOptions ?? [];
+    const stayList =
+      s.research.stayOptions.length > 0
+        ? s.research.stayOptions
+        : dest?.stayOptions ?? [];
+    const expList =
+      s.research.experiences.length > 0
+        ? s.research.experiences
+        : dest?.experiences ?? [];
 
     return {
       sessionId: s.agent.sessionId,
@@ -712,6 +781,14 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
       agentStatus: s.agent.status,
       phase: s.trip.phase,
       view: s.trip.view,
+      destinationName: dest?.name ?? null,
+      isDynamicDestination,
+      loadedPricingSummary: dest?.pricingSummary ?? null,
+      availableViews: ['explore', 'map', 'itinerary', 'tickets', 'stays', 'journal'],
+      highlightedTargetId: s.map.highlightedTargetId ?? s.map.activeTargetId,
+      shownTransportModes: Array.from(new Set(transportList.map((t) => t.mode))),
+      shownStayIds: stayList.slice(0, 12).map((st) => st.id),
+      shownExperienceIds: expList.slice(0, 20).map((e) => e.id),
       trip: {
         id: s.trip.id,
         title: s.trip.title,

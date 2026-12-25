@@ -4,6 +4,7 @@ import { SUPPORTED_LANGUAGES, type LanguageCode } from '../constants/languages';
 import { DESTINATIONS } from '../data/destinations';
 import type { ConversationTurn, DestinationProfile, TripState, UserProfile } from '../types/trip';
 import { formatINR } from '../services/budget';
+import { SafeImage } from './PriceSourceBadge';
 
 export type DrawerKind = 'trips' | 'saved' | 'profile' | 'transcript' | null;
 
@@ -111,7 +112,7 @@ export function DrawerSheet({
                         >
                           {dest && (
                             <div className="aspect-[16/7] w-full overflow-hidden bg-[var(--color-surface)]">
-                              <img
+                              <SafeImage
                                 src={dest.heroImage}
                                 alt={dest.name}
                                 className="h-full w-full object-cover"
@@ -182,7 +183,7 @@ export function DrawerSheet({
                         key={exp.id}
                         className="flex gap-3 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] p-3"
                       >
-                        <img
+                        <SafeImage
                           src={exp.image}
                           alt={exp.title}
                           className="h-16 w-16 shrink-0 rounded-[var(--radius-sm)] object-cover"
@@ -284,7 +285,7 @@ export function DrawerSheet({
                       />
                     </label>
                     <p className="rounded-[var(--radius-md)] bg-[var(--color-surface)] p-3 text-[0.75rem] text-[var(--color-ink-secondary)] leading-relaxed">
-                      When Sarvam is configured, your voice and trip request are sent to Sarvam for processing. Otherwise, speech uses your browser’s provider. Prices are sample estimates.
+                      When Sarvam is configured, your voice and trip request are sent to Sarvam for processing. Otherwise, speech uses your browser’s provider. Fares combine live quotes (when providers are enabled) with clearly labeled estimates.
                     </p>
                     <button
                       type="button"

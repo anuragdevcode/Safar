@@ -37,6 +37,31 @@ from .tool_registry import (
 EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+def _derive_evidence_tier(payload: dict[str, Any]) -> str:
+    """Classify a tool result into an honest provenance tier (sandbox != live_priced)."""
+    items = payload.get("options") or payload.get("hotels") or payload.get("activities") or []
+    statuses: set[str] = set()
+    for item in items:
+        if isinstance(item, dict):
+            prov = item.get("provenance")
+            if isinstance(prov, dict) and prov.get("status"):
+                statuses.add("sandbox" if prov.get("isSandbox") else str(prov["status"]))
+    if "unavailable" in statuses and len(statuses) == 1:
+        return "unavailable"
+    if "live" in statuses:
+        return "live_priced"
+    if "sandbox" in statuses:
+        return "sandbox"
+    if "open" in statuses:
+        return "live_open"
+    if payload.get("livePriced"):
+        return "live_priced"
+    src = str(payload.get("source") or "").lower()
+    if "catalog" in src:
+        return "catalog"
+    return "estimated"
+
+
 @dataclass(frozen=True)
 class HarnessRequest:
     owner: str
@@ -67,7 +92,12 @@ class HarnessResult:
 
 
 class AgentHarness:
-    """Orchestrates the 12-step Safar agent loop around any replaceable ``LLMProvider``."""
+    """Orchestrates the 12-step replaceable tool-calling harness over Safar's shared core.
+
+    Live turns in ``orchestrator.Agent`` reuse the same ``StateManager``, ``ContextBuilder``,
+    ``ToolRegistry``, and ``MemoryManager`` components while translating validated ``Decision``
+    objects into allowlisted UI actions.
+    """
 
     def __init__(
         self,
@@ -175,6 +205,7 @@ class AgentHarness:
                         tool_results.append(
                             {"tool": call.name, "replayed": replayed, "result": payload}
                         )
+                        tier = _derive_evidence_tier(payload)
                         ev, stored = await self.state.record_evidence(
                             req.owner,
                             req.session_id,
@@ -183,7 +214,7 @@ class AgentHarness:
                             source=record.source or call.name,
                             summary=record.resultSummary or call.name,
                             revision=revision,
-                            tier="live_priced" if payload.get("livePriced") else "catalog",
+                            tier=tier,
                             data={},
                             current_revision=current_revision_fn() if current_revision_fn else None,
                         )
@@ -229,7 +260,11 @@ class AgentHarness:
 
             # Step 9-11: Commit authoritative completion state & emit status.
             await self.state.commit_goal_from_trip(
-                req.owner, req.snapshot.trip, req.snapshot.preferences, revision=revision
+                req.owner,
+                req.snapshot.trip,
+                req.snapshot.preferences,
+                destination_name=auth_state.destinationName,
+                revision=revision,
             )
             await self.state.commit_progress(
                 req.owner,

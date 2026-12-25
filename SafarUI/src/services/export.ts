@@ -1,5 +1,12 @@
 import type { DestinationProfile, ItineraryStop, TripState } from '../types/trip';
-import { computeBudget, formatINR, getSelectedStay, getSelectedTransport } from './budget';
+import {
+  computeBudget,
+  formatINR,
+  getSelectedStay,
+  getSelectedTransport,
+  isOvernightTransit,
+  summarizeTripProvenance,
+} from './budget';
 
 export function formatShareSummary(
   trip: TripState,
@@ -7,17 +14,26 @@ export function formatShareSummary(
   stops: ItineraryStop[]
 ): string {
   const budget = computeBudget(trip);
+  const prov = summarizeTripProvenance(trip, { [dest.id]: dest });
   const transport = getSelectedTransport(trip, dest);
   const stay = getSelectedStay(trip, dest);
+  const note =
+    prov?.status === 'live' && !prov.isSandbox
+      ? 'live provider quotes, verify before booking'
+      : prov?.status === 'sandbox'
+        ? 'sandbox test fares, verify live prices before booking'
+        : 'planning estimates, verify before booking';
 
   const lines: string[] = [
-    `SAFAR · ${dest.name}, ${dest.region}`,
+    `SAFAR · ${dest.name}, ${dest.region}${dest.country && dest.country !== dest.region ? `, ${dest.country}` : ''}`,
     `${trip.origin} → ${dest.name} · ${trip.travellers} travellers · ${trip.month} · ${trip.days} days`,
     `Target budget: ${formatINR(trip.budgetPerPerson)}/person`,
-    `Estimated total: ${formatINR(budget.totalPerPerson)}/person (${formatINR(budget.groupTotal)} group) — sample estimates, verify before booking`,
+    `Estimated total: ${formatINR(budget.totalPerPerson)}/person (${formatINR(budget.groupTotal)} group) — ${note}`,
     '',
-    `Transit: ${transport.label} (${transport.duration}, ${formatINR(transport.costPerPersonRoundTrip)} round-trip est.)`,
-    `Stay: ${stay.name} (${stay.area})`,
+    ...(transport
+      ? [`Transit: ${transport.label} (${transport.duration}, ${transport.available === false ? 'unavailable' : `${formatINR(transport.costPerPersonRoundTrip)} round-trip`})`]
+      : []),
+    ...(stay ? [`Stay: ${stay.name} (${stay.area})`] : []),
     '',
     'ITINERARY',
   ];
@@ -46,8 +62,12 @@ export function downloadCalendarIcs(
   const now = stamp(new Date()) + 'Z';
   const transport = getSelectedTransport(trip, dest);
   const events = stops.map((stop, idx) => {
-    const previousNight = stop.id.startsWith('stop-dep-') && transport.arrival < transport.departure;
-    const [hours, minutes] = stop.time.split(':').map(Number);
+    const previousNight = Boolean(
+      stop.id.startsWith('stop-dep-') && isOvernightTransit(transport)
+    );
+    const timeMatch = stop.time.match(/^(\d{1,2}):(\d{2})$/);
+    const hours = timeMatch ? Number(timeMatch[1]) : 9;
+    const minutes = timeMatch ? Number(timeMatch[2]) : 0;
     const duration = Number(stop.duration.match(/(\d+)h/)?.[1] ?? 0) * 60 +
       Number(stop.duration.match(/(\d+)m/)?.[1] ?? 0);
     // Floating destination-local times. UTC arithmetic handles midnight and month rollovers.

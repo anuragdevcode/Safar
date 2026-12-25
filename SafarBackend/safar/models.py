@@ -35,6 +35,76 @@ Category = Literal["trek", "food", "adventure", "calm", "culture"]
 Mode = Literal["train", "bus", "flight", "cab"]
 Stay = Literal["guesthouse", "camp", "hostel"]
 View = Literal["explore", "map", "tickets", "stays", "itinerary", "journal"]
+PriceStatus = Literal["live", "sandbox", "open", "estimate", "unavailable"]
+
+
+class Provenance(BaseModel):
+    """Structured origin/freshness metadata attached to dynamic travel quotes."""
+
+    status: PriceStatus
+    provider: str = Field(max_length=120)
+    source: str = Field(max_length=160)
+    isSandbox: bool = False
+    retrievedAt: str = Field(max_length=80)
+    currencyOriginal: str | None = Field(default=None, max_length=16)
+    priceOriginal: float | None = Field(default=None, ge=0)
+    fxRate: float | None = Field(default=None, gt=0)
+    disclaimer: str | None = Field(default=None, max_length=320)
+
+
+class Coordinates(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
+class DynamicDestinationProfile(BaseModel):
+    """Safety validation for client-submitted dynamic destination profiles."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: Slug
+    name: str = Field(min_length=1, max_length=120)
+    coords: Coordinates
+    heroImage: str | None = Field(default=None, max_length=2000)
+    galleryImages: list[str] = Field(default_factory=list, max_length=12)
+    transportOptions: list[dict] = Field(default_factory=list, max_length=20)
+    stayOptions: list[dict] = Field(default_factory=list, max_length=20)
+    experiences: list[dict] = Field(default_factory=list, max_length=40)
+    pricingSummary: dict | None = None
+    pricingExpiresAt: str | None = Field(default=None, max_length=80)
+    distanceFromOriginKm: float | None = Field(default=None, ge=0)
+    countryCode: str | None = Field(default=None, max_length=8)
+    photoAttribution: str | None = Field(default=None, max_length=300)
+    bestMonths: list[str] = Field(default_factory=list, max_length=12)
+
+    @field_validator("heroImage")
+    @classmethod
+    def check_hero_url(cls, value: str | None):
+        if value is not None and not _safe_url(value):
+            raise ValueError("Invalid hero image URL")
+        return value
+
+    @field_validator("galleryImages")
+    @classmethod
+    def check_gallery_urls(cls, values: list[str]):
+        for url in values:
+            if not _safe_url(url):
+                raise ValueError("Invalid gallery image URL")
+        return values
+
+    @model_validator(mode="after")
+    def check_option_urls(self):
+        for collection in (self.transportOptions, self.stayOptions, self.experiences):
+            for item in collection:
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid destination item")
+                for key in ("bookingUrl", "image"):
+                    raw_url = item.get(key)
+                    if isinstance(raw_url, str) and raw_url and not _safe_url(raw_url):
+                        raise ValueError(f"Invalid URL in {key}")
+        return self
+
+
 Phase = Literal[
     "arrival",
     "conversation",
@@ -68,11 +138,6 @@ class Preferences(BaseModel):
     preferredLanguage: Language = "en-IN"
 
 
-class Coordinates(BaseModel):
-    lat: float = Field(ge=-90, le=90)
-    lng: float = Field(ge=-180, le=180)
-
-
 class Stop(BaseModel):
     id: Id
     day: int = Field(ge=1, le=30)
@@ -87,12 +152,22 @@ class Stop(BaseModel):
     coords: Coordinates
     confidence: Literal["estimated", "sample", "verified"]
     changedTag: Label | None = None
+    bookingUrl: str | None = Field(default=None, max_length=2000)
+    provenance: Provenance | None = None
+
+    @field_validator("bookingUrl")
+    @classmethod
+    def valid_booking_url(cls, value: str | None):
+        if value is not None and not _safe_url(value):
+            raise ValueError("Invalid booking URL")
+        return value
 
 
 class Trip(BaseModel):
     id: Id
     origin: Label = "Delhi"
     destinationId: Id | None = None
+    destinationName: Label | None = None
     travellers: int = Field(default=2, ge=1, le=20)
     days: int = Field(default=2, ge=1, le=30)
     startDate: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
@@ -145,6 +220,20 @@ class Snapshot(BaseModel):
     preferences: Preferences = Field(default_factory=Preferences)
     pendingConfirmationId: Id | None = None
     recentConversation: list[Message] = Field(default_factory=list, max_length=8)
+    # Optional UI awareness fields sent by SafarUI for richer voice/agent grounding.
+    destinationName: Label | None = None
+    isDynamicDestination: bool | None = None
+    budget: dict | None = None
+    hasConflict: bool | None = None
+    conflict: dict | None = None
+    map: dict | None = None
+    booking: dict | None = None
+    loadedPricingSummary: dict | None = None
+    availableViews: list[View] | None = None
+    highlightedTargetId: Id | None = None
+    shownTransportModes: list[Mode] | None = None
+    shownStayIds: list[Id] | None = Field(default=None, max_length=30)
+    shownExperienceIds: list[Id] | None = Field(default=None, max_length=60)
 
 
 class Intent(BaseModel):
@@ -249,7 +338,14 @@ class Decision(BaseModel):
         "relax",
         "playlist",
         "cover",
+        "refresh",
     ] = "plan"
+    compareQueries: list[Label] = Field(default_factory=list, max_length=5)
+    highlightOptionId: Id | None = None
+    highlightKind: Literal["transport", "stay", "experience"] | None = None
+    sortBy: Literal["cheapest", "fastest", "balanced"] | None = None
+    refreshLivePrices: bool = False
+    coverIndex: int | None = Field(default=None, ge=0, le=11)
     add: list[Id] = Field(default_factory=list, max_length=20)
     remove: list[Id] = Field(default_factory=list, max_length=20)
     focus: Id | None = None
@@ -336,5 +432,7 @@ class SavedTrip(Trip, Preferences):
                 or self.destinationProfile.get("id") != self.destinationId
             ):
                 raise ValueError("Destination profile mismatch")
+            validated = DynamicDestinationProfile.model_validate(self.destinationProfile)
+            self.destinationProfile = validated.model_dump(exclude_none=False)
         self.lastChange = None
         return self

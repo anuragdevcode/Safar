@@ -24,6 +24,29 @@ export type CompanionState =
 
 export type DataConfidence = 'estimated' | 'sample' | 'verified';
 
+export type ProvenanceStatus = 'live' | 'sandbox' | 'open' | 'estimate' | 'unavailable';
+
+export interface Provenance {
+  status: ProvenanceStatus;
+  provider: string;
+  source: string;
+  isSandbox: boolean;
+  retrievedAt: string;
+  currencyOriginal?: string;
+  priceOriginal?: number;
+  fxRate?: number;
+  disclaimer?: string;
+}
+
+export interface CapabilityPricingSummary {
+  status: ProvenanceStatus;
+  provider: string;
+  isSandbox?: boolean;
+  retrievedAt?: string;
+  configured?: boolean;
+  disclaimer?: string;
+}
+
 export type ExperienceCategory = 'trek' | 'food' | 'adventure' | 'culture' | 'calm';
 
 export type TransportMode = 'bus' | 'train' | 'cab' | 'flight';
@@ -56,6 +79,12 @@ export interface ExperienceItem {
   upgraded?: boolean;
   optionalNote?: string;
   source?: string;
+  retrievedAt?: string;
+  rating?: number;
+  address?: string;
+  openingHours?: string;
+  bookingUrl?: string;
+  provenance?: Provenance;
 }
 
 export interface TransportOption {
@@ -76,6 +105,12 @@ export interface TransportOption {
   source?: string;
   retrievedAt?: string;
   bookingUrl?: string;
+  carrier?: string;
+  serviceNumber?: string;
+  stops?: number;
+  available?: boolean;
+  unavailableReason?: string;
+  provenance?: Provenance;
 }
 
 export interface StayOption {
@@ -93,6 +128,10 @@ export interface StayOption {
   source?: string;
   retrievedAt?: string;
   bookingUrl?: string;
+  rating?: number;
+  reviewCount?: number;
+  roomType?: string;
+  provenance?: Provenance;
 }
 
 export interface ItineraryStop {
@@ -126,6 +165,9 @@ export interface WeatherProfile {
   summary: string;
   crowdNote: string;
   confidence: DataConfidence;
+  source?: string;
+  retrievedAt?: string;
+  provenance?: Provenance;
 }
 
 export interface DestinationProfile {
@@ -133,6 +175,7 @@ export interface DestinationProfile {
   name: string;
   region: string;
   country: string;
+  countryCode?: string;
   coords: LatLng;
   coordLabel: string;
   tagline: string;
@@ -140,6 +183,7 @@ export interface DestinationProfile {
   galleryImages: string[];
   idealFor: string[];
   distanceFromDelhiKm: number;
+  distanceFromOriginKm?: number;
   dailyMeals?: number;
   typicalWeekendBudget: number;
   defaultDays: number;
@@ -157,6 +201,9 @@ export interface DestinationProfile {
   timezone?: string;
   isDynamic?: boolean;
   sources?: Record<string, string | null | undefined>;
+  pricingSummary?: Record<string, CapabilityPricingSummary>;
+  pricingExpiresAt?: string;
+  photoAttribution?: string;
 }
 
 export interface ResearchStep {
@@ -164,6 +211,8 @@ export interface ResearchStep {
   label: string;
   detail: string;
   status: 'pending' | 'active' | 'done' | 'interrupted';
+  source?: string;
+  retrievedAt?: string;
 }
 
 export interface ConversationTurn {
@@ -280,4 +329,5 @@ export interface BudgetBreakdown {
   groupTotal: number;
   deltaFromTarget: number;
   isOverBudget: boolean;
+  provenance?: Provenance;
 }

@@ -346,3 +346,129 @@ def test_ws_voice_requires_cookie_and_runs_end_to_end(tmp_path, monkeypatch):
                         break
             assert seen_complete
             assert seen_binary
+
+
+def test_indic_lexical_echo_tokenization_and_snapshot_context():
+    async def run():
+        events: list[dict] = []
+        seen_state_contexts: list[dict | None] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        async def fake_router(utt, ctx, http, simulate_incomplete=False, state_context=None):
+            seen_state_contexts.append(state_context)
+            return mock_route_utterance(utt, simulate_incomplete=simulate_incomplete)
+
+        session = VoiceHarnessSession(send_json, send_binary, route_fn=fake_router)
+        await session.init()
+        # Lexical echo rejection works across non-Devanagari Indian scripts (Tamil, Bengali, Odia).
+        for phrase in (
+            "நான் உங்கள் பயணத்தை புதுப்பிக்கிறேன்",
+            "আমি আপনার ভ্রমণ পরিকল্পনা আপডেট করছি",
+            "ମୁଁ ଆପଣଙ୍କ ଯାତ୍ରା ଯୋଜନା ଅପଡେଟ୍ କରୁଛି",
+        ):
+            session._recent_assistant.clear()
+            session._record_assistant_spoken(phrase)
+            assert session.is_lexical_echo(phrase), phrase
+
+        await session.handle_client_message(
+            {
+                "type": "sync_snapshot",
+                "snapshot": {
+                    "view": "tickets",
+                    "phase": "research",
+                    "destinationName": "Kyoto",
+                    "pendingConfirmationId": "tok_9",
+                    "trip": {
+                        "origin": "Mumbai",
+                        "days": 5,
+                        "travellers": 2,
+                        "month": "April",
+                        "budgetPerPerson": 60000,
+                    },
+                    "budget": {"totalPerPerson": 54000},
+                    "loadedPricingSummary": {"flights": {"status": "sandbox", "isSandbox": True}},
+                },
+            }
+        )
+        await session.handle_final_utterance("Compare Kyoto and Bali flights")
+        assert seen_state_contexts
+        sc = seen_state_contexts[-1]
+        assert sc is not None
+        assert sc["view"] == "tickets"
+        assert sc["destination"] == "Kyoto"
+        assert sc["origin"] == "Mumbai"
+        assert sc["pendingConfirmation"] is True
+        assert "flights:sandbox" in sc["pricingStatus"]
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_router_delegates_dynamic_pricing_compare_and_voice_prompt():
+    from safar.voice_harness.fast_llm import build_fast_voice_system_prompt
+
+    for q in (
+        "Compare Kyoto and Bali",
+        "What are the live flight prices to Paris?",
+        "Show me the cheapest stay",
+        "Refresh fares please",
+    ):
+        assert mock_route_utterance(q)["decision"] == "DELEGATE_DEEP_WORK", q
+
+    prompt = build_fast_voice_system_prompt(
+        "Respond in English.",
+        {
+            "view": "stays",
+            "destination": "Bali",
+            "origin": "Bengaluru",
+            "days": 4,
+            "budgetPerPerson": 35000,
+            "pricingStatus": "flights:sandbox",
+            "pendingConfirmation": True,
+        },
+    )
+    assert "ANY destination worldwide" in prompt
+    assert "view=stays" in prompt
+    assert "destination=Bali" in prompt
+    assert "flights:sandbox" in prompt
+    assert "booking_preview_awaiting_manual_button=true" in prompt
+
+
+def test_job_manager_emits_agent_error_on_failure():
+    async def run():
+        events: list[dict] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        async def failing_runner(_job_id, _prompt, _emit):
+            raise RuntimeError("boom")
+
+        session = VoiceHarnessSession(
+            send_json, send_binary, session_id="sess_err", deep_runner=failing_runner
+        )
+        await session.init()
+        session._jobs.enqueue("Plan a trip to Rome")
+        for _ in range(30):
+            if any(
+                e.get("type") == "job_update" and e["job"]["status"] == "failed" for e in events
+            ):
+                break
+            await asyncio.sleep(0.02)
+        assert any(
+            e.get("type") == "agent_event"
+            and e["event"].get("type") == "agent.error"
+            and e["event"].get("retryable") is True
+            for e in events
+        )
+        await session.close()
+
+    asyncio.run(run())

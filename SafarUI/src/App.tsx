@@ -23,6 +23,8 @@ import {
   getDestination,
   getSelectedStay,
   getSelectedTransport,
+  isOvernightTransit,
+  summarizeTripProvenance,
 } from './services/budget';
 import { matchInspiration } from './services/nlu';
 import { analyzeInspirationImage, isVoiceRecognitionSupported } from './services/sarvam';
@@ -108,7 +110,11 @@ export default function App() {
     [trip, destinationCatalog]
   );
   const itineraryStops = useMemo(
-    () => buildItinerary(trip, destinationCatalog),
+    () => buildItinerary(trip, destinationCatalog, research.experiences),
+    [trip, destinationCatalog, research.experiences]
+  );
+  const pricingProvenance = useMemo(
+    () => summarizeTripProvenance(trip, destinationCatalog),
     [trip, destinationCatalog]
   );
 
@@ -492,10 +498,10 @@ export default function App() {
       return candidateDestinations.slice(0, 3).map((d) => `Plan a trip to ${d.name}`);
     }
     if (trip.phase === 'conversation' && destination) {
-      return [`Four friends travelling from ${trip.origin} in ${trip.month}. We have around ₹5,000 each.`];
+      return [`2 travellers from ${trip.origin} in ${trip.month} for ${trip.days} days.`];
     }
     if (trip.phase === 'details') {
-      return ['We like trekking, local food and adventure.'];
+      return ['Show local food, culture, and top highlights.'];
     }
     if (trip.phase === 'discovery' || trip.phase === 'research') {
       const prompts: string[] = [];
@@ -531,8 +537,15 @@ export default function App() {
   ]);
 
   const showWorkspaceChrome = trip.phase !== 'arrival';
+  const isDynamicTrip = Boolean(destination && (destination.isDynamic || !DESTINATIONS[destination.id]));
+  const showDelhiOriginNotice =
+    Boolean(destination) &&
+    !isDynamicTrip &&
+    !/^(new )?delhi$/i.test(trip.origin) &&
+    pricingProvenance?.status !== 'live';
   const showRouteOnMap =
-    Boolean(activeTransport) && (mapState.routePoints.length > 1 || /^(new )?delhi$/i.test(trip.origin)) &&
+    Boolean(activeTransport) &&
+    (mapState.routePoints.length > 1 || (activeTransport?.routePoints?.length ?? 0) > 1 || /^(new )?delhi$/i.test(trip.origin)) &&
     !(mapState.mode === 'local' && mapState.highlightedTargetId) &&
     (mapState.showRoute ||
       trip.phase === 'research' ||
@@ -768,6 +781,7 @@ export default function App() {
                             budget={budget}
                             conflict={conflict}
                             canUndo={ui.history.length > 0}
+                            destinationsById={destinationCatalog}
                             onUpdate={handleUpdateTripDetails}
                             onApplyConflictAlternative={handleApplyConflictAlternative}
                             onUndo={() => {
@@ -790,9 +804,9 @@ export default function App() {
                           />
                         )}
 
-                        {destination && !/^(new )?delhi$/i.test(trip.origin) && (
+                        {showDelhiOriginNotice && (
                           <p role="status" className="text-sm text-[var(--color-warning)]">
-                            Prices and schedules use Delhi examples. Verify your route from {trip.origin} separately.
+                            Curated catalog estimates use Delhi examples. Ask Safar to research live routes from {trip.origin} or verify separately.
                           </p>
                         )}
                         {trip.view === 'tickets' ? (
@@ -801,6 +815,7 @@ export default function App() {
                             destination={destination}
                             activeTransport={activeTransport}
                             options={activeTransportOptions}
+                            activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
                             bookingStatus={booking.status}
                             bookingPreview={booking.preview}
                             bookingRef={booking.bookingRef}
@@ -823,6 +838,7 @@ export default function App() {
                             stayOptions={activeStayOptions}
                             activeStay={activeStay}
                             activeTransport={activeTransport}
+                            activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
                             bookingStatus={booking.status}
                             bookingRef={booking.bookingRef}
                             onSelectStay={(style) => {
@@ -846,10 +862,12 @@ export default function App() {
                           <JournalDocument
                             trip={trip}
                             destination={destination}
+                            experiences={activeExperiences}
                             stops={itineraryStops}
                             transport={activeTransport}
                             stay={activeStay}
                             budget={budget}
+                            pricingProvenance={pricingProvenance}
                             isSavedTrip={isSavedTrip}
                             onSaveTrip={saveCurrentTrip}
                             onBackToEdit={() =>
@@ -945,7 +963,7 @@ export default function App() {
                                 type="button"
                                 onClick={() => {
                                   commitTrip({ pendingInspiration: null, phase: 'discovery' }, 'Confirmed inspiration');
-                                  handleUserMessage(`We like trekking, local food and adventure.`, 'action');
+                                  handleUserMessage(`Plan ${destination.name} from ${trip.origin} for ${trip.days} days.`, 'action');
                                 }}
                                 className="inline-flex h-8 items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--color-accent)] px-3 text-[0.75rem] font-semibold text-[var(--color-accent-ink)]"
                               >
@@ -973,10 +991,12 @@ export default function App() {
                                 transportOptions: activeTransportOptions,
                                 stayOptions: activeStayOptions,
                               }}
+                              experiences={activeExperiences}
                               stops={itineraryStops}
                               transport={activeTransport}
                               stay={activeStay}
                               budget={budget}
+                              pricingProvenance={pricingProvenance}
                               activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
                               bookingStatus={booking.status}
                               bookingRef={booking.bookingRef}
@@ -1017,6 +1037,7 @@ export default function App() {
                             destinations={candidateDestinations}
                             budgetPerPerson={trip.budgetPerPerson}
                             origin={trip.origin}
+                            month={trip.month}
                             activeId={mapState.activeTargetId}
                             onHover={(id) => patchMap({ activeTargetId: id })}
                             onChoose={handleSelectDestination}
@@ -1039,6 +1060,7 @@ export default function App() {
                               destination={destination}
                               weather={weather}
                               budget={budget}
+                              pricingProvenance={pricingProvenance}
                               onChangeTravellers={(count) =>
                                 handleUpdateTripDetails({ travellers: count }, `Group size: ${count}`)
                               }
@@ -1049,6 +1071,7 @@ export default function App() {
 
                             <ResearchStrip
                               steps={research.steps}
+                              pricingSummary={destination.pricingSummary}
                               isResearching={agent.isResearching}
                               onInterrupt={handleInterrupt}
                               allDone={
@@ -1077,14 +1100,11 @@ export default function App() {
                                     originName={trip.origin}
                                     destName={destination.name}
                                     travellers={trip.travellers}
+                                    activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
                                     highlightChanged={Boolean(
                                       trip.lastChange?.affectedIds.includes('transport')
                                     )}
-                                    savesNight={
-                                      activeTransport.mode === 'bus' &&
-                                      trip.days >= 3 &&
-                                      activeTransport.departure >= '20:00'
-                                    }
+                                    savesNight={trip.days >= 3 && isOvernightTransit(activeTransport)}
                                     onSelectMode={(mode) => {
                                       void runUiAction('showTransportOptions', { selectedMode: mode }, 'user');
                                       void emitUserIntent('user.transport.select', { mode });

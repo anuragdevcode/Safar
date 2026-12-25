@@ -1,9 +1,11 @@
 import { motion } from 'motion/react';
 import { Check, Loader2, Square, Circle } from 'lucide-react';
-import type { ResearchStep } from '../types/trip';
+import type { CapabilityPricingSummary, ResearchStep } from '../types/trip';
+import { formatFreshness } from './PriceSourceBadge';
 
 interface ResearchStripProps {
   steps: ResearchStep[];
+  pricingSummary?: Record<string, CapabilityPricingSummary>;
   isResearching: boolean;
   onInterrupt: () => void;
   onBuildItinerary: () => void;
@@ -12,12 +14,26 @@ interface ResearchStripProps {
 
 export function ResearchStrip({
   steps,
+  pricingSummary,
   isResearching,
   onInterrupt,
   onBuildItinerary,
   allDone,
 }: ResearchStripProps) {
   if (steps.length === 0) return null;
+
+  const summaryValues = pricingSummary ? Object.values(pricingSummary) : [];
+  const hasLive = summaryValues.some((v) => v.status === 'live' && !v.isSandbox);
+  const hasSandbox = summaryValues.some((v) => v.status === 'sandbox' || v.isSandbox);
+  const hasOpen = summaryValues.some((v) => v.status === 'open');
+  const hasSources = steps.some((s) => Boolean(s.source));
+  const pillText = hasLive
+    ? 'Live + estimated'
+    : hasSandbox
+      ? 'Sandbox + estimated'
+      : hasOpen || hasSources
+        ? 'Open data + est.'
+        : 'Estimated ranges';
 
   return (
     <motion.div
@@ -32,7 +48,7 @@ export function ResearchStrip({
             {isResearching ? 'Researching your journey' : 'Research snapshot'}
           </span>
           <span className="rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-canvas)] px-1.5 py-0.5 font-meta text-[0.6875rem] text-[var(--color-ink-secondary)]">
-            Sample estimates
+            {pillText}
           </span>
         </div>
         {isResearching ? (
@@ -79,6 +95,11 @@ export function ResearchStrip({
               <p className="text-[0.75rem] text-[var(--color-ink-secondary)] leading-snug mt-0.5">
                 {step.detail}
               </p>
+              {(step.source || step.retrievedAt) && (
+                <p className="font-meta mt-0.5 text-[0.65rem] text-[var(--color-muted)]">
+                  {[step.source, formatFreshness(step.retrievedAt)].filter(Boolean).join(' · ')}
+                </p>
+              )}
             </div>
           </div>
         ))}

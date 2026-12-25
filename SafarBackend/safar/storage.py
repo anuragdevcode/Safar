@@ -3,6 +3,7 @@
 import asyncio
 import os
 import time
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -148,6 +149,53 @@ def background(fn):
         return await asyncio.to_thread(fn, *args, **kwargs)
 
     return run
+
+
+PRICING_TTL_SECONDS = 1800  # 30-min default freshness window for live/sandbox pricing.
+
+
+def is_pricing_fresh(profile: dict | None, *, now_epoch: float | None = None) -> bool:
+    """Return True only when a dynamic destination's pricing TTL has not expired."""
+    if not isinstance(profile, dict):
+        return False
+    if not profile.get("isDynamic"):
+        return True
+    now = time.time() if now_epoch is None else now_epoch
+    expires_raw = profile.get("pricingExpiresAt")
+    if isinstance(expires_raw, str) and expires_raw.strip():
+        try:
+            dt = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return dt.timestamp() > now
+        except ValueError:
+            return False
+    # Fall back to newest retrievedAt across pricingSummary / options if no explicit expiry.
+    stamps: list[float] = []
+    summary = profile.get("pricingSummary")
+    if isinstance(summary, dict):
+        for entry in summary.values():
+            if isinstance(entry, dict) and isinstance(entry.get("retrievedAt"), str):
+                try:
+                    dt = datetime.fromisoformat(entry["retrievedAt"].replace("Z", "+00:00"))
+                    stamps.append((dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp())
+                except ValueError:
+                    pass
+    for key in ("transportOptions", "stayOptions"):
+        for item in profile.get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            prov = item.get("provenance") if isinstance(item.get("provenance"), dict) else {}
+            raw_ts = prov.get("retrievedAt") or item.get("retrievedAt")
+            if isinstance(raw_ts, str):
+                try:
+                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    stamps.append((dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp())
+                except ValueError:
+                    pass
+    if not stamps:
+        return False
+    return (max(stamps) + PRICING_TTL_SECONDS) > now
 
 
 def selection(t):
@@ -366,8 +414,10 @@ class Store:
         key = profile.get("id")
         if not isinstance(key, str) or not key:
             return
+        copy = dict(profile)
+        copy.setdefault("cachedAt", datetime.now(UTC).isoformat())
         with self.engine.begin() as db:
-            data = dict(profile=profile, updated=int(time.time()))
+            data = dict(profile=copy, updated=int(time.time()))
             db.execute(
                 self.upsert(destinations)
                 .values(id=key, **data)

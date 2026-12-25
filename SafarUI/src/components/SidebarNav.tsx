@@ -196,7 +196,7 @@ function SidebarContent({
               )}
 
               {savedTrips.map((trip) => {
-                const dest = trip.destinationId ? destinationsById[trip.destinationId] : null;
+                const dest = trip.destinationProfile ?? (trip.destinationId ? destinationsById[trip.destinationId] : null);
                 const isActive = trip.id === activeTrip.id;
                 return (
                   <button

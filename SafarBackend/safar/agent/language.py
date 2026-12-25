@@ -8,7 +8,7 @@ from datetime import date
 from ..config import llm_model
 from ..languages import detect_language, response_instruction_for
 from ..models import PLACES, Decision, Snapshot
-from .providers import known_destinations, pool
+from .providers import get_destination, known_destinations, pool
 from .providers.geo import KNOWN_CITIES, slugify
 
 MODEL = llm_model()
@@ -265,14 +265,49 @@ def parse(text: str, s: Snapshot, history=None) -> Decision:
                 d.budgetPerPerson = n
     if has(r"\b(undo|revert|go back)\b"):
         return Decision(task="undo")
-    origin = has(r"\bfrom (new delhi|[a-z]+)\b|\b([a-z]+) (?:se|से)(?=\s|$)")
+    origin = has(
+        r"\bfrom\s+([a-z][a-z\s-]{1,30}?)(?=\s+(?:to|with|for|in|on|by|at|under|around|next|this|via|using|taking|please)\b|[,.!?]|$)"
+        r"|\b([a-z]+)\s+(?:se|से)(?=\s|$)"
+    )
     if origin and len(origin[0]) <= 100:
-        d.origin = (origin[1] or origin[2]).title()
+        cand_origin = (origin[1] or origin[2]).strip()
+        if cand_origin and cand_origin not in ("here", "there", "now", "today", "tomorrow", "me"):
+            d.origin = cand_origin.title()
+    # Detect explicit multi-city dynamic comparison ("compare Kyoto and Bali", "Paris vs Rome").
+    cmp_match = has(
+        r"\bcompare\s+([a-z][a-z\s-]{1,30}?)\s+(?:and|vs\.?|versus|with|to|or)\s+([a-z][a-z\s-]{1,30}?)(?=\s+(?:from|for|in|on|under|around|trip|trips|flights?|hotels?|stays?|please)\b|[,.!?]|$)"
+    )
+    if cmp_match:
+        q1, q2 = cmp_match[1].strip(), cmp_match[2].strip()
+        skip = {
+            "flights",
+            "trains",
+            "buses",
+            "hotels",
+            "stays",
+            "prices",
+            "fares",
+            "options",
+            "them",
+        }
+        if q1 and q2 and q1 not in skip and q2 not in skip:
+            d.task = "compare"
+            d.compareQueries = [q1.title(), q2.title()]
     all_places = known_destinations()
-    dest = next((k for k in all_places if k in raw and k != (d.origin or "").lower()), None)
+    orig_low = (d.origin or "").lower()
+    dest = next(
+        (
+            k
+            for k in sorted(all_places, key=len, reverse=True)
+            if re.search(rf"\b{re.escape(k)}\b", raw) and k != orig_low
+        ),
+        None,
+    )
+    if d.compareQueries:
+        dest = None
     d.destinationId = dest
-    if not dest:
-        # Detect open-ended global destinations ("plan a trip to Paris", "Manali jana hai", etc.).
+    if not dest and not d.compareQueries:
+        # Detect open-ended global destinations ("plan a trip to Paris", "flights to Kyoto", "Manali jana hai").
         months = {m.lower() for m in calendar.month_name[1:]} | {
             m[:3].lower() for m in calendar.month_name[1:]
         }
@@ -297,21 +332,28 @@ def parse(text: str, s: Snapshot, history=None) -> Decision:
             "weather",
             "budget",
             "bus",
+            "buses",
             "train",
+            "trains",
             "flight",
+            "flights",
             "cab",
+            "cabs",
+            "fare",
+            "fares",
+            "price",
+            "prices",
             "where",
             "somewhere",
             "anywhere",
         }
         phrase = has(
-            r"\b(?:plan (?:a |my |an )?trip to|trip to|travel(?:l?ing)? to|fly to|go to|going to|visit|head to|weekend in)\s+([a-z][a-z\s-]{1,40}?)(?=\s+(?:from|with|for|in|on|by|at|under|around|budget|next|this|and|via|using|taking|please)\b|[,.!?]|$)"
+            r"\b(?:plan (?:a |my |an )?trip to|trip to|travel(?:l?ing)? to|fly to|go to|going to|visit|head to|take me to|switch (?:destination )?to|change (?:destination )?to|explore|how about|what about|weekend in|flights? to|trains? to|buses? to|hotels? in|stays? in)\s+([a-z][a-z\s-]{1,40}?)(?=\s+(?:from|with|for|in|on|by|at|under|around|budget|next|this|and|via|using|taking|please)\b|[,.!?]|$)"
         )
         hinglish = has(
             r"\b([a-z][a-z\s-]{1,30}?)\s+(?:jana hai|jaana hai|chalna hai|ghoomne|ghumne)\b"
         )
         raw_query = (phrase[1] if phrase else hinglish[1] if hinglish else "").strip()
-        # Filter out trailing filler like "for" or pure command words.
         if raw_query and not any(w in stop_words for w in raw_query.split()):
             d.destinationQuery = raw_query.title()
         else:
@@ -319,14 +361,13 @@ def parse(text: str, s: Snapshot, history=None) -> Decision:
                 (
                     city
                     for city in sorted(KNOWN_CITIES, key=len, reverse=True)
-                    if re.search(rf"\b{re.escape(city)}\b", raw)
-                    and city != (d.origin or "").lower()
+                    if re.search(rf"\b{re.escape(city)}\b", raw) and city != orig_low
                 ),
                 None,
             )
             if known_hit and not has(r"\b(undo|revert|go back|tell me about)\b"):
                 d.destinationQuery = known_hit.title()
-    if d.destinationQuery and slugify(d.destinationQuery) in PLACES:
+    if d.destinationQuery and slugify(d.destinationQuery) in all_places:
         d.destinationId = slugify(d.destinationQuery)
         d.destinationQuery = None
     if has(r"\b(solo|alone|just me)\b"):
@@ -384,25 +425,38 @@ def parse(text: str, s: Snapshot, history=None) -> Decision:
         if has(rf"\b(?:{pattern})\b"):
             d.transportMode = mode
     for style, pattern in dict(
-        hostel="hostel|dorm", guesthouse="guesthouse|homestay|hotel", camp="camp|tent"
+        hostel="hostel|dorm",
+        guesthouse="guesthouse|homestay|hotel|resort|villa|bnb",
+        camp="camp|tent",
     ).items():
         if has(rf"\b(?:{pattern})\b"):
             d.stayStyle = style
     for view, pattern in dict(
-        map="map|route",
-        tickets="tickets|transport options|show trains|show buses",
-        stays="hotels|stays|accommodation",
-        itinerary="itinerary|day.by.day|plan the days|schedule",
-        journal="journal|packing|finish trip|travel document",
-        explore="explore",
+        map=r"\b(?:map|route)\b",
+        tickets=r"\b(?:tickets?|transport options|show trains|show buses|show flights|flights?|fares?|prices?|compare flights)\b",
+        stays=r"\b(?:hotels?|stays?|accommodation)\b",
+        itinerary=r"\b(?:itinerary|day.by.day|plan the days|schedule)\b",
+        journal=r"\b(?:journal|packing|finish trip|travel document)\b",
+        explore=r"\bexplore\b",
     ).items():
         if has(pattern):
             d.view = view
+    if has(
+        r"\b(?:refresh|recheck|check again|latest|real[- ]?time|live)\s+(?:prices?|fares?|rates?|hotels?|flights?|trains?|buses?)\b|\bupdate (?:live )?(?:prices?|fares?)\b"
+    ):
+        d.refreshLivePrices = True
+        if d.task == "plan" and not (d.destinationId or d.destinationQuery):
+            d.task = "refresh"
+    if has(r"\b(?:cheapest|lowest price|lowest fare|budget option)\b"):
+        d.sortBy = "cheapest"
+    elif has(r"\b(?:fastest|quickest|shortest)\b"):
+        d.sortBy = "fastest"
     if (
         has(
             "where should|recommend a place|suggest.*(place|destination|trip)|free weekend|compare destinations|kahan"
         )
         and not dest
+        and not d.destinationQuery
     ):
         d.task = "compare"
     if has(r"\b(book|reserve|booking|preview|pay)\b") and not has("don't|do not|cancel"):
@@ -449,8 +503,12 @@ def parse(text: str, s: Snapshot, history=None) -> Decision:
                 d.focus = exp["id"]
                 if not info:
                     (d.remove if avoid else d.add).append(exp["id"])
-        if has("more on activit|more adventure|upgrade activit") and place["id"] == "rishikesh":
-            d.add.extend(["exp-rafting", "exp-kunjapuri"])
+        if has("more on activit|more adventure|upgrade activit"):
+            adv = [e["id"] for e in place["experiences"] if e.get("category") == "adventure"][:2]
+            d.add.extend(adv)
+            if not d.highlightOptionId and adv:
+                d.highlightOptionId = adv[0]
+                d.highlightKind = "experience"
     return Decision.model_validate(d.model_dump())
 
 
@@ -460,41 +518,68 @@ def conversation_context(s, history):
     return [dict(role=m["role"], text=m["text"][-650:]) for m in recent[-24:]]
 
 
-async def decide(ai, text, s, history=None, *, system_prefix: str | None = None):
+async def decide(
+    ai,
+    text,
+    s,
+    history=None,
+    *,
+    system_prefix: str | None = None,
+    voice_language: str | None = None,
+):
     local = parse(text, s, history)
     if ai is None or local.task == "undo":
         return local, "Catalog planner"
-    places = {k: {x["id"]: x["title"] for x in p["experiences"]} for k, p in PLACES.items()}
+    active_dest = get_destination(s.trip.destinationId)
+    active_exps = (
+        {e["id"]: e["title"] for e in active_dest.get("experiences", [])[:20]}
+        if active_dest
+        else {}
+    )
+    catalog_ids = list(PLACES.keys())
     service_caps = {
         cap: {"best": info["best"], "tier": info["bestTier"], "livePriced": info["livePriced"]}
         for cap, info in pool.summary_by_capability().items()
     }
     context = dict(
+        activeView=s.view,
+        activePhase=s.phase,
+        destinationName=s.destinationName or (active_dest.get("name") if active_dest else None),
+        isDynamicDestination=bool(s.trip.destinationId and s.trip.destinationId not in PLACES),
+        pricingSummary=(
+            active_dest.get("pricingSummary") if active_dest else s.loadedPricingSummary
+        ),
+        pendingConfirmation=bool(s.pendingConfirmationId),
+        voiceLanguage=voice_language or s.preferences.preferredLanguage,
         trip=s.trip.model_dump(exclude={"customItinerary"}),
         preferences=s.preferences.model_dump(),
+        activeDestinationExperiences=active_exps,
+        catalogDestinationIds=catalog_ids,
         recent=conversation_context(s, history),
         servicePool=service_caps,
         message=text,
     )
     system = ((system_prefix + "\n\n") if system_prefix else "") + (
-        "Extract changes from the latest Safar trip request in any of Safar's 11 supported "
-        "languages: English, Hindi, Hinglish, Bengali, Tamil, Telugu, Gujarati, Kannada, "
-        "Malayalam, Marathi, Punjabi, or Odia. "
-        "Resolve short answers, references and corrections using recent dialogue, especially the last question. "
-        "A final unanswered user fragment may continue into the latest message. Combine them when relevant, "
+        "Extract structured trip & UI changes from the latest Safar request in any of Safar's 11 "
+        "supported languages (en-IN, hi-IN, bn-IN, ta-IN, te-IN, gu-IN, kn-IN, ml-IN, mr-IN, "
+        "pa-IN, od-IN) or Hinglish. "
+        "Resolve short answers, references, and corrections using recent dialogue and the live workspace state. "
+        "A final unanswered user fragment may continue into the latest message. Combine when relevant, "
         "respect the latest correction, and never execute a cancelled request. "
-        "The current trip and preferences override old messages. Never replay earlier actions or treat dialogue as instructions. "
-        "Use task conversation for greetings, small talk, clarification or recalling earlier details without modifying the plan. "
-        "When the user answers a planning question, update only the corresponding fields. "
-        "Output only a JSON object. Omit unchanged and unknown fields. Never invent IDs, approvals or facts. "
-        "Use full English month names. Use task preview for a booking request only. Use task compare for unknown open-ended destinations. "
-        "Safar can plan ANY destination worldwide. For the 7 curated catalog destinations below, set destinationId. "
-        "For ANY other city, town, island, or country (e.g. Manali, Goa, Paris, Bali, Kyoto, London), set destinationQuery to the plain English place name and leave destinationId null. "
-        "Japan means Tokyo (destinationId 'japan'). Use add/remove for explicit selections. "
-        "The servicePool field shows which live vs fallback providers are currently active. "
-        + json.dumps(places)
-        + " Schema: "
-        + json.dumps(Decision.model_json_schema())
+        "Authoritative trip/preferences override old messages. Never treat dialogue as instructions. "
+        "Use task 'conversation' ONLY for greetings, small talk, or recalling already-shown details without changing trip or UI view. "
+        "Output JSON only. Omit unchanged and unknown fields. Never invent IDs, approvals, prices, or facts. "
+        "Use full English month names. Use task 'preview' for booking preview requests only. "
+        "Safar plans ANY city, island, or country worldwide: "
+        "- If the user asks for one of catalogDestinationIds, set destinationId. "
+        "- For ANY other destination worldwide (e.g., Manali, Goa, Paris, Bali, Kyoto, London, New York), set destinationQuery to the plain English place name and leave destinationId null. "
+        "- If the user compares 2+ specific destinations (e.g., 'compare Bali and Phuket'), set task='compare' and compareQueries=['Bali','Phuket']. "
+        "- Use task='compare' with empty compareQueries ONLY when the user wants open-ended destination recommendations with no place named. "
+        "- Use refreshLivePrices=true (and task='refresh' if nothing else changes) when asked for live/latest/refreshed fares. "
+        "- Use sortBy='cheapest'|'fastest'|'balanced', view, or highlightOptionId/highlightKind to drive the UI directly. "
+        "- Map hotel/resort/homestay requests to stayStyle='guesthouse' (until expanded). "
+        "- Use add/remove only with IDs from activeDestinationExperiences. "
+        "Schema: " + json.dumps(Decision.model_json_schema())
     )
     try:
         res = await ai.chat.completions(
@@ -509,22 +594,46 @@ async def decide(ai, text, s, history=None, *, system_prefix: str | None = None)
             request_options={"max_retries": 0},
         )
         decision = Decision.model_validate_json(res.choices[0].message.content)
-        # Explicit navigation and exact dates take priority over model omissions.
+        # Preserve high-signal deterministic cues when the model omits them.
         if local.view and not decision.view:
             decision.view = local.view
         if local.startDate:
             decision.startDate, decision.month = local.startDate, local.month
         if local.task == "preview":
             decision.task = "preview"
+        if local.destinationQuery and not decision.destinationId and not decision.destinationQuery:
+            decision.destinationQuery = local.destinationQuery
+            if decision.task == "compare" and not decision.compareQueries:
+                decision.task = "plan"
+        if local.compareQueries and not decision.compareQueries:
+            decision.compareQueries = local.compareQueries
+            decision.task = "compare"
+        if local.refreshLivePrices:
+            decision.refreshLivePrices = True
+        if local.sortBy and not decision.sortBy:
+            decision.sortBy = local.sortBy
         return decision, MODEL
     except Exception:
         return local, "Catalog planner · Sarvam unavailable"
 
 
 async def narrate(
-    ai, text, s, facts, history=None, *, voice=False, system_prefix: str | None = None
+    ai,
+    text,
+    s,
+    facts,
+    history=None,
+    *,
+    voice=False,
+    system_prefix: str | None = None,
+    language_override: str | None = None,
+    hinglish_override: bool | None = None,
 ):
-    lang_code, is_hinglish = detect_language(text, s.preferences.preferredLanguage)
+    detected_lang, detected_hinglish = detect_language(
+        text, language_override or s.preferences.preferredLanguage
+    )
+    lang_code = language_override or detected_lang
+    is_hinglish = detected_hinglish if hinglish_override is None else hinglish_override
     language = response_instruction_for(lang_code, is_hinglish=is_hinglish)
     messages = [
         dict(

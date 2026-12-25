@@ -54,6 +54,8 @@ export function useVoiceHarness() {
   const activeRef = useRef(false);
   const turnModesRef = useRef<Map<number, string>>(new Map());
   const voiceTurnIdsRef = useRef<Map<number, string>>(new Map());
+  const activeJobIdsRef = useRef<Set<string>>(new Set());
+  const eventQueueRef = useRef<Promise<void>>(Promise.resolve());
   const audioModeRef = useRef<AudioOutputMode>('speakers');
   const mutedRef = useRef(false);
 
@@ -92,9 +94,11 @@ export function useVoiceHarness() {
     wsRef.current = null;
     turnModesRef.current.clear();
     voiceTurnIdsRef.current.clear();
+    activeJobIdsRef.current.clear();
+    eventQueueRef.current = Promise.resolve();
     mutedRef.current = false;
     setVoice(null);
-    getStore().patchAgent({ amplitude: 0, liveTranscript: '' });
+    getStore().patchAgent({ amplitude: 0, liveTranscript: '', isResearching: false });
   }, []);
 
   const interrupt = useCallback(() => {
@@ -232,25 +236,38 @@ export function useVoiceHarness() {
           setVoice((prev) => (prev ? { ...prev, phase: 'listening' } : prev));
           break;
 
-        case 'job_update':
-          setVoice((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  activeJobs:
-                    msg.job.status === 'queued' || msg.job.status === 'running'
-                      ? Math.max(prev.activeJobs, 1)
-                      : Math.max(0, prev.activeJobs - 1),
-                }
-              : prev,
-          );
+        case 'job_update': {
+          const running = msg.job.status === 'queued' || msg.job.status === 'running';
+          if (running) activeJobIdsRef.current.add(msg.job.jobId);
+          else activeJobIdsRef.current.delete(msg.job.jobId);
+          const count = activeJobIdsRef.current.size;
+          const shortPrompt = msg.job.prompt ? msg.job.prompt.slice(0, 72) : 'trip research';
+          store.patchAgent({
+            isResearching: count > 0,
+            statusMessage:
+              count > 0
+                ? `Researching: ${shortPrompt}…`
+                : msg.job.status === 'failed'
+                  ? msg.job.error || 'Background research encountered an issue.'
+                  : msg.job.result?.summary?.slice(0, 120) || '',
+          });
+          setVoice((prev) => (prev ? { ...prev, activeJobs: count } : prev));
           break;
+        }
 
         case 'agent_event': {
-          // Real Safar Agent events execute live on the canvas while the voice loop stays open.
+          // Real Safar Agent events execute in strict FIFO order on the canvas while voice stays open.
           // Use source='ws' (valid Zod enum) so dispatchAgentEvent does not trigger legacy speakReply.
           const evt = { ...msg.event, enforceRevision: false, source: 'ws' };
-          void dispatchAgentEvent(evt);
+          eventQueueRef.current = eventQueueRef.current
+            .then(async () => {
+              if (!activeRef.current) return;
+              await dispatchAgentEvent(evt);
+              if (activeRef.current) syncSnapshot();
+            })
+            .catch(() => {
+              // Keep subsequent queued events flowing.
+            });
           break;
         }
 

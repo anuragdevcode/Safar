@@ -30,7 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from sarvamai import AsyncSarvamAI
 
-from .agent import Agent, StateManager, event, pool, register_destination
+from .agent import Agent, StateManager, event, get_destination, pool, register_destination
 from .auth import (
     AuthStore,
     auth_settings,
@@ -60,7 +60,7 @@ from .sarvam_extras import (
     synthesize_recap_audio,
     translate_journal_payload,
 )
-from .storage import Store
+from .storage import Store, is_pricing_fresh
 from .voice_harness import VoiceHarnessSession, voice_settings, warm_delegation_ack_cache
 
 logger = logging.getLogger("safar")
@@ -300,8 +300,10 @@ async def save_trip(key: str, body: SavedTrip, user: Owner):
     if key != body.id:
         raise HTTPException(409, "Trip mismatch")
     if body.destinationProfile:
-        register_destination(body.destinationProfile)
-        await app.state.db.save_destination(body.destinationProfile)
+        existing = get_destination(body.destinationProfile["id"])
+        if not existing or not is_pricing_fresh(existing):
+            register_destination(body.destinationProfile)
+            await app.state.db.save_destination(body.destinationProfile)
     await app.state.db.save(user, "trip-" + key, body.model_dump())
     return {"saved": True}
 
@@ -514,6 +516,7 @@ async def voice_socket(ws: WebSocket, sessionId: str):
         ai=app.state.ai,
         session_id=sessionId,
         user=user,
+        active_registry=app.state.active,
     )
     await harness.init()
     try:
@@ -541,6 +544,7 @@ async def voice_socket(ws: WebSocket, sessionId: str):
                     snap = Snapshot.model_validate(data["snapshot"])
                     if snap.sessionId == sessionId:
                         await app.state.db.sync(snap)
+                        harness.update_snapshot(snap.model_dump())
                     continue
                 await harness.handle_client_message(data)
             except HTTPException:

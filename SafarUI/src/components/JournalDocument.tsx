@@ -16,7 +16,9 @@ import {
 import type {
   BudgetBreakdown,
   DestinationProfile,
+  ExperienceItem,
   ItineraryStop,
+  Provenance,
   StayOption,
   TransportOption,
   TripState,
@@ -30,14 +32,17 @@ import {
   type JournalTranslateResponse,
 } from '../services/sarvam';
 import { SafarLogo } from './SafarLogo';
+import { PriceSourceBadge, SafeImage } from './PriceSourceBadge';
 
 interface JournalDocumentProps {
   trip: TripState;
   destination: DestinationProfile;
+  experiences?: ExperienceItem[];
   stops: ItineraryStop[];
   transport: TransportOption;
   stay: StayOption;
   budget: BudgetBreakdown;
+  pricingProvenance?: Provenance;
   onTogglePacking: (id: string) => void;
   onAddPackingItem: (label: string) => void;
   onSaveTrip: () => void;
@@ -52,6 +57,7 @@ const DESTINATION_CODES: Record<string, string> = {
   kasol: 'KSL',
   gokarna: 'GOK',
   landour: 'LDR',
+  japan: 'TYO',
 };
 
 const DAY_WORDS: Record<number, string> = {
@@ -102,10 +108,12 @@ function RouteSunEmblem() {
 export function JournalDocument({
   trip,
   destination,
+  experiences,
   stops,
   transport,
   stay,
   budget,
+  pricingProvenance,
   onTogglePacking,
   onAddPackingItem,
   onSaveTrip,
@@ -138,9 +146,20 @@ export function JournalDocument({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
 
-  const selectedExps = destination.experiences.filter((e) =>
+  const expPool = experiences && experiences.length > 0 ? experiences : destination.experiences;
+  const selectedExps = expPool.filter((e) =>
     trip.selectedExperienceIds.includes(e.id)
   );
+  const countryLabel = destination.country || 'India';
+  const countryTag = (destination.countryCode || (countryLabel === 'India' ? 'IN' : countryLabel.slice(0, 2))).toUpperCase();
+  const planBadge =
+    pricingProvenance?.status === 'live' && !pricingProvenance.isSandbox
+      ? 'LIVE QUOTED PLAN'
+      : pricingProvenance?.status === 'sandbox'
+        ? 'SANDBOX TEST PLAN'
+        : pricingProvenance?.status === 'open'
+          ? 'OPEN DATA PLAN'
+          : 'TRIP PLAN PREVIEW';
   const [calendarDate, setCalendarDate] = useState('');
   const days = Array.from(new Set(stops.map((s) => s.day))).sort((a, b) => a - b);
   const packedCount = trip.packingList.filter((i) => i.checked).length;
@@ -404,7 +423,7 @@ export function JournalDocument({
         className="overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)]"
       >
         <div className="relative aspect-[16/7.6] min-h-[220px] w-full overflow-hidden bg-[var(--color-surface)]">
-          <img
+          <SafeImage
             src={trip.customCoverImage || destination.heroImage}
             alt={`${destination.name} cover view`}
             className="h-full w-full object-cover"
@@ -622,7 +641,7 @@ export function JournalDocument({
           <div className="flex flex-col justify-between gap-5 p-6 sm:p-7">
             <div className="flex items-center justify-between gap-3 border-b border-[var(--color-border)] pb-3 text-[var(--color-ink-secondary)]">
               <span className="font-eyebrow">SAFAR / TRIP PLAN</span>
-              <span className="font-eyebrow">SAMPLE ITINERARY</span>
+              <span className="font-eyebrow">{planBadge}</span>
             </div>
 
             <div className="space-y-1.5">
@@ -655,7 +674,7 @@ export function JournalDocument({
                 </span>
               </div>
               <span className="font-eyebrow text-[var(--color-muted)]">
-                IN / {daysPadded}
+                {countryTag} / {daysPadded}
               </span>
             </div>
           </div>
@@ -668,7 +687,7 @@ export function JournalDocument({
                 {destCode}
               </p>
               <p className="font-eyebrow mt-2 text-[var(--color-ink)]/75">
-                {destination.region} / India
+                {destination.region}{countryLabel && countryLabel !== destination.region ? ` / ${countryLabel}` : ''}
               </p>
             </div>
 
@@ -733,9 +752,14 @@ export function JournalDocument({
           ))}
         </div>
 
-        <p className="text-[0.75rem] text-[var(--color-ink-secondary)]">
-          Figures are estimated planning ranges based on sample fares for {transport.label} and {stay.name}. Verify live pricing prior to booking.
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[0.75rem] text-[var(--color-ink-secondary)]">
+          <p>
+            {pricingProvenance?.source ?? 'Estimated planning ranges'} for {transport.label} and {stay.name}. Verify live pricing prior to booking.
+          </p>
+          {pricingProvenance && (
+            <PriceSourceBadge provenance={pricingProvenance} showFreshness compact />
+          )}
+        </div>
       </section>
 
       {/* 4. Travel Timeline */}
@@ -797,7 +821,7 @@ export function JournalDocument({
               className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-paper-raised)]"
             >
               <div className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--color-surface)]">
-                <img src={exp.image} alt={exp.title} className="h-full w-full object-cover" />
+                <SafeImage src={exp.image} alt={exp.title} className="h-full w-full object-cover" />
                 <span className="font-meta absolute left-2.5 top-2.5 rounded-full bg-[var(--color-paper-raised)]/92 px-2 py-0.5 text-[0.6875rem] font-medium text-[var(--color-ink)]">
                   {String(idx + 1).padStart(2, '0')}
                 </span>

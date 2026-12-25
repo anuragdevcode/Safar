@@ -107,19 +107,52 @@ class ContextBuilder:
         skipped: list[str] = []
         used = 0
 
-        # Priority 1 (ALWAYS INCLUDED): core ROLE, RULES, GOAL, PROGRESS.
-        role_core = trim_to_token_budget(load_static_doc("ROLE.md"), 280)
-        rules_core = trim_to_token_budget(load_static_doc("RULES.md"), 320)
-        goal_md = trim_to_token_budget(render_goal_md(state.goal), 420)
-        progress_md = trim_to_token_budget(render_progress_md(state.progress, compact=voice), 260)
+        # Priority 1 (ALWAYS INCLUDED): core ROLE, RULES, GOAL, PROGRESS + live workspace state.
+        # Scale Priority 1 ceilings proportionally under tight token budgets so total <= input_budget.
+        scale = min(1.0, max(0.45, (input_budget - estimate_tokens(user_message) - 48) / 1700))
+        role_cap = max(140, int(330 * scale))
+        rules_cap = max(160, int(340 * scale))
+        goal_cap = max(160, int(380 * scale))
+        prog_cap = max(110, int(230 * scale))
+        ws_cap = max(90, int((200 if voice else 300) * scale))
+
+        role_core = trim_to_token_budget(load_static_doc("ROLE.md"), role_cap)
+        rules_core = trim_to_token_budget(load_static_doc("RULES.md"), rules_cap)
+        goal_md = trim_to_token_budget(render_goal_md(state.goal), goal_cap)
+        progress_md = trim_to_token_budget(
+            render_progress_md(state.progress, compact=voice), prog_cap
+        )
+
+        workspace_lines = [
+            "# Live Workspace State",
+            f"- Active view: {state.view} | Phase: {state.phase} | Available views: {', '.join(state.availableViews)}",
+        ]
+        if state.destinationName:
+            kind_label = "dynamic global" if state.isDynamicDestination else "catalog starter"
+            workspace_lines.append(f"- Active destination: {state.destinationName} ({kind_label})")
+        if state.budgetSummary:
+            workspace_lines.append(f"- Budget status: {state.budgetSummary}")
+        if state.pricingSummary:
+            workspace_lines.append(f"- Loaded pricing provenance: {state.pricingSummary}")
+        if state.pendingConfirmationId:
+            workspace_lines.append(
+                f"- Pending manual confirmation token active: {state.pendingConfirmationId}"
+            )
+        if state.activeDestinationHighlights and not voice:
+            workspace_lines.append(
+                f"- Active destination experiences: {state.activeDestinationHighlights}"
+            )
+        if state.servicePoolSummary:
+            workspace_lines.append(f"- Live provider pool: {state.servicePoolSummary}")
+        workspace_md = trim_to_token_budget("\n".join(workspace_lines), ws_cap)
 
         system_parts = [p for p in (role_core, rules_core) if p]
         included.extend(["ROLE.md", "RULES.md"])
         used += sum(estimate_tokens(p) + 4 for p in system_parts)
 
-        # Include GOAL and PROGRESS as authoritative system state.
-        auth_state_parts = [goal_md, progress_md]
-        included.extend(["GOAL.md", "PROGRESS.md"])
+        # Include GOAL, PROGRESS, and live Workspace State as authoritative system context.
+        auth_state_parts = [goal_md, progress_md, workspace_md]
+        included.extend(["GOAL.md", "PROGRESS.md", "workspace_state"])
         used += sum(estimate_tokens(p) + 4 for p in auth_state_parts)
 
         def try_add(label: str, text: str, slice_cap: int, target: list[str]) -> bool:
@@ -173,10 +206,15 @@ class ContextBuilder:
         # Priority 4: Relevant tool definitions (never blindly load all tools).
         tool_names: list[str] = []
         if tool_schemas:
-            compact_tools = [
-                f"- {t['name']} ({t.get('permission', 'read_only')}): {t['description']}"
-                for t in tool_schemas
-            ]
+            compact_tools = []
+            for t in tool_schemas:
+                params = t.get("params") or list(
+                    ((t.get("schema") or {}).get("properties") or {}).keys()
+                )
+                param_str = f" [{', '.join(params[:8])}]" if params else ""
+                compact_tools.append(
+                    f"- {t['name']} ({t.get('permission', 'read_only')}){param_str}: {t['description']}"
+                )
             tool_block = "## Relevant Tools\n" + "\n".join(compact_tools)
             if try_add("tool_schemas", tool_block, cfg.tools_budget_tokens, auth_state_parts):
                 tool_names = [t["name"] for t in tool_schemas]

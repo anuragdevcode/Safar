@@ -406,3 +406,181 @@ def test_saved_plan_roundtrip(client):
     assert saved["transportMode"] == "flight"
     s["trip"] = saved
     assert send(client, s, text="Show itinerary")[-1]["status"] == "idle"
+
+
+def test_dynamic_parsing_provenance_and_ui_actions(client):
+    from datetime import UTC, datetime, timedelta
+
+    from safar.agent import clear_dynamic_destinations, register_destination
+    from safar.agent.planning import minutes, nights, preview, worst_provenance
+    from safar.models import SavedTrip
+
+    # Multi-word origin, dynamic compare, sort, refresh, hotel mapping, no substring false hit.
+    d_origin = parse(
+        "Plan a trip from San Francisco to Tokyo", Snapshot.model_validate(session(client))
+    )
+    assert d_origin.origin == "San Francisco"
+    assert d_origin.destinationId == "japan" or d_origin.destinationQuery == "Tokyo"
+
+    d_cmp = parse("Compare Kyoto and Bali", Snapshot.model_validate(session(client)))
+    assert d_cmp.task == "compare" and d_cmp.compareQueries == ["Kyoto", "Bali"]
+
+    d_sort = parse("Show cheapest flights to Paris", Snapshot.model_validate(session(client)))
+    assert (
+        d_sort.destinationQuery == "Paris"
+        and d_sort.sortBy == "cheapest"
+        and d_sort.view == "tickets"
+    )
+
+    d_ref = parse("Refresh live prices", Snapshot.model_validate(session(client)))
+    assert d_ref.refreshLivePrices is True and d_ref.task == "refresh"
+
+    d_hotel = parse("Book a hotel in Goa", Snapshot.model_validate(session(client)))
+    assert d_hotel.stayStyle == "guesthouse"
+
+    d_goal = parse("What is my travel goal?", Snapshot.model_validate(session(client)))
+    assert d_goal.destinationId is None
+
+    # Safe time parsing & overnight check.
+    assert minutes("Varies") == 9 * 60
+    assert (
+        nights(Trip(id="t", days=3), {"mode": "bus", "departure": "20:00", "arrival": "22:00"}) == 2
+    )
+    assert (
+        nights(Trip(id="t", days=3), {"mode": "bus", "departure": "21:30", "arrival": "04:30"}) == 1
+    )
+
+    # Sandbox quotes MUST never be labeled verified/live.
+    wp = worst_provenance(
+        [
+            {
+                "provenance": {
+                    "status": "sandbox",
+                    "provider": "Duffel",
+                    "source": "Duffel test",
+                    "isSandbox": True,
+                    "retrievedAt": "2026-12-25T00:00:00Z",
+                }
+            },
+            {
+                "provenance": {
+                    "status": "live",
+                    "provider": "SerpApi",
+                    "source": "SerpApi",
+                    "isSandbox": False,
+                    "retrievedAt": "2026-12-25T00:00:00Z",
+                }
+            },
+        ]
+    )
+    assert wp["status"] == "sandbox" and wp["isSandbox"] is True
+
+    fake_profile = {
+        "id": "kyoto-test",
+        "name": "Kyoto",
+        "region": "Kansai",
+        "country": "Japan",
+        "coords": {"lat": 35.01, "lng": 135.76},
+        "coordLabel": "35.01° N, 135.76° E",
+        "tagline": "Historic temples",
+        "heroImage": "/images/destination-default.svg",
+        "galleryImages": ["/images/destination-default.svg"],
+        "idealFor": ["culture"],
+        "distanceFromDelhiKm": 5200,
+        "typicalWeekendBudget": 45000,
+        "defaultDays": 4,
+        "bestMonths": ["April", "November"],
+        "weather": {
+            "default": {
+                "monthLabel": "April",
+                "tempLow": 10,
+                "tempHigh": 20,
+                "summary": "Mild",
+                "crowdNote": "Busy",
+                "confidence": "estimated",
+            }
+        },
+        "localFoodNote": "Ramen",
+        "dietaryNote": "Ask venues",
+        "accessibilityNote": "Flat central paths",
+        "isDynamic": True,
+        "pricingExpiresAt": (datetime.now(UTC) + timedelta(minutes=25)).isoformat(),
+        "transportOptions": [
+            {
+                "id": "tr-fl-1",
+                "mode": "flight",
+                "label": "Sandbox Air",
+                "operatorNote": "Test",
+                "departure": "08:00",
+                "arrival": "18:00",
+                "duration": "7h",
+                "costPerPersonRoundTrip": 32000,
+                "oneWayCost": 16000,
+                "confidence": "estimated",
+                "pros": "Sandbox test",
+                "routePoints": [{"lat": 28.55, "lng": 77.1}, {"lat": 35.01, "lng": 135.76}],
+                "originHub": "DEL",
+                "destinationHub": "KIX",
+                "provenance": {
+                    "status": "sandbox",
+                    "provider": "Duffel",
+                    "source": "Duffel sandbox",
+                    "isSandbox": True,
+                    "retrievedAt": datetime.now(UTC).isoformat(),
+                },
+            }
+        ],
+        "stayOptions": [
+            {
+                "id": "st-1",
+                "style": "guesthouse",
+                "name": "Kyoto Machiya",
+                "area": "Gion",
+                "summary": "Calm stay",
+                "costPerPersonPerNight": 4000,
+                "confidence": "estimated",
+                "coords": {"lat": 35.00, "lng": 135.77},
+                "image": "/images/destination-default.svg",
+                "amenities": ["Wifi"],
+                "comfort": "Balanced",
+            }
+        ],
+        "experiences": [],
+        "packingBase": [],
+        "keywords": ["kyoto"],
+        "visualCue": "Temples",
+    }
+    register_destination(fake_profile)
+    try:
+        draft = preview(
+            Trip(
+                id="t",
+                destinationId="kyoto-test",
+                transportMode="flight",
+                stayStyle="guesthouse",
+                days=4,
+            )
+        )
+        assert draft["confidence"] == "estimated"
+        assert draft["provenance"]["isSandbox"] is True
+        assert "sandbox" in draft["disclaimer"].lower()
+
+        s = session(client)
+        events = send(client, s, text="Show cheapest flights to kyoto-test")
+        assert action(events, "setDestination")["view"] == "tickets"
+        meta = action(events, "patchDestinationMeta")
+        assert isinstance(meta.get("weather"), dict) and "monthLabel" not in meta["weather"]
+        assert "pricingExpiresAt" in meta
+        assert any(e.get("action") == "highlightCard" for e in events)
+        reply = next(e["text"] for e in events if e["type"] == "agent.message.complete")
+        assert ".env" not in reply
+        assert "sandbox" in reply.lower()
+
+        # SavedTrip rejects poisoned URLs inside destinationProfile.
+        bad_profile = {**fake_profile, "heroImage": "javascript:alert(1)"}
+        with pytest.raises(ValueError):
+            SavedTrip.model_validate(
+                {"id": "t", "destinationId": "kyoto-test", "destinationProfile": bad_profile}
+            )
+    finally:
+        clear_dynamic_destinations()

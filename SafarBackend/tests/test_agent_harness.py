@@ -467,3 +467,83 @@ def test_agent_state_endpoint_returns_dynamic_markdown_isolated_per_owner(tmp_pa
         # Unauthenticated caller must receive 401.
         with TestClient(app) as anon:
             assert anon.get(f"/api/sessions/{sid}/agent-state").status_code == 401
+
+
+def test_workspace_context_dynamic_memory_and_pricing_freshness(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from safar.agent import clear_dynamic_destinations, register_destination
+    from safar.storage import is_pricing_fresh
+
+    store = _make_store(tmp_path, monkeypatch)
+
+    async def run():
+        register_destination(
+            {
+                "id": "kyoto",
+                "name": "Kyoto",
+                "coords": {"lat": 35.01, "lng": 135.76},
+                "experiences": [{"id": "exp-fushimi", "title": "Fushimi Inari"}],
+                "pricingSummary": {"flights": {"status": "sandbox", "provider": "Duffel"}},
+            }
+        )
+        try:
+            mgr = StateManager(store)
+            mem = MemoryManager(store)
+            snap = Snapshot(
+                sessionId="sess_dyn",
+                stateRevision=3,
+                view="tickets",
+                phase="research",
+                destinationName="Kyoto",
+                isDynamicDestination=True,
+                pendingConfirmationId="tok_1",
+                budget={"totalPerPerson": 55000, "isOverBudget": True, "deltaFromTarget": -5000},
+                trip=Trip(id="trip_dyn", destinationId="kyoto", days=4, budgetPerPerson=50000),
+            )
+            state = await mgr.load_authoritative_state("owner_dyn", snap)
+            assert state.destinationName == "Kyoto"
+            assert state.view == "tickets"
+            assert "OVER by INR 5,000" in state.budgetSummary
+            assert "flights:sandbox" in state.pricingSummary
+
+            tools = build_default_tool_registry(db=store)
+            selected_names = {t["name"] for t in tools.select_schemas({"plan", "research"})}
+            assert {
+                "list_service_pool",
+                "search_trains",
+                "search_buses",
+                "propose_trip_update",
+            } <= selected_names
+
+            built = ContextBuilder().build(
+                user_message="Switch to cheaper stay",
+                state=state,
+                tool_schemas=tools.select_schemas({"plan", "research"}),
+            )
+            assert "workspace_state" in built.included_sections
+            prompt = built.messages[0]["content"]
+            assert "Active view: tickets" in prompt
+            assert "exp-fushimi:Fushimi Inari" in prompt
+            assert "flights:sandbox" in prompt
+
+            # Dynamic destination conflict check in MemoryManager.
+            await mem.save_summary(
+                "owner_dyn", "trip_dyn", "Earlier we discussed Jaipur for 4 days.", revision=1
+            )
+            notes, conflicts = mem.reconcile_with_authoritative(
+                await mem.list_memories("owner_dyn", "trip_dyn"), state
+            )
+            assert conflicts and any("conflicted" in n for n in notes)
+
+            # Separate pricing TTL check.
+            fresh_exp = (datetime.now(UTC) + timedelta(minutes=20)).isoformat()
+            stale_exp = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+            assert is_pricing_fresh({"isDynamic": True, "pricingExpiresAt": fresh_exp}) is True
+            assert is_pricing_fresh({"isDynamic": True, "pricingExpiresAt": stale_exp}) is False
+            assert is_pricing_fresh({"isDynamic": True}) is False
+            assert is_pricing_fresh({"isDynamic": False}) is True
+        finally:
+            clear_dynamic_destinations()
+
+    asyncio.run(run())

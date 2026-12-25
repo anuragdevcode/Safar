@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Bookmark,
   Check,
+  ExternalLink,
   GitCompare,
   Plus,
   X,
@@ -10,6 +11,7 @@ import {
   Mountain,
 } from 'lucide-react';
 import type { ExperienceCategory, ExperienceItem } from '../types/trip';
+import { PriceSourceBadge, SafeImage } from './PriceSourceBadge';
 
 interface ExperienceCardsProps {
   experiences: ExperienceItem[];
@@ -55,6 +57,13 @@ export function ExperienceCards({
 }: ExperienceCardsProps) {
   const [filter, setFilter] = useState<ExperienceCategory | 'all'>('all');
   const [showCompare, setShowCompare] = useState(false);
+  const cardRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  useEffect(() => {
+    if (activeTargetId && cardRefs.current[activeTargetId]) {
+      cardRefs.current[activeTargetId]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [activeTargetId]);
 
   const availableCats = Array.from(new Set(experiences.map((e) => e.category)));
   const visible = experiences.filter((e) => {
@@ -209,6 +218,7 @@ export function ExperienceCards({
             return (
               <motion.article
                 key={exp.id}
+                ref={(el) => { cardRefs.current[exp.id] = el; }}
                 layout
                 onMouseEnter={(e) => onHover(exp.id, e)}
                 onMouseLeave={() => onHover(null)}
@@ -216,14 +226,14 @@ export function ExperienceCards({
                   changed
                     ? 'border-[var(--color-accent)]'
                     : highlighted
-                      ? 'border-[var(--color-ink)]'
+                      ? 'border-[var(--color-accent)] ring-2 ring-[var(--color-accent)]/30'
                       : selected
                         ? 'border-[var(--color-forest)]/70'
                         : 'border-[var(--color-border)]'
                 }`}
               >
                 <div className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--color-surface)]">
-                  <img
+                  <SafeImage
                     src={exp.image}
                     alt={exp.title}
                     className="h-full w-full object-cover"
@@ -258,7 +268,7 @@ export function ExperienceCards({
                     {exp.rationale}
                   </p>
 
-                  <div className="mt-3 flex flex-wrap items-center gap-3 font-meta text-[0.72rem] text-[var(--color-ink-secondary)]">
+                  <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 font-meta text-[0.72rem] text-[var(--color-ink-secondary)]">
                     <span className="inline-flex items-center gap-1">
                       <Clock className="h-3 w-3 opacity-75" aria-hidden="true" />
                       {exp.duration}
@@ -268,6 +278,31 @@ export function ExperienceCards({
                       {exp.effort}
                     </span>
                     <span className="font-medium text-[var(--color-ink)]">{exp.costLabel}</span>
+                    {exp.rating !== undefined && (
+                      <span>{exp.rating.toFixed(1)}/10</span>
+                    )}
+                  </div>
+
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <PriceSourceBadge
+                      provenance={exp.provenance}
+                      confidence={exp.confidence}
+                      source={exp.source}
+                      retrievedAt={exp.retrievedAt}
+                      showFreshness={false}
+                      compact
+                    />
+                    {exp.bookingUrl && (
+                      <a
+                        href={exp.bookingUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[0.72rem] font-medium text-[var(--color-ink-secondary)] underline underline-offset-2 hover:text-[var(--color-ink)]"
+                      >
+                        Details
+                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </a>
+                    )}
                   </div>
 
                   <div className="mt-auto pt-4 flex items-center justify-between gap-2 border-t border-[var(--color-border)]/70 mt-4">

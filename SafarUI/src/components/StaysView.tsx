@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Check, CheckCircle2, Clock3, Compass, CreditCard, MapPin, Sparkles } from 'lucide-react';
 import type {
   DestinationProfile,
@@ -7,7 +8,13 @@ import type {
   TripState,
 } from '../schemas/events';
 import type { BookingStatus } from '../store/useSafarStore';
-import { formatINR, getNights } from '../services/budget';
+import { formatINR, getNights, isOvernightTransit } from '../services/budget';
+import {
+  PriceSourceBadge,
+  SafeImage,
+  buildStaySearchUrl,
+  resolveProvenanceStatus,
+} from './PriceSourceBadge';
 
 interface StaysViewProps {
   trip: TripState;
@@ -15,6 +22,7 @@ interface StaysViewProps {
   stayOptions: StayOption[];
   activeStay: StayOption | null;
   activeTransport: TransportOption | null;
+  activeTargetId?: string | null;
   bookingStatus: BookingStatus;
   bookingRef: string | null;
   onSelectStay: (style: StayStyle) => void;
@@ -34,6 +42,7 @@ export function StaysView({
   stayOptions,
   activeStay,
   activeTransport,
+  activeTargetId = null,
   bookingStatus,
   bookingRef,
   onSelectStay,
@@ -42,6 +51,13 @@ export function StaysView({
   onGoExplore,
 }: StaysViewProps) {
   const isConfirmed = bookingStatus === 'confirmed';
+  const cardRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  useEffect(() => {
+    if (activeTargetId && cardRefs.current[activeTargetId]) {
+      cardRefs.current[activeTargetId]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [activeTargetId]);
 
   if (!destination || stayOptions.length === 0) {
     return (
@@ -65,8 +81,7 @@ export function StaysView({
   }
 
   const nights = activeTransport ? getNights(trip, activeTransport) : Math.max(1, trip.days - 1);
-  const savesNight =
-    activeTransport?.mode === 'bus' && trip.days >= 3 && activeTransport.departure >= '20:00';
+  const savesNight = trip.days >= 3 && isOvernightTransit(activeTransport);
 
   return (
     <div className="space-y-6 pb-4">
@@ -107,11 +122,11 @@ export function StaysView({
       </div>
 
       {/* Overnight transit savings callout */}
-      {savesNight && (
+      {savesNight && activeTransport && (
         <div className="flex items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-accent)]/65 bg-[var(--color-accent-soft)] px-4 py-2.5 text-[0.8125rem] text-[var(--color-ink)]">
           <Sparkles className="h-4 w-4 shrink-0 text-[var(--color-accent-text)]" aria-hidden="true" />
           <span>
-            Overnight AC Volvo Bus covers night one in transit—budgeting{' '}
+            {activeTransport.label} covers night one in transit—budgeting{' '}
             <strong className="font-medium">
               {nights} {nights === 1 ? 'night' : 'nights'}
             </strong>{' '}
@@ -120,23 +135,43 @@ export function StaysView({
         </div>
       )}
 
+      {stayOptions.some((s) => s.provenance?.isSandbox || s.provenance?.status === 'sandbox') && (
+        <div
+          role="status"
+          className="rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-4 py-2.5 text-[0.8125rem] text-[var(--color-warning)]"
+        >
+          Sandbox hotel rates detected. Verify live availability and nightly prices on the property link before booking.
+        </div>
+      )}
+
       {/* Stay Option Cards */}
       <div className="grid gap-4 sm:grid-cols-2">
         {stayOptions.map((stay) => {
           const selected = activeStay?.id === stay.id;
+          const highlighted = activeTargetId === stay.id;
           const totalPerPerson = stay.costPerPersonPerNight * nights;
+          const status = resolveProvenanceStatus(stay);
+          const stayUrl = buildStaySearchUrl({
+            destinationName: `${stay.name} ${destination.name}`,
+            stayUrl: stay.bookingUrl,
+            startDate: trip.startDate,
+            travellers: trip.travellers,
+          });
           return (
             <article
               key={stay.id}
+              ref={(el) => { cardRefs.current[stay.id] = el; }}
               onMouseEnter={() => onFocusMap(stay.id)}
               className={`flex flex-col overflow-hidden rounded-[var(--radius-xl)] border bg-[var(--color-paper-raised)] transition-colors ${
-                selected
-                  ? 'border-[var(--color-ink)] shadow-[var(--shadow-subtle)]'
-                  : 'border-[var(--color-border)] hover:border-[var(--color-border-strong)]'
+                highlighted
+                  ? 'border-[var(--color-accent)] ring-2 ring-[var(--color-accent)]/35 shadow-[var(--shadow-subtle)]'
+                  : selected
+                    ? 'border-[var(--color-ink)] shadow-[var(--shadow-subtle)]'
+                    : 'border-[var(--color-border)] hover:border-[var(--color-border-strong)]'
               }`}
             >
               <div className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--color-surface)]">
-                <img
+                <SafeImage
                   src={stay.image}
                   alt={stay.name}
                   className="h-full w-full object-cover"
@@ -162,16 +197,27 @@ export function StaysView({
                     </h3>
                     <p className="font-eyebrow mt-0.5 text-[0.6rem] text-[var(--color-muted)]">
                       {stay.style} · {stay.area}
+                      {stay.rating !== undefined && ` · ${stay.rating.toFixed(1)}/10`}
                     </p>
                   </div>
                   <div className="shrink-0 text-right">
                     <p className="font-meta text-[0.95rem] font-semibold text-[var(--color-ink)]">
-                      {formatINR(stay.costPerPersonPerNight)}
+                      {status === 'unavailable' ? 'N/A' : formatINR(stay.costPerPersonPerNight)}
                     </p>
                     <p className="font-meta text-[0.6875rem] text-[var(--color-muted)]">
-                      / night{stay.confidence === 'verified' ? ' · live' : ' · est.'}
+                      / night{stay.roomType ? ` · ${stay.roomType}` : ''}
                     </p>
                   </div>
+                </div>
+
+                <div className="mt-2">
+                  <PriceSourceBadge
+                    provenance={stay.provenance}
+                    confidence={stay.confidence}
+                    source={stay.source}
+                    retrievedAt={stay.retrievedAt}
+                    compact
+                  />
                 </div>
 
                 <p className="mt-2.5 text-[0.8125rem] leading-snug text-[var(--color-ink-secondary)]">
@@ -192,9 +238,9 @@ export function StaysView({
                 <div className="mt-auto flex items-center justify-between gap-2 border-t border-[var(--color-border)] pt-3.5 mt-4">
                   <div className="text-[0.75rem] text-[var(--color-ink-secondary)]">
                     <span className="font-meta font-medium text-[var(--color-ink)]">
-                      {formatINR(totalPerPerson)}
+                      {status === 'unavailable' ? 'Check link' : formatINR(totalPerPerson)}
                     </span>{' '}
-                    for {nights}n / person
+                    {status !== 'unavailable' && `for ${nights}n / person`}
                   </div>
 
                   <div className="flex items-center gap-1.5">
@@ -206,16 +252,14 @@ export function StaysView({
                     >
                       <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
-                    {stay.bookingUrl && (
-                      <a
-                        href={stay.bookingUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-[0.75rem] font-medium text-[var(--color-ink-secondary)] underline underline-offset-2 hover:text-[var(--color-ink)] px-1"
-                      >
-                        Check
-                      </a>
-                    )}
+                    <a
+                      href={stayUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[0.75rem] font-medium text-[var(--color-ink-secondary)] underline underline-offset-2 hover:text-[var(--color-ink)] px-1"
+                    >
+                      Check
+                    </a>
                     <button
                       type="button"
                       onClick={() => onSelectStay(stay.style)}
@@ -241,9 +285,21 @@ export function StaysView({
         <p className="text-[0.8125rem] text-[var(--color-ink-secondary)]">
           {isConfirmed
             ? `Approved sample preview reference ${bookingRef}. No payment was charged.`
-            : 'All stays shown are suggested estimates. Confirm in the booking summary before any reservation.'}
+            : 'Verify live availability and cancellation terms before confirming any reservation.'}
         </p>
-        <a className="text-sm underline" href={'https://www.booking.com/searchresults.html?ss=' + encodeURIComponent(destination.name)} target="_blank" rel="noreferrer">Check availability</a>
+        <a
+          className="text-sm underline"
+          href={buildStaySearchUrl({
+            destinationName: destination.name,
+            stayUrl: activeStay?.bookingUrl,
+            startDate: trip.startDate,
+            travellers: trip.travellers,
+          })}
+          target="_blank"
+          rel="noreferrer"
+        >
+          Check availability
+        </a>
         {!isConfirmed && (
           <button
             type="button"

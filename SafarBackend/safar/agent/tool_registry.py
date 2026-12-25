@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ..models import Category, Mode, Trip
+from ..models import Category, Decision, Mode, Trip
 from . import research
 from .schemas import ToolExecutionRecord, ToolPermission
 
@@ -79,9 +79,16 @@ class SearchTransportInput(BaseModel):
     travellers: int = Field(default=2, ge=1, le=20)
 
 
-class SimpleDestinationOriginInput(BaseModel):
+class SearchRailBusInput(BaseModel):
     destination: str = Field(min_length=1, max_length=120)
     origin: str = "Delhi"
+    start_date: str | None = None
+    days: int = Field(default=3, ge=1, le=30)
+    travellers: int = Field(default=2, ge=1, le=20)
+
+
+class ProposeTripUpdateInput(BaseModel):
+    decision: Decision
 
 
 class EstimateBudgetInput(BaseModel):
@@ -184,13 +191,18 @@ class ToolRegistry:
         for spec in self._tools.values():
             if categories and spec.categories and not (categories & set(spec.categories)):
                 continue
+            schema = spec.input_model.model_json_schema()
+            props = list((schema.get("properties") or {}).keys())
+            required = set(schema.get("required") or [])
+            param_summary = [f"{p}*" if p in required else p for p in props[:10]]
             selected.append(
                 {
                     "name": spec.name,
                     "description": spec.description,
                     "permission": spec.permission,
                     "requiresConfirmation": spec.requires_confirmation,
-                    "schema": spec.input_model.model_json_schema(),
+                    "params": param_summary,
+                    "schema": schema,
                 }
             )
         return selected
@@ -357,6 +369,22 @@ class ToolRegistry:
         )
 
 
+def _make_mode_transport_handler(mode: Mode) -> Callable[..., Awaitable[dict[str, Any]]]:
+    async def _run(**kwargs: Any) -> dict[str, Any]:
+        if (
+            kwargs.get("start_date")
+            or kwargs.get("days", 3) != 3
+            or kwargs.get("travellers", 2) != 2
+        ):
+            return await _call_mcp("search_transport", mode=mode, **kwargs)
+        tool = "search_trains" if mode == "train" else "search_buses"
+        return await _call_mcp(
+            tool, destination=kwargs["destination"], origin=kwargs.get("origin", "Delhi")
+        )
+
+    return _run
+
+
 def build_default_tool_registry(db: Any = None) -> ToolRegistry:
     """Create the default registry with all 13 MCP tools + internal Python safety handlers."""
     registry = ToolRegistry(db=db)
@@ -364,15 +392,15 @@ def build_default_tool_registry(db: Any = None) -> ToolRegistry:
     mcp_specs = [
         (
             "list_service_pool",
-            "Inspect registered travel providers and tiers.",
+            "Inspect registered travel providers, tiers, and live pricing availability.",
             EmptyInput,
-            ("meta",),
+            ("meta", "plan", "research"),
         ),
         (
             "resolve_destination",
-            "Resolve any destination worldwide via ServicesPool.",
+            "Resolve any destination worldwide via ServicesPool (geocode, images, POIs, stays, transit).",
             ResolveDestinationInput,
-            ("plan", "destination"),
+            ("plan", "destination", "research"),
         ),
         (
             "search_places",
@@ -382,39 +410,27 @@ def build_default_tool_registry(db: Any = None) -> ToolRegistry:
         ),
         (
             "search_activities",
-            "Rank activities for a destination.",
+            "Rank activities for a catalog or dynamic destination.",
             SearchActivitiesInput,
-            ("plan", "activities"),
+            ("plan", "activities", "research"),
         ),
         (
             "search_hotels",
-            "Fetch hotel quotes or OSM/catalog stays.",
+            "Fetch live hotel quotes (SerpApi / LiteAPI) or OSM/catalog stays.",
             SearchHotelsInput,
             ("plan", "stays", "research"),
         ),
         (
             "search_flights",
-            "Search live or estimated flights.",
+            "Search live/sandbox flights (Duffel / SerpApi) or indicative estimates.",
             SearchFlightsInput,
             ("plan", "transit", "research"),
         ),
         (
             "search_transport",
-            "Search transport fares across modes.",
+            "Search transport fares across bus, train, cab, and flight modes.",
             SearchTransportInput,
             ("plan", "transit", "research"),
-        ),
-        (
-            "search_trains",
-            "Search rail options.",
-            SimpleDestinationOriginInput,
-            ("transit", "research"),
-        ),
-        (
-            "search_buses",
-            "Search bus options.",
-            SimpleDestinationOriginInput,
-            ("transit", "research"),
         ),
         (
             "estimate_budget",
@@ -424,13 +440,13 @@ def build_default_tool_registry(db: Any = None) -> ToolRegistry:
         ),
         (
             "get_weather",
-            "Get Open-Meteo forecast or seasonal reference.",
+            "Get Open-Meteo forecast or historical seasonal reference.",
             GetWeatherInput,
             ("plan", "weather", "research"),
         ),
         (
             "calculate_route",
-            "Calculate road geometry or indicative corridor.",
+            "Calculate OSRM road geometry or indicative corridor.",
             CalculateRouteInput,
             ("plan", "route", "map", "research"),
         ),
@@ -458,6 +474,31 @@ def build_default_tool_registry(db: Any = None) -> ToolRegistry:
             )
         )
 
+    for mode, tool_name, desc in (
+        ("train", "search_trains", "Search rail options with optional date and travellers."),
+        ("bus", "search_buses", "Search bus options with optional date and travellers."),
+    ):
+        registry.register(
+            ToolSpec(
+                name=tool_name,
+                description=desc,
+                input_model=SearchRailBusInput,
+                permission="read_only",
+                side_effect=False,
+                requires_confirmation=False,
+                kind="mcp",
+                handler=_make_mode_transport_handler(mode),  # type: ignore[arg-type]
+                timeout_sec=12.0,
+                max_retries=1,
+                categories=("plan", "transit", "research"),
+            )
+        )
+
+    async def _propose_trip_update(decision: dict[str, Any]) -> dict[str, Any]:
+        validated = Decision.model_validate(decision)
+        changes = validated.model_dump(exclude_none=True)
+        return {"accepted": True, "changes": changes, "source": "Safar decision validator"}
+
     async def _confirm_sample_booking(confirmationId: str, approved: bool) -> dict[str, Any]:
         return {
             "confirmationId": confirmationId,
@@ -467,6 +508,22 @@ def build_default_tool_registry(db: Any = None) -> ToolRegistry:
 
     async def _undo_last_change() -> dict[str, Any]:
         return {"undone": True, "source": "Safar state manager"}
+
+    registry.register(
+        ToolSpec(
+            name="propose_trip_update",
+            description="Validate a bounded Decision update against authoritative Pydantic constraints.",
+            input_model=ProposeTripUpdateInput,
+            permission="state_write",
+            side_effect=False,
+            requires_confirmation=False,
+            kind="python",
+            handler=_propose_trip_update,
+            timeout_sec=5.0,
+            max_retries=0,
+            categories=("plan",),
+        )
+    )
 
     registry.register(
         ToolSpec(

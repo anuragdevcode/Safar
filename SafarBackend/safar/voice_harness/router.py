@@ -17,13 +17,16 @@ DECISION_CRITERIA: dict[str, str] = {
     ),
     "QUICK_REPLY": (
         'Any complete greeting (even starting with "uh"/"um"), small talk, quick clarification, '
-        "or request to continue/repeat/explain something already discussed."
+        "simple question about the already-displayed trip snapshot, or request to continue/repeat "
+        "something already discussed."
     ),
     "DELEGATE_DEEP_WORK": (
-        "Any trip-planning action or multi-step task: planning or changing a destination, "
-        "adding/removing stops, switching transport or stay, adjusting days/budget/travellers/dates, "
-        "checking weather/fares/routes, comparing places, opening views (map, tickets, stays, "
-        "itinerary, journal), booking previews, or undoing a trip change."
+        "Any trip-planning action, live lookup, comparison, or UI update — even phrased as a question: "
+        "planning or switching to any city/country worldwide, adding/removing stops, switching or "
+        "sorting transport (bus/train/flight/cab) or stay (hostel/hotel/camp), checking/refreshing "
+        "live fares/prices/weather/routes, adjusting days/budget/travellers/dates, comparing 2+ places, "
+        "highlighting cards, navigating UI views (explore/map/tickets/stays/itinerary/journal), "
+        "changing cover image, booking previews, or undoing a trip change."
     ),
 }
 
@@ -33,10 +36,13 @@ _DANGLING_RE = re.compile(
 )
 _SHORT_FILLER_RE = re.compile(r"^(um|uh|hmm|wait|so|well|haan|matlab)\b", re.IGNORECASE)
 _DEEP_WORK_RE = re.compile(
-    r"\b(plan|itinerary|compare|research|analyze|analyse|budget|calculate|breakdown|schedule|"
-    r"flight|flights|hotel|hotels|train|trains|bus|buses|stay|stays|ticket|tickets|route|weather|"
-    r"multi-day|\d+[- ]day|trip to|go to|visit|switch to|change to|make that|add|remove|show|open|"
-    r"map|journal|undo|book|preview|cheaper|relax|friends|travellers|rupees|₹|days|pack|cover)\b",
+    r"\b(plan|itinerary|compare|vs|versus|research|analyze|analyse|budget|calculate|breakdown|"
+    r"schedule|flight|flights|hotel|hotels|train|trains|bus|buses|cab|cabs|stay|stays|ticket|"
+    r"tickets|fare|fares|price|prices|cost|cheaper|cheapest|fastest|quickest|refresh|latest|"
+    r"real[- ]?time|live|route|weather|multi-day|\d+[- ]day|trip to|go to|take me to|visit|"
+    r"switch to|change to|move to|make that|add|remove|show|open|explore|map|journal|undo|book|"
+    r"preview|relax|friends|travellers|rupees|₹|days|pack|packing|cover|sort|highlight|recommend|"
+    r"suggest|where should|focus|zoom|pin|pick|choose|select)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_CONTINUE_OR_QUESTION_RE = re.compile(
@@ -99,12 +105,24 @@ async def route_utterance(
     context_summary: str,
     http: httpx.AsyncClient,
     simulate_incomplete: bool = False,
+    state_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Classify an utterance into CONTINUE_LISTENING, QUICK_REPLY, or DELEGATE_DEEP_WORK."""
     if voice_settings.mock_mode or simulate_incomplete:
         return mock_route_utterance(utterance, simulate_incomplete=simulate_incomplete)
 
     started = perf_counter()
+    router_state: dict[str, Any] = {
+        "utterance": utterance,
+        "recentContext": context_summary,
+    }
+    if state_context:
+        router_state["activeView"] = state_context.get("view") or "explore"
+        router_state["destination"] = state_context.get("destination") or "none"
+        router_state["hasPendingConfirmation"] = bool(state_context.get("pendingConfirmation"))
+        router_state["activeJobCount"] = int(state_context.get("activeJobCount") or 0)
+        if state_context.get("pricingStatus"):
+            router_state["pricingStatus"] = state_context["pricingStatus"]
     resp = await http.post(
         "https://api.sarvam.ai/v2/systemone",
         headers={
@@ -113,10 +131,7 @@ async def route_utterance(
         },
         json={
             "model": voice_settings.router_model,
-            "state": {
-                "utterance": utterance,
-                "recentContext": context_summary,
-            },
+            "state": router_state,
             "questions": {
                 "gate": {
                     "type": "choice",

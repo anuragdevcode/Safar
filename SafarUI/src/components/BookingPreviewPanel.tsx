@@ -4,6 +4,7 @@ import type { BookingPreview, ConfirmationRequest } from '../schemas/events';
 import type { BookingStatus } from '../store/useSafarStore';
 import { formatINR } from '../services/budget';
 import { AsyncStateBoundary } from './AsyncStateBoundary';
+import { PriceSourceBadge } from './PriceSourceBadge';
 
 interface BookingPreviewPanelProps {
   status: BookingStatus;
@@ -95,9 +96,14 @@ export function BookingPreviewPanel({
                 <span className="font-semibold text-[var(--color-ink)]">
                   {preview.origin} to {preview.destinationName}
                 </span>
-                <span className="font-meta text-[var(--color-ink-secondary)]">
-                  {preview.datesLabel}, {preview.travellers} travellers
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {preview.provenance && (
+                    <PriceSourceBadge provenance={preview.provenance} showFreshness compact />
+                  )}
+                  <span className="font-meta text-[var(--color-ink-secondary)]">
+                    {preview.datesLabel}, {preview.travellers} travellers
+                  </span>
+                </div>
               </div>
 
               <div className="divide-y divide-[var(--color-border)]">

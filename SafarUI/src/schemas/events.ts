@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type {
   BudgetBreakdown,
   BudgetConflict,
+  CapabilityPricingSummary,
   ChangeHighlight,
   CompanionState,
   ConversationTurn,
@@ -13,6 +14,8 @@ import type {
   JourneyPhase,
   LatLng,
   PackingItem,
+  Provenance,
+  ProvenanceStatus,
   ResearchStep,
   StayOption,
   StayStyle,
@@ -35,6 +38,26 @@ export const LatLngSchema = z.object({
 });
 
 export const DataConfidenceSchema = z.enum(['estimated', 'sample', 'verified']);
+export const ProvenanceStatusSchema = z.enum(['live', 'sandbox', 'open', 'estimate', 'unavailable']);
+export const ProvenanceSchema = z.object({
+  status: ProvenanceStatusSchema,
+  provider: z.string().min(1).max(120),
+  source: z.string().max(240),
+  isSandbox: z.boolean().default(false),
+  retrievedAt: z.string().max(80),
+  currencyOriginal: z.string().max(12).optional(),
+  priceOriginal: z.number().finite().nonnegative().optional(),
+  fxRate: z.number().finite().positive().optional(),
+  disclaimer: z.string().max(400).optional(),
+});
+export const CapabilityPricingSummarySchema = z.object({
+  status: ProvenanceStatusSchema,
+  provider: z.string().min(1).max(120),
+  isSandbox: z.boolean().optional(),
+  retrievedAt: z.string().max(80).optional(),
+  configured: z.boolean().optional(),
+  disclaimer: z.string().max(400).optional(),
+});
 export const ExperienceCategorySchema = z.enum(['trek', 'food', 'adventure', 'culture', 'calm']);
 export const TransportModeSchema = z.enum(['bus', 'train', 'cab', 'flight']);
 export const StayStyleSchema = z.enum(['hostel', 'guesthouse', 'camp']);
@@ -71,7 +94,7 @@ export const AsyncStatusSchema = z.enum(['idle', 'loading', 'partial', 'success'
 export const SafeStringSchema = z.string().max(2000);
 export const SafeUrlSchema = z
   .string()
-  .max(1000)
+  .max(2000)
   .refine(
     (value) =>
       value.startsWith('/') ||
@@ -99,6 +122,12 @@ export const TransportOptionSchema = z.object({
   source: z.string().max(120).optional(),
   retrievedAt: z.string().max(80).optional(),
   bookingUrl: SafeUrlSchema.optional(),
+  carrier: z.string().max(120).optional(),
+  serviceNumber: z.string().max(60).optional(),
+  stops: z.number().int().min(0).max(10).optional(),
+  available: z.boolean().optional(),
+  unavailableReason: z.string().max(300).optional(),
+  provenance: ProvenanceSchema.optional(),
 });
 
 export const StayOptionSchema = z.object({
@@ -116,6 +145,10 @@ export const StayOptionSchema = z.object({
   source: z.string().max(120).optional(),
   retrievedAt: z.string().max(80).optional(),
   bookingUrl: SafeUrlSchema.optional(),
+  rating: z.number().finite().min(0).max(10).optional(),
+  reviewCount: z.number().int().min(0).optional(),
+  roomType: z.string().max(120).optional(),
+  provenance: ProvenanceSchema.optional(),
 });
 
 export const ExperienceItemSchema = z.object({
@@ -139,6 +172,12 @@ export const ExperienceItemSchema = z.object({
   upgraded: z.boolean().optional(),
   optionalNote: z.string().max(240).optional(),
   source: z.string().max(120).optional(),
+  retrievedAt: z.string().max(80).optional(),
+  rating: z.number().finite().min(0).max(10).optional(),
+  address: z.string().max(240).optional(),
+  openingHours: z.string().max(160).optional(),
+  bookingUrl: SafeUrlSchema.optional(),
+  provenance: ProvenanceSchema.optional(),
 });
 
 export const WeatherProfileSchema = z.object({
@@ -148,6 +187,9 @@ export const WeatherProfileSchema = z.object({
   summary: z.string().max(400),
   crowdNote: z.string().max(300),
   confidence: DataConfidenceSchema,
+  source: z.string().max(120).optional(),
+  retrievedAt: z.string().max(80).optional(),
+  provenance: ProvenanceSchema.optional(),
 });
 
 export const DestinationProfileSchema = z.object({
@@ -155,6 +197,7 @@ export const DestinationProfileSchema = z.object({
   name: z.string().min(1).max(120),
   region: z.string().max(120),
   country: z.string().max(120),
+  countryCode: z.string().max(8).optional(),
   coords: LatLngSchema,
   coordLabel: z.string().max(80),
   tagline: z.string().max(300),
@@ -162,6 +205,7 @@ export const DestinationProfileSchema = z.object({
   galleryImages: z.array(SafeUrlSchema).max(12),
   idealFor: z.array(z.string().max(60)).max(10),
   distanceFromDelhiKm: z.number().finite().nonnegative(),
+  distanceFromOriginKm: z.number().finite().nonnegative().optional(),
   typicalWeekendBudget: z.number().finite().nonnegative(),
   defaultDays: z.number().int().min(1).max(30),
   bestMonths: z.array(z.string().max(30)).max(12),
@@ -186,6 +230,9 @@ export const DestinationProfileSchema = z.object({
   timezone: z.string().max(80).optional(),
   isDynamic: z.boolean().optional(),
   sources: z.record(z.string(), z.string().nullable().optional()).optional(),
+  pricingSummary: z.record(z.string(), CapabilityPricingSummarySchema).optional(),
+  pricingExpiresAt: z.string().max(80).optional(),
+  photoAttribution: z.string().max(240).optional(),
 });
 
 export const ItineraryStopSchema = z.object({
@@ -246,6 +293,7 @@ export const BookingPreviewSchema = z.object({
   confidence: DataConfidenceSchema,
   cancellationPolicy: z.string().max(400),
   disclaimer: z.string().max(400),
+  provenance: ProvenanceSchema.optional(),
 });
 
 export type BookingLineItem = z.infer<typeof BookingLineItemSchema>;
@@ -399,6 +447,35 @@ export const SetCoverImagePayloadSchema = z.object({
   url: SafeUrlSchema,
 });
 
+export const NavigateViewPayloadSchema = z.object({
+  view: WorkspaceViewSchema,
+  reason: z.string().max(240).optional(),
+});
+
+export const PatchDestinationMetaPayloadSchema = z.object({
+  destinationId: z.string().min(1).max(120),
+  tagline: z.string().max(300).optional(),
+  heroImage: SafeUrlSchema.optional(),
+  gallery: z.array(SafeUrlSchema).max(12).optional(),
+  galleryImages: z.array(SafeUrlSchema).max(12).optional(),
+  weather: z.record(z.string(), WeatherProfileSchema).optional(),
+  sources: z.record(z.string(), z.string().nullable().optional()).optional(),
+  pricingSummary: z.record(z.string(), CapabilityPricingSummarySchema).optional(),
+  pricingExpiresAt: z.string().max(80).optional(),
+  distanceFromOriginKm: z.number().finite().nonnegative().optional(),
+  countryCode: z.string().max(8).optional(),
+  photoAttribution: z.string().max(240).optional(),
+  bestMonths: z.array(z.string().max(30)).max(12).optional(),
+});
+
+export const HighlightCardPayloadSchema = z.object({
+  targetId: z.string().min(1).max(120),
+  kind: z.enum(['transport', 'stay', 'experience']),
+  view: WorkspaceViewSchema.optional(),
+  label: z.string().max(120).optional(),
+  durationMs: z.number().int().min(300).max(15000).optional(),
+});
+
 export const UI_ACTION_SCHEMAS = {
   undoTrip: z.object({}),
   setDestination: SetDestinationPayloadSchema,
@@ -418,6 +495,9 @@ export const UI_ACTION_SCHEMAS = {
   setResearchProgress: SetResearchProgressPayloadSchema,
   setCandidateDestinations: SetCandidateDestinationsPayloadSchema,
   setCoverImage: SetCoverImagePayloadSchema,
+  navigateView: NavigateViewPayloadSchema,
+  patchDestinationMeta: PatchDestinationMetaPayloadSchema,
+  highlightCard: HighlightCardPayloadSchema,
 } as const;
 
 export type UiActionName = keyof typeof UI_ACTION_SCHEMAS;
@@ -586,11 +666,20 @@ export interface WorkspaceStateSnapshot {
   };
   pendingConfirmationId: string | null;
   recentConversation: Pick<ConversationTurn, 'role' | 'text' | 'source'>[];
+  destinationName?: string | null;
+  isDynamicDestination?: boolean;
+  loadedPricingSummary?: Record<string, CapabilityPricingSummary> | null;
+  availableViews?: WorkspaceView[];
+  highlightedTargetId?: string | null;
+  shownTransportModes?: TransportMode[];
+  shownStayIds?: string[];
+  shownExperienceIds?: string[];
 }
 
 export type {
   BudgetBreakdown,
   BudgetConflict,
+  CapabilityPricingSummary,
   ChangeHighlight,
   CompanionState,
   ConversationTurn,
@@ -602,6 +691,8 @@ export type {
   JourneyPhase,
   LatLng,
   PackingItem,
+  Provenance,
+  ProvenanceStatus,
   ResearchStep,
   StayOption,
   StayStyle,
