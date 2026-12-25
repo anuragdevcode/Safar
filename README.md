@@ -12,10 +12,33 @@ A voice-first, AI-native travel planning workspace pairing a React 19 spatial UI
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Vite](https://img.shields.io/badge/Vite-6-646CFF?style=flat-square&logo=vite&logoColor=white)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind-4-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white)
-![Sarvam AI](https://img.shields.io/badge/Sarvam_AI-Saaras_v4_·_Prism_·_105B_·_Bulbul_v4-FED415?style=flat-square)
+![Sarvam AI](https://img.shields.io/badge/Sarvam_AI-Saaras_v4_·_Prism_·_105B_·_Bulbul_v4_Flash-FED415?style=flat-square)
+![Languages](https://img.shields.io/badge/Indian_Languages-10_%2B_English-009688?style=flat-square)
 ![MCP](https://img.shields.io/badge/FastMCP-stdio_%26_in--process-191814?style=flat-square)
 
 </div>
+
+---
+
+## Supported Indian Languages (10 / 10 + English)
+
+Safar supports **all 10 Indian languages enabled by Sarvam AI** (plus Indian English — **11 languages total**) end-to-end across **Speech-to-Text (`saaras:v4`)**, **LLM understanding & native-script replies (`sarvam-105b-conversations`)**, and **Text-to-Speech (`bulbul:v4-flash`)** with native per-language personas and automatic script detection:
+
+| # | Language | Native Script | Code | Verified `bulbul:v4-flash` Voice | ASR (`saaras:v4`) | LLM (`sarvam-105b`) | TTS (`bulbul:v4-flash`) |
+| :---: | --- | --- | :---: | --- | :---: | :---: | :---: |
+| 1 | **Hindi** | हिन्दी | `hi-IN` | `simran_hi_conversation` | Yes (auto-detect + Hinglish) | Yes | Yes |
+| 2 | **Bengali** | বাংলা | `bn-IN` | `arnab_bn_conversation` | Yes | Yes | Yes |
+| 3 | **Tamil** | தமிழ் | `ta-IN` | `nila_ta_customer` | Yes | Yes | Yes |
+| 4 | **Telugu** | తెలుగు | `te-IN` | `kavitha_te_conversation` | Yes | Yes | Yes |
+| 5 | **Gujarati** | ગુજરાતી | `gu-IN` | `pooja_gu_customer` | Yes | Yes | Yes |
+| 6 | **Kannada** | ಕನ್ನಡ | `kn-IN` | `chaitra_kn_conversation` | Yes | Yes | Yes |
+| 7 | **Malayalam** | മലയാളം | `ml-IN` | `anagha_ml_companion` | Yes | Yes | Yes |
+| 8 | **Marathi** | मराठी | `mr-IN` | `ishita_mr_conversational` | Yes | Yes | Yes |
+| 9 | **Punjabi** | ਪੰਜਾਬੀ | `pa-IN` | `anand_pa_conversation` | Yes | Yes | Yes |
+| 10 | **Odia** | ଓଡ଼ିଆ | `od-IN` | `ipsita_or_customer` | Yes | Yes | Yes |
+| + | **English (India)** | English | `en-IN` | `simran_en_customer` | Yes | Yes | Yes |
+
+> Switch languages anytime via the **Profile drawer** or directly inside the live **VoiceControls** pill (`set_language` over `/ws/voice`), or simply speak in any of the 10 Indian languages — Safar auto-detects the script and switches to that language's native `bulbul:v4-flash` persona. Note: Odia uses BCP-47 code `od-IN` with Sarvam `_or_` voice IDs. Inspect the live registry via `GET /api/languages`.
 
 ---
 
@@ -45,7 +68,7 @@ A voice-first, AI-native travel planning workspace pairing a React 19 spatial UI
 
 ## Overview
 
-**Safar** turns natural speech or text in **English, Hindi, or Hinglish** into an interactive, editable travel workspace. Say *"Plan a trip to Rishikesh from Delhi for four friends in February"* and Safar progressively researches transport, stays, activities, weather, and road routes — updating a live Leaflet map, INR budget breakdown, transit tickets, day-by-day schedule, and keepsake travel journal in real time.
+**Safar** turns natural speech or text in **all 10 Indian languages** (Hindi, Bengali, Tamil, Telugu, Gujarati, Kannada, Malayalam, Marathi, Punjabi, Odia) plus **English & Hinglish** into an interactive, editable travel workspace. Say *"Plan a trip to Rishikesh from Delhi for four friends in February"* and Safar progressively researches transport, stays, activities, weather, and road routes — updating a live Leaflet map, INR budget breakdown, transit tickets, day-by-day schedule, and keepsake travel journal in real time.
 
 Instead of letting an LLM mutate UI state directly or invent prices, Safar enforces a strict split:
 
@@ -573,6 +596,22 @@ cd SafarBackend
 - **Single-worker & identity scope:** Active turn cancellation and rate limits live in process memory (run one Uvicorn worker). Saved trips are scoped to an HTTP-only browser cookie (plus a local browser copy) with no cross-device account login.
 - **Public routing & privacy:** The public OSRM endpoint is intended for light development use. When Sarvam is enabled, microphone clips, trip context, recent dialogue, and TTS text are sent to Sarvam AI.
 - **Before public deployment:** Configure HTTPS, exact comma-separated `SAFAR_ORIGINS`, PostgreSQL via `DATABASE_URL`, user authentication/access control, shared distributed rate limits/cancellation, and production routing & supplier APIs.
+
+---
+
+## Private Login & Render Deployment
+
+Safar includes an isolated, invite-only authentication system in [`SafarBackend/safar/auth/`](SafarBackend/safar/auth/__init__.py) (login/logout only — public signup is disabled):
+
+- Passwords are stored salted with `scrypt` in `auth_users`; revocable session tokens are stored hashed in `auth_sessions` using `HttpOnly`, `SameSite=Strict`, `Secure` (HTTPS) cookies (`safar_auth`).
+- All `/api/*` routes (except `/api/auth/*` and `/api/languages`) and both WebSockets (`/ws/safar`, `/ws/voice`) require a valid auth session when `AUTH_REQUIRED=true` (the default).
+- Set `AUTH_ADMIN_EMAIL`, `AUTH_ADMIN_PASSWORD`, `AUTH_OWNER_NAME`, and `AUTH_CONTACT_HINT` in `SafarBackend/.env` locally or in Render Environment Variables. Add/remove extra judge accounts via:
+  ```sh
+  cd SafarBackend
+  .venv/bin/python -m safar.auth.manage create --email judge@safar.com --password '...' --name Judge
+  .venv/bin/python -m safar.auth.manage list
+  ```
+- **Deploy on Render:** Push to GitHub and create a **Blueprint** or **Docker Web Service** from [`render.yaml`](render.yaml) / [`Dockerfile`](Dockerfile). Set `AUTH_ADMIN_EMAIL`, `AUTH_ADMIN_PASSWORD`, `SARVAM_API_KEY`, and `DATABASE_URL` (Render Postgres or Supabase PostgreSQL) in Render Dashboard. `.dockerignore` blocks `.env`, `*.sqlite*`, keys, tests, and dev artifacts from the image.
 
 ---
 

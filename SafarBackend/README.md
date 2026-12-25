@@ -1,5 +1,7 @@
 # Safar backend
 
+Supports **all 10 Indian languages** (Hindi `hi-IN`, Bengali `bn-IN`, Tamil `ta-IN`, Telugu `te-IN`, Gujarati `gu-IN`, Kannada `kn-IN`, Malayalam `ml-IN`, Marathi `mr-IN`, Punjabi `pa-IN`, Odia `od-IN`) plus English (`en-IN`) across `saaras:v4`, `sarvam-105b-conversations`, and `bulbul:v4-flash` (`GET /api/languages`).
+
 Run the API and the built React application together on [localhost](http://127.0.0.1:8000/). [Interactive API reference](http://127.0.0.1:8000/docs) and [health check](http://127.0.0.1:8000/health) are also available there.
 
 ## Run locally
