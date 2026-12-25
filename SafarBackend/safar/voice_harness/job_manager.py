@@ -117,7 +117,7 @@ class JobManager:
             if not self._closed:
                 await self._on_agent_event(evt)
 
-        agent = Agent(frame, self._db, self._ai, forward)
+        agent = Agent(frame, self._db, self._ai, forward, owner=self._user)
         async with asyncio.timeout(45):
             await agent.run()
         await self._db.finish(intent, agent.events, frame.snapshot.trip.id, agent.history)

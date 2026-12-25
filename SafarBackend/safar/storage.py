@@ -74,6 +74,73 @@ destinations = Table(
     Column("profile", JSON, nullable=False),
     Column("updated", Integer, index=True),
 )
+# Authoritative agent harness tables (isolated per owner; PostgreSQL/Supabase compatible).
+agent_user_profiles = Table(
+    "agent_user_profiles",
+    meta,
+    Column("owner", String, primary_key=True),
+    Column("data", JSON, nullable=False),
+    Column("revision", Integer, nullable=False, default=1),
+    Column("updated", Integer, index=True),
+)
+agent_goals = Table(
+    "agent_goals",
+    meta,
+    Column("owner", String, primary_key=True),
+    Column("trip_id", String, primary_key=True),
+    Column("task_id", String, nullable=False),
+    Column("data", JSON, nullable=False),
+    Column("revision", Integer, nullable=False, default=1),
+    Column("updated", Integer, index=True),
+)
+agent_progress = Table(
+    "agent_progress",
+    meta,
+    Column("owner", String, primary_key=True),
+    Column("session_id", String, primary_key=True),
+    Column("trip_id", String, primary_key=True),
+    Column("task_id", String, nullable=False),
+    Column("data", JSON, nullable=False),
+    Column("revision", Integer, nullable=False, default=1),
+    Column("updated", Integer, index=True),
+)
+agent_tool_executions = Table(
+    "agent_tool_executions",
+    meta,
+    Column("idempotency_key", String, primary_key=True),
+    Column("owner", String, index=True, nullable=False),
+    Column("session_id", String, index=True, nullable=False),
+    Column("trip_id", String, index=True, nullable=False),
+    Column("tool_name", String, nullable=False),
+    Column("status", String, nullable=False),
+    Column("revision", Integer, nullable=False, default=1),
+    Column("data", JSON, nullable=False),
+    Column("created", Integer, index=True),
+)
+agent_evidence = Table(
+    "agent_evidence",
+    meta,
+    Column("evidence_id", String, primary_key=True),
+    Column("owner", String, index=True, nullable=False),
+    Column("session_id", String, index=True, nullable=False),
+    Column("trip_id", String, index=True, nullable=False),
+    Column("tool_name", String, nullable=False),
+    Column("revision", Integer, nullable=False, default=1),
+    Column("data", JSON, nullable=False),
+    Column("created", Integer, index=True),
+)
+# Supplementary-only memory (summaries/notes). Deleting rows here never affects authoritative state.
+agent_memories = Table(
+    "agent_memories",
+    meta,
+    Column("memory_id", String, primary_key=True),
+    Column("owner", String, index=True, nullable=False),
+    Column("trip_id", String, index=True, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("content", String, nullable=False),
+    Column("revision", Integer, nullable=False, default=1),
+    Column("created", Integer, index=True),
+)
 
 
 def background(fn):
@@ -116,6 +183,13 @@ class Store:
             db.execute(delete(turns).where(turns.c.created < now - 86400))
             db.execute(delete(previews).where(previews.c.expires < now - 86400))
             db.execute(delete(destinations).where(destinations.c.updated < now - 86400 * 30))
+            db.execute(
+                delete(agent_tool_executions).where(
+                    agent_tool_executions.c.created < now - 86400 * 30
+                )
+            )
+            db.execute(delete(agent_evidence).where(agent_evidence.c.created < now - 86400 * 30))
+            db.execute(delete(agent_memories).where(agent_memories.c.created < now - 86400 * 30))
 
     @background
     def create(self, owner, snap):
@@ -317,3 +391,244 @@ class Store:
                     )
                 ).all()
             )
+
+    @background
+    def load_user_state(self, owner: str):
+        with self.engine.connect() as db:
+            return db.scalar(
+                select(agent_user_profiles.c.data).where(agent_user_profiles.c.owner == owner)
+            )
+
+    @background
+    def save_user_state(self, owner: str, data: dict, revision: int):
+        with self.engine.begin() as db:
+            values = dict(data=data, revision=revision, updated=int(time.time()))
+            db.execute(
+                self.upsert(agent_user_profiles)
+                .values(owner=owner, **values)
+                .on_conflict_do_update(
+                    index_elements=["owner"],
+                    set_=values,
+                    where=agent_user_profiles.c.revision <= revision,
+                )
+            )
+
+    @background
+    def load_goal(self, owner: str, trip_id: str):
+        with self.engine.connect() as db:
+            return db.scalar(
+                select(agent_goals.c.data).where(
+                    agent_goals.c.owner == owner,
+                    agent_goals.c.trip_id == trip_id,
+                )
+            )
+
+    @background
+    def save_goal(self, owner: str, trip_id: str, task_id: str, data: dict, revision: int):
+        with self.engine.begin() as db:
+            values = dict(task_id=task_id, data=data, revision=revision, updated=int(time.time()))
+            db.execute(
+                self.upsert(agent_goals)
+                .values(owner=owner, trip_id=trip_id, **values)
+                .on_conflict_do_update(
+                    index_elements=["owner", "trip_id"],
+                    set_=values,
+                    where=agent_goals.c.revision <= revision,
+                )
+            )
+
+    @background
+    def load_progress(self, owner: str, session_id: str, trip_id: str):
+        with self.engine.connect() as db:
+            return db.scalar(
+                select(agent_progress.c.data).where(
+                    agent_progress.c.owner == owner,
+                    agent_progress.c.session_id == session_id,
+                    agent_progress.c.trip_id == trip_id,
+                )
+            )
+
+    @background
+    def save_progress(
+        self, owner: str, session_id: str, trip_id: str, task_id: str, data: dict, revision: int
+    ):
+        with self.engine.begin() as db:
+            values = dict(task_id=task_id, data=data, revision=revision, updated=int(time.time()))
+            db.execute(
+                self.upsert(agent_progress)
+                .values(owner=owner, session_id=session_id, trip_id=trip_id, **values)
+                .on_conflict_do_update(
+                    index_elements=["owner", "session_id", "trip_id"],
+                    set_=values,
+                    where=agent_progress.c.revision <= revision,
+                )
+            )
+
+    @background
+    def get_tool_execution(self, idempotency_key: str):
+        with self.engine.connect() as db:
+            return db.scalar(
+                select(agent_tool_executions.c.data).where(
+                    agent_tool_executions.c.idempotency_key == idempotency_key
+                )
+            )
+
+    @background
+    def save_tool_execution(
+        self,
+        idempotency_key: str,
+        owner: str,
+        session_id: str,
+        trip_id: str,
+        tool_name: str,
+        status: str,
+        revision: int,
+        data: dict,
+    ):
+        with self.engine.begin() as db:
+            values = dict(
+                owner=owner,
+                session_id=session_id,
+                trip_id=trip_id,
+                tool_name=tool_name,
+                status=status,
+                revision=revision,
+                data=data,
+                created=int(time.time()),
+            )
+            db.execute(
+                self.upsert(agent_tool_executions)
+                .values(idempotency_key=idempotency_key, **values)
+                .on_conflict_do_update(index_elements=["idempotency_key"], set_=values)
+            )
+
+    @background
+    def list_tool_executions(self, owner: str, session_id: str, trip_id: str, limit: int = 30):
+        with self.engine.connect() as db:
+            return list(
+                db.scalars(
+                    select(agent_tool_executions.c.data)
+                    .where(
+                        agent_tool_executions.c.owner == owner,
+                        agent_tool_executions.c.session_id == session_id,
+                        agent_tool_executions.c.trip_id == trip_id,
+                    )
+                    .order_by(agent_tool_executions.c.created.desc())
+                    .limit(limit)
+                ).all()
+            )
+
+    @background
+    def save_evidence(
+        self,
+        evidence_id: str,
+        owner: str,
+        session_id: str,
+        trip_id: str,
+        tool_name: str,
+        revision: int,
+        data: dict,
+    ):
+        with self.engine.begin() as db:
+            values = dict(
+                owner=owner,
+                session_id=session_id,
+                trip_id=trip_id,
+                tool_name=tool_name,
+                revision=revision,
+                data=data,
+                created=int(time.time()),
+            )
+            db.execute(
+                self.upsert(agent_evidence)
+                .values(evidence_id=evidence_id, **values)
+                .on_conflict_do_update(
+                    index_elements=["evidence_id"],
+                    set_=values,
+                    where=agent_evidence.c.revision <= revision,
+                )
+            )
+
+    @background
+    def list_evidence(self, owner: str, trip_id: str, limit: int = 40):
+        with self.engine.connect() as db:
+            return list(
+                db.scalars(
+                    select(agent_evidence.c.data)
+                    .where(
+                        agent_evidence.c.owner == owner,
+                        agent_evidence.c.trip_id == trip_id,
+                    )
+                    .order_by(agent_evidence.c.revision.desc(), agent_evidence.c.created.desc())
+                    .limit(limit)
+                ).all()
+            )
+
+    @background
+    def save_memory(
+        self,
+        memory_id: str,
+        owner: str,
+        trip_id: str,
+        kind: str,
+        content: str,
+        revision: int,
+    ):
+        with self.engine.begin() as db:
+            values = dict(
+                owner=owner,
+                trip_id=trip_id,
+                kind=kind,
+                content=content,
+                revision=revision,
+                created=int(time.time()),
+            )
+            db.execute(
+                self.upsert(agent_memories)
+                .values(memory_id=memory_id, **values)
+                .on_conflict_do_update(index_elements=["memory_id"], set_=values)
+            )
+
+    @background
+    def list_memories(self, owner: str, trip_id: str, limit: int = 12):
+        with self.engine.connect() as db:
+            rows = db.execute(
+                select(
+                    agent_memories.c.memory_id,
+                    agent_memories.c.owner,
+                    agent_memories.c.trip_id,
+                    agent_memories.c.kind,
+                    agent_memories.c.content,
+                    agent_memories.c.revision,
+                    agent_memories.c.created,
+                )
+                .where(
+                    agent_memories.c.owner == owner,
+                    agent_memories.c.trip_id == trip_id,
+                )
+                .order_by(agent_memories.c.created.desc())
+                .limit(limit)
+            ).all()
+            return [
+                {
+                    "memoryId": r.memory_id,
+                    "owner": r.owner,
+                    "tripId": r.trip_id,
+                    "kind": r.kind,
+                    "content": r.content,
+                    "revision": r.revision,
+                    "createdAt": str(r.created),
+                }
+                for r in rows
+            ]
+
+    @background
+    def delete_trip_memories(self, owner: str, trip_id: str) -> int:
+        with self.engine.begin() as db:
+            res = db.execute(
+                delete(agent_memories).where(
+                    agent_memories.c.owner == owner,
+                    agent_memories.c.trip_id == trip_id,
+                )
+            )
+            return int(res.rowcount or 0)

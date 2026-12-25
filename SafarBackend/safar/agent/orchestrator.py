@@ -9,9 +9,14 @@ from uuid import uuid4
 
 from ..models import PLACES, Decision, Preferences, RequestTurn, Trip
 from . import research
+from .context_builder import ContextBuilder
 from .language import MODEL, decide, narrate
+from .memory_manager import MemoryManager
 from .planning import choices, estimate_budget_with_live, itinerary, preview
 from .providers import get_destination, register_destination
+from .schemas import ApprovalRecord
+from .state_manager import StateManager
+from .tool_registry import ToolContext, build_default_tool_registry
 
 
 def uid():
@@ -108,15 +113,54 @@ def revise(s, d):
 
 
 class Agent:
-    def __init__(self, frame: RequestTurn, db, ai, send):
+    def __init__(self, frame: RequestTurn, db, ai, send, *, owner: str | None = None):
         self.i = frame.intent
         self.s = frame.snapshot
         self.db = db
         self.ai = ai
         self.send = send
+        self.owner = owner or f"session:{self.i.sessionId}"
         self.events = []
         self.history = None
         self.meta = "Catalog planner"
+        self.state_manager = StateManager(db)
+        self.memory_manager = MemoryManager(db)
+        self.tool_registry = build_default_tool_registry(db=db)
+        self.context_builder = ContextBuilder()
+        self._auth_state = None
+        self._progress = None
+        self._system_prefix = None
+
+    async def _call_tool(self, name: str, **kwargs):
+        ctx = ToolContext(
+            owner=self.owner,
+            session_id=self.i.sessionId,
+            trip_id=self.s.trip.id,
+            revision=self.i.stateRevision,
+        )
+        result, record, _replayed = await self.tool_registry.execute(name, kwargs, ctx)
+        if record.status == "succeeded":
+            ev, stored = await self.state_manager.record_evidence(
+                self.owner,
+                self.i.sessionId,
+                self.s.trip.id,
+                tool_name=name,
+                source=record.source or name,
+                summary=str(result.get("source") or name),
+                revision=self.i.stateRevision,
+                tier="live_priced" if result.get("livePriced") else "catalog",
+            )
+            if stored and self._progress is not None:
+                await self.state_manager.commit_progress(
+                    self.owner,
+                    self._progress,
+                    completed_action=f"tool:{name}",
+                    evidence_ref=ev.evidenceId,
+                )
+        return result
+
+    async def mark_interrupted(self, reason: str = "Stopped this turn."):
+        await self.state_manager.mark_interrupted(self.owner, self.i.sessionId, self.s.trip, reason)
 
     def dialogue(self):
         if self.i.unfinished:
@@ -167,6 +211,7 @@ class Agent:
                     text,
                     self.dialogue(),
                     voice=self.i.type == "user.voice",
+                    system_prefix=self._system_prefix,
                 ):
                     if len(full) + len(chunk) > 1500:
                         break
@@ -258,7 +303,7 @@ class Agent:
         )
 
         async def lookup(k, name, args):
-            return k, await tool(name, destination=t.destinationId, **args)
+            return k, await self._call_tool(name, destination=t.destinationId, **args)
 
         weather = None
         async with asyncio.TaskGroup() as group:
@@ -338,7 +383,7 @@ class Agent:
         is_dynamic = t.destinationId not in PLACES
         if transport_options is None or stay_options is None:
             tr_res, st_res = await asyncio.gather(
-                tool(
+                self._call_tool(
                     "search_transport",
                     destination=t.destinationId,
                     origin=t.origin,
@@ -346,7 +391,7 @@ class Agent:
                     days=t.days,
                     travellers=t.travellers,
                 ),
-                tool(
+                self._call_tool(
                     "search_hotels",
                     destination=t.destinationId,
                     start_date=t.startDate,
@@ -371,6 +416,21 @@ class Agent:
             )
         draft = preview(t, transport_options=transport_options, stay_options=stay_options)
         token = await self.db.issue(self.i.sessionId, t, draft)
+        if self._progress is not None:
+            await self.state_manager.commit_progress(
+                self.owner,
+                self._progress,
+                stage="awaiting_confirmation",
+                booking_status="awaiting_confirmation",
+                approval=ApprovalRecord(
+                    approvalId=token,
+                    kind="booking",
+                    title="Approve sample estimate",
+                    status="pending",
+                    revision=self.i.stateRevision,
+                ),
+                next_action="Await explicit manual confirmation",
+            )
         if self.s.view in ("stays", "map"):
             await self.action("generateItineraryView", view="tickets")
         await self.action("showBookingPreview", preview=draft, status="awaiting_confirmation")
@@ -402,6 +462,22 @@ class Agent:
                 "preview_expired",
                 "This estimate has changed, expired or already been used. Request a new preview.",
             )
+        if self._progress is not None:
+            await self.state_manager.commit_progress(
+                self.owner,
+                self._progress,
+                stage="completed",
+                booking_status="confirmed" if p["approved"] else "rejected",
+                approval=ApprovalRecord(
+                    approvalId=token,
+                    kind="booking",
+                    title="Approve sample estimate",
+                    status="approved" if p["approved"] else "rejected",
+                    revision=self.i.stateRevision,
+                    reference=ref if p["approved"] else None,
+                ),
+                next_action="Await user input",
+            )
         await self.emit(
             "preview.resolved",
             confirmationId=token,
@@ -418,11 +494,21 @@ class Agent:
     async def run(self):
         i, s = self.i, self.s
         p = i.payload
-        kind = i.type.removeprefix("user.")
+        self._auth_state = await self.state_manager.load_authoritative_state(self.owner, s)
+        self._progress = await self.state_manager.commit_progress(
+            self.owner,
+            self._auth_state.progress,
+            stage="understanding",
+            interrupted=False,
+            min_revision=i.stateRevision,
+        )
+        self._auth_state.progress = self._progress
         if s.trip.destinationId and not get_destination(s.trip.destinationId):
             cached = await self.db.load_destination(s.trip.destinationId)
             if cached:
                 register_destination(cached)
+        if kind := i.type.removeprefix("user."):
+            pass
         if kind == "confirmation.respond":
             return await self.confirm()
         if kind == "booking.request":
@@ -436,10 +522,29 @@ class Agent:
         if chat:
             await self.status("understanding", "Reading your trip details")
             self.history = await self.db.history(s)
-            d, self.meta = await decide(self.ai, text, s, self.dialogue())
+            memories = await self.memory_manager.list_memories(self.owner, s.trip.id, limit=4)
+            mem_notes, mem_conflicts = self.memory_manager.reconcile_with_authoritative(
+                memories, self._auth_state
+            )
+            built = self.context_builder.build(
+                user_message=text,
+                state=self._auth_state,
+                conversation=self.dialogue(),
+                tool_schemas=self.tool_registry.select_schemas({"plan", "research"}),
+                supplementary_memories=mem_notes,
+                memory_conflicts=mem_conflicts,
+                voice=self.i.type == "user.voice",
+            )
+            self._system_prefix = built.messages[0]["content"]
+            d, self.meta = await decide(
+                self.ai, text, s, self.dialogue(), system_prefix=self._system_prefix
+            )
             if d.task == "conversation":
                 # Greetings and recall questions must not trigger research or change the trip.
                 await self.reply("What would you like to explore about your trip?", request=text)
+                await self.state_manager.commit_progress(
+                    self.owner, self._progress, stage="completed", next_action="Await user input"
+                )
                 return await self.status("idle")
         else:
             # Manual intents include the post-edit snapshot. Do not apply toggles twice.
@@ -475,7 +580,7 @@ class Agent:
         )
         if query_name:
             await self.status("researching", f"Researching {query_name} across services")
-            resolved = await tool(
+            resolved = await self._call_tool(
                 "resolve_destination",
                 query=query_name,
                 origin=d.origin or s.trip.origin,
@@ -524,7 +629,7 @@ class Agent:
             if changes:
                 await self.action("updateTripDetails", **changes)
             matches = (
-                await tool(
+                await self._call_tool(
                     "search_places",
                     budget=t.budgetPerPerson,
                     month=t.month,
@@ -744,4 +849,20 @@ class Agent:
             if d.dietary and d.dietary != "No restriction":
                 summary += " " + dest["dietaryNote"]
             await self.reply(summary, request=text)
+        await self.state_manager.commit_goal_from_trip(
+            self.owner, t, pref, revision=i.stateRevision
+        )
+        await self.state_manager.commit_progress(
+            self.owner,
+            self._progress,
+            stage="completed",
+            active_tools=[],
+            interrupted=False,
+            next_action="Await user input",
+            min_revision=i.stateRevision,
+        )
+        if self.history and len(self.history) > 6:
+            await self.memory_manager.compact_and_store(
+                self.owner, t.id, self.history, revision=i.stateRevision
+            )
         await self.status("idle")
