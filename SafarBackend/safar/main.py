@@ -31,9 +31,18 @@ from pydantic import ValidationError
 from sarvamai import AsyncSarvamAI
 
 from .agent import Agent, StateManager, event, pool, register_destination
+from .auth import (
+    AuthStore,
+    auth_settings,
+    create_auth_router,
+    is_authenticated_ws,
+    require_auth_user,
+    seed_admin_user,
+)
 from .config import (
     AGENT_MCP_MODULE,
     AGENT_PACKAGE,
+    AUTH_PACKAGE,
     VOICE_HARNESS_PACKAGE,
     llm_model,
     sarvam_models,
@@ -41,28 +50,39 @@ from .config import (
     tts_model,
     tts_speaker,
 )
+from .languages import SUPPORTED_LANGUAGES, serialize_languages, speaker_for_language
 from .models import ROOT, Profile, RequestTurn, SavedTrip, Snapshot, Speech
 from .storage import Store
 from .voice_harness import VoiceHarnessSession, voice_settings, warm_delegation_ack_cache
 
 logger = logging.getLogger("safar")
-origins = os.getenv(
-    "SAFAR_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000,http://localhost:4173,http://127.0.0.1:4173",
-).split(",")
+origins = [
+    item.strip().rstrip("/")
+    for item in os.getenv(
+        "SAFAR_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000,http://localhost:4173,http://127.0.0.1:4173",
+    ).split(",")
+    if item.strip()
+]
+_render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+if _render_url and _render_url not in origins:
+    origins.append(_render_url)
 COOKIE = "safar_workspace"
 MAX_FRAME = 128 * 1024
 
 
-async def clean(db):
+async def clean(db, auth_store):
     while True:
         await asyncio.sleep(3600)
         await asyncio.to_thread(db.cleanup)
+        await asyncio.to_thread(auth_store.cleanup)
 
 
 @asynccontextmanager
 async def lifespan(app):
     app.state.db = Store()
+    app.state.auth = AuthStore(app.state.db.engine)
+    await asyncio.to_thread(seed_admin_user, app.state.auth)
     for profile in await app.state.db.load_destinations():
         register_destination(profile)
     app.state.active = {}
@@ -72,7 +92,7 @@ async def lifespan(app):
         app.state.ai = (
             AsyncSarvamAI(api_subscription_key=key, httpx_client=client) if sarvam_ready() else None
         )
-        cleaner = asyncio.create_task(clean(app.state.db))
+        cleaner = asyncio.create_task(clean(app.state.db, app.state.auth))
         warmer = (
             asyncio.create_task(warm_delegation_ack_cache())
             if sarvam_ready() and not voice_settings.mock_mode
@@ -92,6 +112,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Safar", lifespan=lifespan)
+app.include_router(create_auth_router())
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -118,10 +139,11 @@ def limit(key, count):
 
 @app.middleware("http")
 async def bounds(request, call_next):
-    if request.url.path.startswith("/api/"):
+    path = request.url.path
+    if path.startswith("/api/"):
         if request.headers.get("origin") and request.headers["origin"] not in origins:
             return JSONResponse({"detail": "Origin denied"}, 403)
-        if request.method in ("POST", "PUT") and not request.url.path.endswith("/cancel"):
+        if request.method in ("POST", "PUT") and not path.endswith(("/cancel", "/logout")):
             size = request.headers.get("content-length", "")
             cap = 512 * 1024
             if not size.isdecimal() or len(size) > 9 or int(size) > cap:
@@ -130,8 +152,17 @@ async def bounds(request, call_next):
             limit(("ip", request.client.host if request.client else "local"), 300)
         except HTTPException:
             return JSONResponse({"detail": "Too many requests"}, 429)
+        if (
+            auth_settings.required
+            and not path.startswith("/api/auth/")
+            and path != "/api/languages"
+        ):
+            try:
+                await require_auth_user(request)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, exc.status_code)
     result = await call_next(request)
-    if request.url.path.startswith("/api/"):
+    if path.startswith("/api/"):
         result.headers["Cache-Control"] = "no-store"
     return result
 
@@ -175,6 +206,22 @@ async def health():
         "models": sarvam_models(),
         "agent": {"package": AGENT_PACKAGE, "mcpModule": AGENT_MCP_MODULE},
         "voiceHarness": {"package": VOICE_HARNESS_PACKAGE, "models": voice_settings.models},
+        "auth": {
+            "package": AUTH_PACKAGE,
+            "required": auth_settings.required,
+            "signupEnabled": False,
+        },
+        "languages": [lang.code for lang in SUPPORTED_LANGUAGES],
+    }
+
+
+@app.get("/api/languages")
+async def languages():
+    """List all 10 Indian languages (+ English) supported across ASR, LLM, and TTS."""
+    return {
+        "indianCount": sum(1 for lang in SUPPORTED_LANGUAGES if lang.is_indian),
+        "totalCount": len(SUPPORTED_LANGUAGES),
+        "languages": serialize_languages(),
     }
 
 
@@ -195,13 +242,14 @@ async def create(
 ):
     token = request.cookies.get(COOKIE) or secrets.token_urlsafe(32)
     sid = await app.state.db.create(digest(token), snapshot)
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
     response.set_cookie(
         COOKIE,
         token,
         max_age=60 * 60 * 24 * 90,
         httponly=True,
         samesite="strict",
-        secure=request.url.scheme == "https",
+        secure=request.url.scheme == "https" or forwarded_proto == "https",
     )
     return {"sessionId": sid, "sarvam": bool(app.state.ai)}
 
@@ -351,7 +399,11 @@ async def intents(frame: RequestTurn, user: Owner):
 @app.websocket("/ws/safar")
 async def socket(ws: WebSocket, sessionId: str):
     token = ws.cookies.get(COOKIE)
-    if not token or (ws.headers.get("origin") and ws.headers["origin"] not in origins):
+    if (
+        not token
+        or (ws.headers.get("origin") and ws.headers["origin"] not in origins)
+        or await is_authenticated_ws(ws) is None
+    ):
         return await ws.close(code=1008)
     user = digest(token)
     if not await app.state.db.session(sessionId, user):
@@ -416,7 +468,11 @@ async def socket(ws: WebSocket, sessionId: str):
 async def voice_socket(ws: WebSocket, sessionId: str):
     """Dual-brain voice harness WebSocket (binary Int16 PCM + JSON control/events)."""
     token = ws.cookies.get(COOKIE)
-    if not token or (ws.headers.get("origin") and ws.headers["origin"] not in origins):
+    if (
+        not token
+        or (ws.headers.get("origin") and ws.headers["origin"] not in origins)
+        or await is_authenticated_ws(ws) is None
+    ):
         return await ws.close(code=1008)
     user = digest(token)
     if not await app.state.db.session(sessionId, user):
@@ -501,7 +557,7 @@ async def speak(body: Speech, ai=Depends(voice)):
             text=body.text,
             language_code=body.language,
             model=tts_model(),
-            speaker=tts_speaker(),
+            speaker=speaker_for_language(body.language, default_en_speaker=tts_speaker()),
             output_audio_codec="wav",
             enable_preprocessing=True,
             request_options={"max_retries": 0},

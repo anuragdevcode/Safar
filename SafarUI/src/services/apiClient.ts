@@ -51,6 +51,9 @@ export class SafarApiClient {
       });
 
       if (!res.ok) {
+        if (res.status === 401 && !path.startsWith('/api/auth/')) {
+          window.dispatchEvent(new CustomEvent('safar:unauthorized'));
+        }
         const text = await res.text().catch(() => '');
         if (attempt < this.retries && res.status >= 500) {
           return this.request<T>(path, init, attempt + 1);

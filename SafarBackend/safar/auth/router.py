@@ -1,0 +1,155 @@
+"""FastAPI login/logout router and authorization guards (login-only; signup disabled)."""
+
+import asyncio
+import logging
+from collections import defaultdict, deque
+from time import monotonic
+
+from fastapi import APIRouter, HTTPException, Request, Response, WebSocket
+from pydantic import BaseModel, Field
+
+from .security import generate_session_token
+from .settings import auth_settings
+from .store import AuthStore
+
+logger = logging.getLogger("safar.auth")
+
+_LOGIN_ATTEMPTS: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=160)
+    password: str = Field(min_length=1, max_length=256)
+
+
+def _is_https(request: Request) -> bool:
+    forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return request.url.scheme == "https" or forwarded == "https"
+
+
+def _check_login_rate_limit(key: tuple[str, str], max_attempts: int) -> None:
+    now = monotonic()
+    bucket = _LOGIN_ATTEMPTS[key]
+    while bucket and bucket[0] < now - 60:
+        bucket.popleft()
+    if len(bucket) >= max_attempts:
+        raise HTTPException(429, "Too many login attempts. Please wait a minute and try again.")
+    bucket.append(now)
+
+
+def reset_rate_limits() -> None:
+    _LOGIN_ATTEMPTS.clear()
+
+
+def seed_admin_user(auth_store: AuthStore) -> None:
+    """Seed or update the configured private admin account from environment variables."""
+    email = auth_settings.admin_email
+    password = auth_settings.admin_password
+    if not email or not password:
+        if auth_settings.required:
+            logger.warning(
+                "AUTH_ADMIN_EMAIL / AUTH_ADMIN_PASSWORD not set; only existing DB users can sign in."
+            )
+        return
+    auth_store.upsert_user(
+        email,
+        password,
+        name=auth_settings.owner_name,
+        role="owner",
+    )
+    logger.info("Seeded private auth account for %s", email)
+
+
+async def get_authenticated_user(request: Request) -> dict | None:
+    auth_store: AuthStore | None = getattr(request.app.state, "auth", None)
+    if auth_store is None:
+        return None
+    token = request.cookies.get(auth_settings.cookie_name)
+    return await asyncio.to_thread(auth_store.get_session_user, token)
+
+
+async def is_authenticated_ws(ws: WebSocket) -> dict | None:
+    if not auth_settings.required:
+        return {"id": "local", "email": "local@safar.local", "name": "Local", "role": "owner"}
+    auth_store: AuthStore | None = getattr(ws.app.state, "auth", None)
+    if auth_store is None:
+        return None
+    token = ws.cookies.get(auth_settings.cookie_name)
+    return await asyncio.to_thread(auth_store.get_session_user, token)
+
+
+async def require_auth_user(request: Request) -> dict:
+    if not auth_settings.required:
+        return {"id": "local", "email": "local@safar.local", "name": "Local", "role": "owner"}
+    user = await get_authenticated_user(request)
+    if not user:
+        raise HTTPException(401, "Sign in required.")
+    return user
+
+
+def create_auth_router() -> APIRouter:
+    router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+    @router.get("/me")
+    async def auth_me(request: Request):
+        user = await get_authenticated_user(request) if auth_settings.required else None
+        authenticated = (not auth_settings.required) or (user is not None)
+        return {
+            "authenticated": authenticated,
+            "authRequired": auth_settings.required,
+            "signupEnabled": auth_settings.signup_enabled,
+            "ownerName": auth_settings.owner_name,
+            "contactHint": auth_settings.contact_hint,
+            "user": user,
+        }
+
+    @router.post("/login")
+    async def login(body: LoginRequest, request: Request, response: Response):
+        ip = request.client.host if request.client else "local"
+        email = body.email.strip().lower()
+        _check_login_rate_limit(("ip", ip), 12)
+        _check_login_rate_limit(("email", email), 8)
+
+        auth_store: AuthStore = request.app.state.auth
+        user = await asyncio.to_thread(auth_store.verify_credentials, email, body.password)
+        if not user:
+            raise HTTPException(401, "Invalid email or password.")
+
+        token = generate_session_token()
+        ttl_hours = auth_settings.session_ttl_hours
+        await asyncio.to_thread(auth_store.create_session, user["id"], token, ttl_hours)
+        response.set_cookie(
+            auth_settings.cookie_name,
+            token,
+            max_age=ttl_hours * 3600,
+            httponly=True,
+            samesite="strict",
+            secure=_is_https(request),
+            path="/",
+        )
+        return {
+            "authenticated": True,
+            "user": user,
+            "ownerName": auth_settings.owner_name,
+        }
+
+    @router.post("/logout")
+    async def logout(request: Request, response: Response):
+        auth_store: AuthStore = request.app.state.auth
+        token = request.cookies.get(auth_settings.cookie_name)
+        await asyncio.to_thread(auth_store.revoke_session, token)
+        response.delete_cookie(
+            auth_settings.cookie_name,
+            httponly=True,
+            samesite="strict",
+            secure=_is_https(request),
+            path="/",
+        )
+        return {"authenticated": False}
+
+    @router.post("/signup")
+    @router.post("/register")
+    async def signup_disabled():
+        raise HTTPException(403, f"Public signup is disabled. {auth_settings.contact_hint}")
+
+    return router

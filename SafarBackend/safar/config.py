@@ -9,12 +9,14 @@ from .models import ROOT
 
 load_dotenv(ROOT / ".env")
 
-# Dedicated agent and voice harness package layouts.
+# Dedicated agent, voice harness, and auth package layouts.
 AGENT_DIR = Path(__file__).resolve().parent / "agent"
 AGENT_PACKAGE = "safar.agent"
 AGENT_MCP_MODULE = f"{AGENT_PACKAGE}.research"
 VOICE_HARNESS_DIR = Path(__file__).resolve().parent / "voice_harness"
 VOICE_HARNESS_PACKAGE = "safar.voice_harness"
+AUTH_DIR = Path(__file__).resolve().parent / "auth"
+AUTH_PACKAGE = "safar.auth"
 
 DEFAULTS = {
     # Saaras v4: Hindi, English and Hinglish speech-to-text.

@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { X, ArrowRight, Bookmark, Trash2, Mic, Volume2 } from 'lucide-react';
+import { X, ArrowRight, Bookmark, LogOut, Trash2, Mic, Volume2 } from 'lucide-react';
+import { SUPPORTED_LANGUAGES, type LanguageCode } from '../constants/languages';
 import { DESTINATIONS } from '../data/destinations';
 import type { ConversationTurn, DestinationProfile, TripState, UserProfile } from '../types/trip';
 import { formatINR } from '../services/budget';
@@ -258,12 +259,16 @@ export function DrawerSheet({
                       <select
                         value={profile.preferredLanguage}
                         onChange={(e) =>
-                          onUpdateProfile({ preferredLanguage: e.target.value as 'en-IN' | 'hi-IN' })
+                          onUpdateProfile({ preferredLanguage: e.target.value as LanguageCode })
                         }
+                        aria-label="Preferred language"
                         className="h-8 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] px-2 text-[0.8125rem]"
                       >
-                        <option value="en-IN">English (India)</option>
-                        <option value="hi-IN">Hindi (India)</option>
+                        {SUPPORTED_LANGUAGES.map((lang) => (
+                          <option key={lang.code} value={lang.code}>
+                            {lang.nativeName} · {lang.name}
+                          </option>
+                        ))}
                       </select>
                     </div>
                     <label className="flex cursor-pointer items-center justify-between gap-3 text-[0.875rem]">
@@ -281,6 +286,17 @@ export function DrawerSheet({
                     <p className="rounded-[var(--radius-md)] bg-[var(--color-surface)] p-3 text-[0.75rem] text-[var(--color-ink-secondary)] leading-relaxed">
                       When Sarvam is configured, your voice and trip request are sent to Sarvam for processing. Otherwise, speech uses your browser’s provider. Prices are sample estimates.
                     </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        window.dispatchEvent(new CustomEvent('safar:logout'));
+                      }}
+                      className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] text-[0.8125rem] font-medium text-[var(--color-danger-text)] transition-colors hover:border-[var(--color-danger)] hover:bg-[var(--color-danger-soft)]"
+                    >
+                      <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                      Sign out
+                    </button>
                   </div>
                 </div>
               )}

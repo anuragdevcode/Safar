@@ -163,14 +163,17 @@ def selection(t):
 
 class Store:
     def __init__(self):
-        if not os.getenv("DATABASE_URL"):
+        db_url = os.getenv("DATABASE_URL", "").strip()
+        if db_url.startswith("postgres://"):
+            db_url = "postgresql+psycopg://" + db_url[len("postgres://") :]
+        elif db_url.startswith("postgresql://") and "+psycopg" not in db_url:
+            db_url = "postgresql+psycopg://" + db_url[len("postgresql://") :]
+        if not db_url:
             path = ROOT / "safar.sqlite"
             path.touch(mode=0o600, exist_ok=True)
             path.chmod(0o600)
-        self.engine = create_engine(
-            os.getenv("DATABASE_URL") or f"sqlite:///{ROOT / 'safar.sqlite'}",
-            pool_pre_ping=True,
-        )
+            db_url = f"sqlite:///{path}"
+        self.engine = create_engine(db_url, pool_pre_ping=True)
         self.upsert = pg_insert if self.engine.dialect.name == "postgresql" else sqlite_insert
         meta.create_all(self.engine)
         self.cleanup()
