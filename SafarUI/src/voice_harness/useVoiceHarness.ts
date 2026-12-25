@@ -304,24 +304,13 @@ export function useVoiceHarness() {
     player.unlock();
     playerRef.current = player;
 
-    const ok = await initRealtimeTransport();
-    if (!activeRef.current || !ok) {
-      if (activeRef.current) {
-        stop();
-        getStore().patchUi({ errorBanner: 'Cannot reach Safar backend for voice mode.' });
-      }
-      return;
-    }
-
-    const sessionId = getStore().agent.sessionId;
-    const ws = new WebSocket(resolveVoiceWsUrl(sessionId));
-    ws.binaryType = 'arraybuffer';
-    wsRef.current = ws;
-
+    // Acquire microphone & capture AudioContext synchronously inside the tap gesture
+    // BEFORE any network await (fixes iOS Safari / Chrome-on-iOS NotAllowedError).
     const mic = new MicStreamer(
       {
         onPcmChunk: (chunk) => {
-          if (ws.readyState === WebSocket.OPEN) ws.send(chunk);
+          const socket = wsRef.current;
+          if (socket?.readyState === WebSocket.OPEN) socket.send(chunk);
         },
         onLevel: (level) => {
           getStore().patchAgent({ amplitude: level });
@@ -352,21 +341,33 @@ export function useVoiceHarness() {
     );
     mic.setAudioMode(audioModeRef.current);
     micRef.current = mic;
+    const micPromise = mic.start();
 
-    ws.onopen = async () => {
+    const ok = await initRealtimeTransport();
+    if (!activeRef.current || !ok) {
+      if (activeRef.current) {
+        stop();
+        getStore().patchUi({ errorBanner: 'Cannot reach Safar backend for voice mode.' });
+      }
+      return;
+    }
+
+    const micStarted = await micPromise;
+    if (!activeRef.current || !micStarted) {
+      if (activeRef.current) stop();
+      return;
+    }
+
+    const sessionId = getStore().agent.sessionId;
+    const ws = new WebSocket(resolveVoiceWsUrl(sessionId));
+    ws.binaryType = 'arraybuffer';
+    wsRef.current = ws;
+
+    ws.onopen = () => {
       if (!activeRef.current || wsRef.current !== ws) return;
       sendJson({ type: 'set_audio_mode', mode: audioModeRef.current });
       sendJson({ type: 'set_language', language: getStore().preferences.profile.preferredLanguage });
       syncSnapshot();
-      const started = await mic.start();
-      if (!activeRef.current) {
-        mic.stop();
-        return;
-      }
-      if (!started) {
-        stop();
-        return;
-      }
       sendJson({ type: 'start_listening' });
       setVoice((prev) => (prev ? { ...prev, phase: 'listening' } : prev));
     };

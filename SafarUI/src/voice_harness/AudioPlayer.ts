@@ -34,7 +34,13 @@ export class AudioPlayer {
 
   private ensureContext(): { ctx: AudioContext; gain: GainNode; bcGain: GainNode } {
     if (!this.context) {
-      this.context = new AudioContext();
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) {
+        throw new Error('Web Audio is not supported in this browser.');
+      }
+      this.context = new AudioCtx();
       this.masterGain = this.context.createGain();
       this.backchannelGain = this.context.createGain();
       this.analyser = this.context.createAnalyser();
@@ -53,7 +59,17 @@ export class AudioPlayer {
   }
 
   unlock(): void {
-    this.ensureContext();
+    try {
+      const { ctx } = this.ensureContext();
+      // iOS Safari / WKWebView unlocks Web Audio playback only when a buffer starts inside the tap gesture.
+      const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const src = ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch {
+      // Ignore unlock failures; playback surfaces errors if needed.
+    }
   }
 
   isPlaying(): boolean {

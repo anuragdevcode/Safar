@@ -104,17 +104,49 @@ export class MicStreamer {
       return false;
     }
 
+    // Create/resume AudioContext synchronously inside the tap gesture before any await
+    // so iOS Safari and Chrome on iOS (WKWebView) do not drop user activation.
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      this.callbacks.onError('Web Audio is not supported in this browser.');
+      return false;
+    }
+
+    let context: AudioContext | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      const context = new AudioContext();
-      await context.resume();
+      context = new AudioCtx();
+      if (context.state === 'suspended') {
+        void context.resume().catch(() => {});
+      }
+
+      // Invoke getUserMedia immediately inside the tap gesture; fall back if mobile rejects constraints.
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (constraintErr) {
+        if (
+          constraintErr instanceof DOMException &&
+          (constraintErr.name === 'OverconstrainedError' ||
+            constraintErr.name === 'ConstraintNotSatisfiedError')
+        ) {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } else {
+          throw constraintErr;
+        }
+      }
+
+      if (context.state === 'suspended') {
+        await context.resume().catch(() => {});
+      }
 
       const source = context.createMediaStreamSource(stream);
       const silentGain = context.createGain();
@@ -127,24 +159,33 @@ export class MicStreamer {
       this.silentGain = silentGain;
       this.active = true;
 
+      let workletAttached = false;
       if (context.audioWorklet) {
-        await context.audioWorklet.addModule('/pcm-worklet.js');
-        if (!this.active) {
-          this.stop();
-          return false;
+        try {
+          await context.audioWorklet.addModule('/pcm-worklet.js');
+          if (!this.active) {
+            this.stop();
+            return false;
+          }
+          const worklet = new AudioWorkletNode(context, 'pcm-capture-processor');
+          worklet.port.onmessage = (event) => {
+            this.handlePcmFrame(event.data as ArrayBuffer);
+          };
+          source.connect(worklet);
+          worklet.connect(silentGain);
+          this.worklet = worklet;
+          workletAttached = true;
+        } catch {
+          // Fall back smoothly to ScriptProcessorNode on older iOS / WebView builds.
+          workletAttached = false;
         }
-        const worklet = new AudioWorkletNode(context, 'pcm-capture-processor');
-        worklet.port.onmessage = (event) => {
-          this.handlePcmFrame(event.data as ArrayBuffer);
-        };
-        source.connect(worklet);
-        worklet.connect(silentGain);
-        this.worklet = worklet;
-      } else {
+      }
+
+      if (!workletAttached) {
         const processor = context.createScriptProcessor(2048, 1, 1);
         processor.onaudioprocess = (event) => {
           const input = event.inputBuffer.getChannelData(0);
-          const ratio = context.sampleRate / 16000;
+          const ratio = context!.sampleRate / 16000;
           const outLen = Math.floor(input.length / ratio);
           const pcm = new Int16Array(outLen);
           for (let i = 0; i < outLen; i++) {
@@ -159,12 +200,28 @@ export class MicStreamer {
       }
       return true;
     } catch (err) {
+      if (!this.context && context) {
+        void context.close().catch(() => {});
+      }
       this.stop();
-      this.callbacks.onError(
-        err instanceof Error ? err.message : 'Unable to access microphone.',
-      );
+      this.callbacks.onError(this.formatMicError(err));
       return false;
     }
+  }
+
+  private formatMicError(err: unknown): string {
+    if (err instanceof DOMException) {
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        return 'Microphone access is blocked. Allow microphone permission for this site in your browser settings, then tap the compass again.';
+      }
+      if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+        return 'No microphone was found on this device.';
+      }
+      if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
+        return 'Your microphone is busy in another app. Close it and tap the compass again.';
+      }
+    }
+    return err instanceof Error ? err.message : 'Unable to access microphone.';
   }
 
   private handlePcmFrame(buffer: ArrayBuffer): void {
