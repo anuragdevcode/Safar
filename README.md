@@ -259,7 +259,7 @@ Built with **Python 3.13+**, **FastAPI**, **Pydantic v2**, **SQLAlchemy 2**, **F
 | --- | --- | --- |
 | `SARVAM_STT_MODEL` | `saaras:v4` | Speech-to-text for English, Hindi, and Hinglish (`SARVAM_STT_MODE=codemix`, `SARVAM_STT_LANGUAGE=unknown`) |
 | `SARVAM_LLM_MODEL` | `sarvam-105b-conversations` | Low-latency structured decisions, tool orchestration, and streamed narration (set `sarvam-105b` for the full 128K reasoning variant) |
-| `SARVAM_TTS_MODEL` | `bulbul:v3` | Conversational WAV text-to-speech (`SARVAM_TTS_SPEAKER=shubh`) |
+| `SARVAM_TTS_MODEL` | `bulbul:v4-flash` | Conversational WAV text-to-speech (`SARVAM_TTS_SPEAKER=simran_en_customer`) |
 
 > Paid Sarvam requests only run when **both** `SAFAR_ENABLE_SARVAM=true` and `SARVAM_API_KEY` are set in `SafarBackend/.env`. The key never enters the frontend bundle.
 
@@ -282,7 +282,7 @@ Pressing the **compass or microphone button** anywhere in Safar hands off direct
 6. **Non-Blocking Delegation to Real `safar.agent.Agent`** — On `DELEGATE_DEEP_WORK` (or any trip-mutating command), `JobManager` speaks a cached ack immediately and executes the real `safar.agent.Agent` asynchronously against the live DB snapshot. Real `AgentEvent` frames stream back as `{ "type": "agent_event", "event": ... }` into `dispatchAgentEvent()` so the map, cover, tickets, stays, itinerary, and journal update live while you keep talking; once `playback_idle` fires, the voice loop naturally announces the summary.
 7. **Soft-Duck → Hard-Cancel Barge-In & Context Truncation** — Ducks playback to 28% on suspected speech, hard-aborts with a 5 ms anti-click fade-out on confirmed speech, recycles the TTS socket so stale frames never leak, and truncates conversation history to heard sentences tagged `[interrupted]`.
 
-> Typed-chat replies keep their separate optional `ttsEnabled` read-aloud toggle via `POST /api/voice/speak` (`bulbul:v3` or browser `SpeechSynthesis`). When `SAFAR_ENABLE_SARVAM=false` (or `VOICE_MOCK_MODE=true`), the entire `/ws/voice` harness runs locally with zero paid API calls.
+> Typed-chat replies keep their separate optional `ttsEnabled` read-aloud toggle via `POST /api/voice/speak` (`bulbul:v4-flash` or browser `SpeechSynthesis`). When `SAFAR_ENABLE_SARVAM=false` (or `VOICE_MOCK_MODE=true`), the entire `/ws/voice` harness runs locally with zero paid API calls.
 
 ---
 
@@ -417,8 +417,8 @@ Edit `SafarBackend/.env`:
 | `SARVAM_STT_MODE` | `codemix` | Handles mixed Hindi/English speech |
 | `SARVAM_STT_LANGUAGE` | `unknown` | Auto-detect language code |
 | `SARVAM_LLM_MODEL` | `sarvam-105b-conversations` | Low-latency voice/chat model (`sarvam-105b` for full 128K reasoning) |
-| `SARVAM_TTS_MODEL` | `bulbul:v3` | Text-to-speech model |
-| `SARVAM_TTS_SPEAKER` | `shubh` | TTS voice speaker |
+| `SARVAM_TTS_MODEL` | `bulbul:v4-flash` | Text-to-speech model |
+| `SARVAM_TTS_SPEAKER` | `simran_en_customer` | Bulbul v4 Flash persona ID |
 | `SAFAR_LIVE_RESEARCH` | `true` | Set `false` to disable Open-Meteo, OSRM, Wikipedia/OSM, and live pricing requests |
 | `DUFFEL_API_KEY` | *(empty)* | Optional: live flight offers via **Duffel Air API v2** (free sandbox available) |
 | `SERPAPI_API_KEY` | *(empty)* | Optional: live **Google Flights** & **Google Hotels** pricing via SerpApi |

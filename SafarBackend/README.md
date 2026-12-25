@@ -25,7 +25,7 @@ Configure the Sarvam stack in `SafarBackend/.env`:
 | `SAFAR_ENABLE_SARVAM` | `true` | Explicit opt-in for paid Sarvam requests; set `false` for local planner + browser speech |
 | `SARVAM_STT_MODEL` | `saaras:v4` | Speech-to-text for Hindi, English and Hinglish (`SARVAM_STT_MODE=codemix`) |
 | `SARVAM_LLM_MODEL` | `sarvam-105b-conversations` | Sarvam 105B decisions, reasoning, narration and tool orchestration (set `sarvam-105b` for the full 128K reasoning variant) |
-| `SARVAM_TTS_MODEL` | `bulbul:v3` | Conversational text-to-speech (`SARVAM_TTS_SPEAKER=shubh`) |
+| `SARVAM_TTS_MODEL` | `bulbul:v4-flash` | Conversational text-to-speech (`SARVAM_TTS_SPEAKER=simran_en_customer`) |
 
 Restart after changing the file. Never put the key in the frontend environment. The standalone `chat.py` runs a single paid model check only when invoked with a configured key and Sarvam enabled.
 
@@ -52,7 +52,7 @@ Tap the compass or microphone once, allow microphone access and wait for **Liste
 - **Streaming Loop:** `saaras:v4` streaming ASR (`audio/wav`-wrapped 32 ms PCM chunks) feeds `sarvam-prism` (`POST /v2/systemone`) in parallel with speculative `sarvam-105b-conversations`, streaming raw binary Int16 PCM from a persistent warm `bulbul:v4-flash` WebSocket back into Web Audio.
 - **Echo Guard & Backchannels:** Toggle **Speakers** (3-layer Pearson cross-correlation echo rejection + server lexical filter) or **Headphones** (instant barge-in). During long monologues, dynamic tone-matched active-listening reactions play softly on a secondary gain path.
 - **Non-Blocking Agent Delegation:** Trip-planning commands play a pre-cached delegation ack immediately while `JobManager` runs the real `safar.agent.Agent` in the background, emitting live `agent_event` updates to the canvas and announcing the summary after `playback_idle`.
-- **Typed-Chat Read-Aloud:** Profile `ttsEnabled` remains available separately via `POST /api/voice/speak` (`bulbul:v3` or browser speech synthesis).
+- **Typed-Chat Read-Aloud:** Profile `ttsEnabled` remains available separately via `POST /api/voice/speak` (`bulbul:v4-flash` or browser speech synthesis).
 - **Local / Mock Mode:** When `SAFAR_ENABLE_SARVAM=false` or `VOICE_MOCK_MODE=true`, `/ws/voice` uses deterministic local routing, harmonic mock PCM, and mock energy VAD with zero paid Sarvam requests.
 
 | Component | Responsibility |
