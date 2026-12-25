@@ -3,7 +3,7 @@ services:
   - type: web
     name: safar
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /health
     autoDeploy: true
     envVars:
