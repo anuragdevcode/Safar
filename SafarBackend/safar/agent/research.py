@@ -2,9 +2,7 @@
 
 import asyncio
 import calendar
-import os
 from datetime import UTC, date, datetime, timedelta
-from time import monotonic
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
@@ -12,67 +10,76 @@ import httpx
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 
+from ..config import service_config_status
 from ..models import PLACES, ROOT, Category, Mode
 from .planning import estimate_budget
 from .providers import get_destination, pool, register_destination
-from .providers.geo import lookup_known_city
+from .providers.base import fetch_json, live_research_enabled, make_provenance
+from .providers.geo import lookup_known_city, resolve_country_code
 
 load_dotenv(ROOT / ".env")
 mcp = FastMCP("Safar travel")
 mcp.tool()(estimate_budget)
-_cache = {}
-_limits = {}
 
 
-def live():
-    return os.getenv("SAFAR_LIVE_RESEARCH", "true").lower() in ("1", "true", "yes")
+def live() -> bool:
+    return live_research_enabled()
 
 
-def source(label, **fields):
+async def fetch(url: str, params: dict) -> dict:
+    """Thin shim over base.fetch_json (paced LRU cache) preserving test monkeypatch seam."""
+    return await fetch_json(url, params=params, http_timeout=5.0, ttl=3600)
+
+
+def source(label: str, **fields) -> dict:
     return dict(source=label, retrievedAt=datetime.now(UTC).isoformat(), **fields)
 
 
-async def fetch(url, params):
-    key = (url, tuple(sorted(params.items())))
-    if key in _cache and monotonic() - _cache[key][0] < 3600:
-        return _cache[key][1]
-    service = httpx.URL(url).host
-    if monotonic() - _limits.get(service, 0) < 1:
-        raise ValueError("Provider cooling down")
-    _limits[service] = monotonic()
-    async with httpx.AsyncClient(
-        timeout=4, headers={"User-Agent": "SafarTripPlanner/1.0"}
-    ) as client:
-        r = await client.get(url, params=params)
-        r.raise_for_status()
-        data = r.json()
-    if len(_cache) >= 128:
-        _cache.pop(next(iter(_cache)))
-    _cache[key] = (monotonic(), data)
-    return data
-
-
 async def _origin_geo(origin: str) -> dict | None:
-    hit = await pool.execute("geocode", query=origin)
-    if hit:
-        return hit
-    return lookup_known_city(origin)
+    return lookup_known_city(origin) or await pool.execute("geocode", query=origin)
+
+
+def _has_verified_live(items: list[dict]) -> bool:
+    return any(
+        (item.get("provenance") or {}).get("status") == "live"
+        and not (item.get("provenance") or {}).get("isSandbox")
+        for item in items
+    )
+
+
+def _has_sandbox(items: list[dict]) -> bool:
+    return any(bool((item.get("provenance") or {}).get("isSandbox")) for item in items)
 
 
 def _merge_live_transport(catalog_opts: list[dict], live_opts: list[dict]) -> list[dict]:
-    """Replace catalog modes whenever a live_priced provider returned a verified quote."""
-    by_mode = {opt["mode"]: dict(opt) for opt in catalog_opts}
+    """Replace catalog modes when a live or sandbox provider returned quotes; preserve multi-offer lists."""
+    live_by_mode: dict[str, list[dict]] = {}
     for opt in live_opts:
-        if opt.get("confidence") == "verified" or opt["mode"] not in by_mode:
-            by_mode[opt["mode"]] = opt
-    return list(by_mode.values())
+        prov_status = (opt.get("provenance") or {}).get("status")
+        if opt.get("confidence") == "verified" or prov_status == "sandbox":
+            live_by_mode.setdefault(opt["mode"], []).append(opt)
+    merged: list[dict] = []
+    seen_modes: set[str] = set()
+    for cat_opt in catalog_opts:
+        m = cat_opt["mode"]
+        if m in live_by_mode:
+            merged.extend(live_by_mode[m])
+            seen_modes.add(m)
+        else:
+            merged.append(dict(cat_opt))
+            seen_modes.add(m)
+    for opt in live_opts:
+        if opt["mode"] not in seen_modes:
+            merged.append(opt)
+    return merged
 
 
 @mcp.tool()
 def list_service_pool() -> dict:
-    """Inspect all registered travel service providers, tiers, and live availability."""
+    """Inspect all registered travel service providers, tiers, and live availability (no secrets)."""
     return source(
         "Safar services pool",
+        configured=service_config_status(),
         capabilities=pool.summary_by_capability(),
         providers=pool.status(),
     )
@@ -113,12 +120,13 @@ async def resolve_destination(
         destination=profile,
         isDynamic=True,
         sources=profile.get("sources", {}),
+        pricingSummary=profile.get("pricingSummary", {}),
     )
 
 
 @mcp.tool()
 def search_places(budget: int, interests: list[Category], month: str) -> dict:
-    """Compare curated places by activity fit, season and indicative weekend cost."""
+    """Compare curated catalog places by activity fit, season, and indicative weekend cost."""
 
     def score(d):
         match = len(set(interests) & {a["category"] for a in d["experiences"]})
@@ -163,7 +171,6 @@ async def search_hotels(
     if not d:
         return source("Unknown destination", hotels=[])
     url = "https://www.booking.com/searchresults.html?ss=" + quote_plus(d["name"])
-    # Check if a live_priced hotel provider is available in the pool.
     live_hotels = [p for p in pool.providers_for("hotels") if p.tier == "live_priced"]
     if live() and live_hotels:
         res = await pool.execute(
@@ -172,20 +179,41 @@ async def search_hotels(
             dest_name=d["name"],
             dest_coords=d["coords"],
             dest_country=d.get("country", "India"),
+            dest_country_code=d.get("countryCode") or resolve_country_code(d.get("country")),
             start_date=start_date,
             days=days,
             travellers=travellers,
             default_image=d.get("heroImage", "/images/destination-default.svg"),
         )
         if res and res.get("hotels"):
-            return source(res["source"], hotels=res["hotels"], url=url, livePriced=True)
+            items = res["hotels"]
+            return source(
+                res["source"],
+                hotels=items,
+                url=url,
+                livePriced=_has_verified_live(items),
+                isSandbox=_has_sandbox(items),
+                pricingStatus=res.get("pricingStatus", "live"),
+            )
     if destination in PLACES:
-        return source("Safar catalog", hotels=d["stayOptions"], url=url, livePriced=False)
+        return source(
+            "Safar catalog",
+            hotels=d["stayOptions"],
+            url=url,
+            livePriced=False,
+            isSandbox=False,
+            pricingStatus="estimate",
+        )
+    stays = d["stayOptions"]
     return source(
         (d.get("sources") or {}).get("stays") or "Safar services pool",
-        hotels=d["stayOptions"],
+        hotels=stays,
         url=url,
-        livePriced=any(s.get("confidence") == "verified" for s in d["stayOptions"]),
+        livePriced=_has_verified_live(stays),
+        isSandbox=_has_sandbox(stays),
+        pricingStatus=(stays[0].get("provenance") or {}).get("status", "estimate")
+        if stays
+        else "unavailable",
     )
 
 
@@ -200,32 +228,45 @@ async def search_flights(
     """Search live flights (Duffel -> SerpApi Google Flights) or indicative estimate."""
     d = get_destination(destination)
     dest_geo = (
-        {"id": d["id"], "name": d["name"], "coords": d["coords"], "country": d["country"]}
+        {
+            "id": d["id"],
+            "name": d["name"],
+            "coords": d["coords"],
+            "country": d["country"],
+            "countryCode": d.get("countryCode") or resolve_country_code(d.get("country")),
+        }
         if d
         else await pool.execute("geocode", query=destination)
     )
     orig_geo = await _origin_geo(origin)
     if not dest_geo or not orig_geo:
-        return source("Route unavailable", options=[])
+        return source("Route unavailable", options=[], livePriced=False, isSandbox=False)
     res = await pool.execute(
         "flights",
         origin=origin,
         origin_coords=orig_geo["coords"],
         origin_country=orig_geo["country"],
+        origin_country_code=orig_geo.get("countryCode")
+        or resolve_country_code(orig_geo.get("country")),
         dest_id=dest_geo["id"],
         dest_name=dest_geo["name"],
         dest_coords=dest_geo["coords"],
         dest_country=dest_geo["country"],
+        dest_country_code=dest_geo.get("countryCode")
+        or resolve_country_code(dest_geo.get("country")),
         start_date=start_date,
         days=days,
         travellers=travellers,
     )
     if not res:
-        return source("No flight estimate available", options=[])
+        return source("No flight option available", options=[], livePriced=False, isSandbox=False)
+    opts = res["options"]
     return source(
         res["source"],
-        options=res["options"],
-        livePriced=res.get("confidence") == "verified",
+        options=opts,
+        livePriced=_has_verified_live(opts),
+        isSandbox=_has_sandbox(opts),
+        pricingStatus=res.get("pricingStatus", "estimate"),
     )
 
 
@@ -238,16 +279,26 @@ async def search_transport(
     days: int = 3,
     travellers: int = 2,
 ) -> dict:
-    """Return live transport fares where configured, seamlessly backed by catalog or estimates."""
+    """Return live/sandbox transport fares where configured, seamlessly backed by catalog or estimates."""
     d = get_destination(destination)
-    links = dict(
-        bus="https://www.redbus.in/",
-        train="https://www.irctc.co.in/nget/train-search",
-        flight="https://www.google.com/travel/flights",
-        cab="https://www.google.com/maps/dir/",
+    is_india = (d.get("countryCode") or resolve_country_code((d or {}).get("country"))) == "IN"
+    links = (
+        dict(
+            bus="https://www.redbus.in/",
+            train="https://www.irctc.co.in/nget/train-search",
+            flight="https://www.google.com/travel/flights",
+            cab="https://www.google.com/maps/dir/",
+        )
+        if is_india
+        else dict(
+            bus="https://www.rome2rio.com/",
+            train="https://www.rome2rio.com/",
+            flight="https://www.google.com/travel/flights",
+            cab="https://www.google.com/maps/dir/",
+        )
     )
     if not d:
-        return source("Unknown destination", options=[], links=links)
+        return source("Unknown destination", options=[], links=links, livePriced=False)
 
     base_opts = [t for t in d["transportOptions"] if not mode or t["mode"] == mode]
     is_catalog_delhi = destination in PLACES and origin.lower() in ("delhi", "new delhi")
@@ -264,10 +315,13 @@ async def search_transport(
                 origin=origin,
                 origin_coords=orig_geo["coords"],
                 origin_country=orig_geo["country"],
+                origin_country_code=orig_geo.get("countryCode")
+                or resolve_country_code(orig_geo.get("country")),
                 dest_id=d["id"],
                 dest_name=d["name"],
                 dest_coords=d["coords"],
                 dest_country=d.get("country", "India"),
+                dest_country_code=d.get("countryCode") or resolve_country_code(d.get("country")),
                 start_date=start_date,
                 days=days,
                 travellers=travellers,
@@ -275,39 +329,71 @@ async def search_transport(
             )
             if is_catalog_delhi:
                 merged = _merge_live_transport(base_opts, res["options"])
-                live_hit = any(o.get("confidence") == "verified" for o in merged)
+                live_hit = _has_verified_live(merged)
+                sandbox_hit = _has_sandbox(merged)
                 return source(
-                    res["source"] if live_hit else "Safar catalog",
+                    res["source"] if (live_hit or sandbox_hit) else "Safar catalog",
                     options=merged,
                     links=links,
                     livePriced=live_hit,
+                    isSandbox=sandbox_hit,
                 )
             if res["options"]:
+                opts = res["options"]
                 return source(
                     res["source"],
-                    options=res["options"],
+                    options=opts,
                     links=links,
-                    livePriced=any(o.get("confidence") == "verified" for o in res["options"]),
+                    unavailableModes=res.get("unavailableModes", []),
+                    livePriced=_has_verified_live(opts),
+                    isSandbox=_has_sandbox(opts),
                 )
 
     return source(
         "Safar catalog" if destination in PLACES else "Indicative estimates",
         options=base_opts,
         links=links,
-        livePriced=any(o.get("confidence") == "verified" for o in base_opts),
+        livePriced=_has_verified_live(base_opts),
+        isSandbox=_has_sandbox(base_opts),
     )
 
 
 @mcp.tool()
-async def search_trains(destination: str, origin: str = "Delhi") -> dict:
-    """Search rail options (live RapidAPI IRCTC if configured, else catalog/estimate)."""
-    return await search_transport(destination, "train", origin=origin)
+async def search_trains(
+    destination: str,
+    origin: str = "Delhi",
+    start_date: str | None = None,
+    days: int = 3,
+    travellers: int = 2,
+) -> dict:
+    """Search rail options (live RapidAPI IRCTC if configured, else catalog/slab estimate)."""
+    return await search_transport(
+        destination,
+        "train",
+        origin=origin,
+        start_date=start_date,
+        days=days,
+        travellers=travellers,
+    )
 
 
 @mcp.tool()
-async def search_buses(destination: str, origin: str = "Delhi") -> dict:
-    """Search bus options (live B2B partner API if configured, else catalog/estimate)."""
-    return await search_transport(destination, "bus", origin=origin)
+async def search_buses(
+    destination: str,
+    origin: str = "Delhi",
+    start_date: str | None = None,
+    days: int = 3,
+    travellers: int = 2,
+) -> dict:
+    """Search bus options (live B2B partner API if configured, else catalog/corridor estimate)."""
+    return await search_transport(
+        destination,
+        "bus",
+        origin=origin,
+        start_date=start_date,
+        days=days,
+        travellers=travellers,
+    )
 
 
 @mcp.tool()
@@ -352,15 +438,16 @@ async def get_weather(
                 end_date=date(year, m, calendar.monthrange(year, m)[1]).isoformat(),
             )
             label = f"{month} {year} historical average"
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(6):
             daily = (await fetch(url, params))["daily"]
 
-        def mean(field):
+        def mean(field: str) -> int:
             nums = [v for v in daily[field] if isinstance(v, (int, float)) and -60 <= v <= 60]
             if not nums:
                 raise ValueError("No observations")
             return round(sum(nums) / len(nums))
 
+        retrieved_at = datetime.now(UTC).isoformat()
         return source(
             "Open-Meteo",
             weather=dict(
@@ -370,6 +457,14 @@ async def get_weather(
                 confidence="estimated",
                 summary=f"{label} · Open-Meteo",
                 crowdNote=seasonal["crowdNote"],
+                source="Open-Meteo",
+                retrievedAt=retrieved_at,
+                provenance=make_provenance(
+                    status="open",
+                    provider="Open-Meteo",
+                    source=f"Open-Meteo ({label})",
+                    retrieved_at=retrieved_at,
+                ),
             ),
         )
     except (
@@ -393,31 +488,24 @@ async def calculate_route(destination: str, mode: Mode, origin: str = "Delhi") -
     catalog_opts = [t for t in d["transportOptions"] if t["mode"] == mode]
     points = catalog_opts[0]["routePoints"] if catalog_opts else []
     if origin.lower() not in ("delhi", "new delhi"):
-        cities = {
-            "mumbai": (19.076, 72.878),
-            "pune": (18.52, 73.857),
-            "jaipur": (26.912, 75.787),
-            "bengaluru": (12.972, 77.595),
-            "chandigarh": (30.733, 76.779),
-            "kolkata": (22.572, 88.364),
-            "hyderabad": (17.385, 78.487),
-            "dehradun": (30.317, 78.032),
-        }
-        coords = cities.get(origin.lower())
-        if not coords and live():
-            orig_geo = await pool.execute("geocode", query=origin)
-            if orig_geo and orig_geo["name"].lower() == origin.lower():
-                coords = (orig_geo["coords"]["lat"], orig_geo["coords"]["lng"])
-        if not coords or origin.lower() == destination:
+        orig_geo = lookup_known_city(origin) or (
+            await pool.execute("geocode", query=origin) if live() else None
+        )
+        if not orig_geo:
             return source("No corridor for this origin", points=[])
-        points = [dict(lat=coords[0], lng=coords[1]), d["coords"]]
+        if orig_geo["id"] == d["id"]:
+            return source("Origin matches destination", points=[])
+        points = [orig_geo["coords"], d["coords"]]
     fallback = source("Safar indicative corridor", points=points)
     if not live() or mode not in ("bus", "cab") or not points:
         return fallback
     a, b = points[0], d["coords"]
-    url = f"https://router.project-osrm.org/route/v1/driving/{a['lng']},{a['lat']};{b['lng']},{b['lat']}"
+    url = (
+        f"https://router.project-osrm.org/route/v1/driving/"
+        f"{a['lng']},{a['lat']};{b['lng']},{b['lat']}"
+    )
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(6):
             route = (await fetch(url, dict(overview="simplified", geometries="geojson")))["routes"][
                 0
             ]

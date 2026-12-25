@@ -1,12 +1,59 @@
-"""Real-time pricing & fallback adapters for flights, hotels, trains, buses, and cabs."""
+"""Real-time pricing & honest fallback adapters for flights, hotels, trains, buses, and cabs."""
 
 import os
 import re
 from datetime import date, timedelta
 from urllib.parse import quote_plus
 
-from .base import ServiceProvider, fetch_json, now_iso
-from .geo import DEFAULT_IMAGE, fx_to_inr, haversine_km, resolve_iata, safe_image_url, slugify
+from .activities import OVERPASS_ENDPOINTS
+from .base import (
+    ServiceProvider,
+    fetch_json,
+    is_duffel_sandbox_key,
+    is_liteapi_sandbox_key,
+    make_provenance,
+    now_iso,
+    safe_booking_url,
+)
+from .geo import (
+    DEFAULT_IMAGE,
+    convert_to_inr,
+    cost_tier,
+    country_stay_rates,
+    haversine_km,
+    resolve_country_code,
+    resolve_iata,
+    resolve_station_code,
+    safe_image_url,
+    slugify,
+)
+
+# Real cross-border rail/bus clusters where overland connections genuinely exist.
+_CROSS_BORDER_OVERLAND_CLUSTERS: tuple[frozenset[str], ...] = (
+    frozenset({"IN", "NP", "BT"}),
+    frozenset({"SG", "MY", "TH", "KH", "VN"}),
+    frozenset(
+        {
+            "FR",
+            "GB",
+            "BE",
+            "NL",
+            "DE",
+            "CH",
+            "AT",
+            "IT",
+            "ES",
+            "PT",
+            "CZ",
+            "HU",
+            "PL",
+            "DK",
+            "NO",
+            "SE",
+        }
+    ),
+    frozenset({"US", "CA"}),
+)
 
 
 def _dates(start_date: str | None, days: int) -> tuple[str, str]:
@@ -25,17 +72,23 @@ def _round50(amount: float) -> int:
     return max(50, int(round(amount / 50.0) * 50))
 
 
-def _iso_duration_label(value: str | int | None) -> str:
+def _iso_duration_minutes(value: str | int | None) -> int | None:
     if isinstance(value, int) and value > 0:
-        h, m = divmod(value, 60)
-        return f"{h}h {m}m" if h and m else f"{h}h" if h else f"{m}m"
+        return value
     if isinstance(value, str):
         match = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?$", value)
         if match:
-            h, m = int(match.group(1) or 0), int(match.group(2) or 0)
-            return f"{h}h {m}m" if h and m else f"{h}h" if h else f"{m}m"
-        if value.strip():
-            return value.strip()[:40]
+            return int(match.group(1) or 0) * 60 + int(match.group(2) or 0)
+    return None
+
+
+def _iso_duration_label(value: str | int | None) -> str:
+    mins = _iso_duration_minutes(value)
+    if mins and mins > 0:
+        h, m = divmod(mins, 60)
+        return f"{h}h {m}m" if h and m else f"{h}h" if h else f"{m}m"
+    if isinstance(value, str) and value.strip():
+        return value.strip()[:40]
     return "—"
 
 
@@ -59,16 +112,121 @@ def _booking_url(name: str, check_in: str, check_out: str, adults: int) -> str:
     )
 
 
-def _overland_allowed(origin_country: str, dest_country: str, km: float, cap_km: float) -> bool:
+def _rail_booking_url(origin: str, dest: str, is_india: bool) -> str:
+    if is_india:
+        return "https://www.irctc.co.in/nget/train-search"
+    return f"https://www.rome2rio.com/s/{quote_plus(origin)}/{quote_plus(dest)}"
+
+
+def _bus_booking_url(origin: str, dest: str, is_india: bool) -> str:
+    if is_india:
+        return f"https://www.redbus.in/bus-tickets/{slugify(origin)}-to-{slugify(dest)}"
+    return f"https://www.rome2rio.com/s/{quote_plus(origin)}/{quote_plus(dest)}"
+
+
+def _overland_allowed(
+    origin_country: str,
+    dest_country: str,
+    km: float,
+    cap_km: float,
+    *,
+    origin_country_code: str | None = None,
+    dest_country_code: str | None = None,
+) -> bool:
     if km <= 20 or km > cap_km:
         return False
-    if origin_country == "India" and dest_country == "India":
+    oc = (origin_country_code or resolve_country_code(origin_country) or "").upper()
+    dc = (dest_country_code or resolve_country_code(dest_country) or "").upper()
+    if oc and dc and oc == dc:
         return True
-    return origin_country.lower() == dest_country.lower() and origin_country != ""
+    if origin_country and origin_country.lower() == dest_country.lower():
+        return True
+    if oc and dc and km <= 1400:
+        return any(oc in cluster and dc in cluster for cluster in _CROSS_BORDER_OVERLAND_CLUSTERS)
+    return False
+
+
+def unavailable_transport_option(
+    *,
+    dest_id: str,
+    origin: str,
+    dest_name: str,
+    origin_coords: dict,
+    dest_coords: dict,
+    mode: str,
+    reason: str,
+) -> dict:
+    """Honest unavailable card when a mode cannot serve a route (never fabricates fake fares)."""
+    retrieved_at = now_iso()
+    return {
+        "id": f"{slugify(dest_id)}-{mode}-unavailable",
+        "mode": mode,
+        "label": f"{mode.title()} unavailable",
+        "operatorNote": f"{origin} to {dest_name} · {reason}",
+        "departure": "00:00",
+        "arrival": "00:00",
+        "duration": "—",
+        "costPerPersonRoundTrip": 0,
+        "oneWayCost": 0,
+        "confidence": "estimated",
+        "available": False,
+        "unavailableReason": reason[:200],
+        "pros": reason[:200],
+        "routePoints": [origin_coords, dest_coords],
+        "originHub": origin,
+        "destinationHub": dest_name,
+        "source": "Route availability check",
+        "retrievedAt": retrieved_at,
+        "provenance": make_provenance(
+            status="unavailable",
+            provider="Route check",
+            source="Overland corridor unavailable",
+            retrieved_at=retrieved_at,
+            disclaimer=reason,
+        ),
+    }
+
+
+def _pick_top_flight_offers(offers: list[dict], limit: int = 3) -> list[dict]:
+    """Keep distinct Cheapest, Fastest, and Non-stop offers for side-by-side comparison."""
+    if not offers:
+        return []
+    by_price = sorted(offers, key=lambda o: o["costPerPersonRoundTrip"])
+    chosen: list[dict] = []
+    seen_sigs: set[tuple] = set()
+
+    def _add(item: dict) -> None:
+        sig = (
+            item.get("carrier"),
+            item.get("costPerPersonRoundTrip"),
+            item.get("duration"),
+            item.get("stops"),
+        )
+        if sig in seen_sigs or len(chosen) >= limit:
+            return
+        seen_sigs.add(sig)
+        chosen.append(item)
+
+    _add(by_price[0])
+    non_stops = [o for o in by_price if o.get("stops") == 0]
+    if non_stops:
+        _add(non_stops[0])
+    by_dur = sorted(
+        offers,
+        key=lambda o: (o.get("_dur_min") or 10**6, o["costPerPersonRoundTrip"]),
+    )
+    _add(by_dur[0])
+    for item in by_price:
+        if len(chosen) >= limit:
+            break
+        _add(item)
+    for item in chosen:
+        item.pop("_dur_min", None)
+    return chosen
 
 
 class DuffelFlightsProvider(ServiceProvider):
-    """Live flight offers via Duffel Air API v2 (sandbox or production token)."""
+    """Live or test-sandbox flight offers via Duffel Air API v2 (never mislabels sandbox as live)."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -101,6 +259,8 @@ class DuffelFlightsProvider(ServiceProvider):
             return None
         out_date, ret_date = _dates(start_date, days)
         token = os.getenv("DUFFEL_API_KEY", "").strip()
+        is_sandbox = is_duffel_sandbox_key(token)
+        pax = max(1, min(9, travellers))
         data = await fetch_json(
             "https://api.duffel.com/air/offer_requests",
             method="POST",
@@ -123,54 +283,110 @@ class DuffelFlightsProvider(ServiceProvider):
                             "departure_date": ret_date,
                         },
                     ],
-                    "passengers": [{"type": "adult"} for _ in range(max(1, min(9, travellers)))],
+                    "passengers": [{"type": "adult"} for _ in range(pax)],
                     "cabin_class": "economy",
                 }
             },
             http_timeout=self.timeout_s,
             ttl=900,
         )
-        offers = (data.get("data") or {}).get("offers") or []
-        if not offers:
+        raw_offers = (data.get("data") or {}).get("offers") or []
+        if not raw_offers:
             return None
-        best = min(offers, key=lambda o: float(o.get("total_amount") or 1e12))
-        total_inr = await fx_to_inr(
-            float(best["total_amount"]), str(best.get("total_currency", "USD"))
-        )
-        per_person = max(500, round(total_inr / max(1, min(9, travellers))))
-        slice0 = (best.get("slices") or [{}])[0]
-        seg0 = (slice0.get("segments") or [{}])[0]
-        seg_last = (slice0.get("segments") or [{}])[-1]
-        carrier = ((best.get("owner") or {}).get("name") or "Live airline").strip()
+        retrieved_at = now_iso()
+        fallback_url = _google_flights_url(orig_hub[0], dest_hub[0], out_date, ret_date)
+        parsed_offers: list[dict] = []
+        for idx, offer in enumerate(
+            sorted(raw_offers, key=lambda o: float(o.get("total_amount") or 1e12))[:12]
+        ):
+            raw_total = offer.get("total_amount")
+            cur = str(offer.get("total_currency") or "USD").upper()
+            try:
+                raw_float = float(raw_total)
+            except (TypeError, ValueError):
+                continue
+            converted = await convert_to_inr(raw_float, cur)
+            if converted is None:
+                continue  # Refuse to fabricate FX conversion for unknown currencies.
+            total_inr, fx_rate, _ = converted
+            per_person = max(500, round(total_inr / pax))
+            slice0 = (offer.get("slices") or [{}])[0]
+            segs = slice0.get("segments") or [{}]
+            seg0, seg_last = segs[0], segs[-1]
+            carrier = ((offer.get("owner") or {}).get("name") or "Airline").strip()
+            flight_no = str(seg0.get("marketing_carrier_flight_number") or "").strip()
+            carrier_code = str(
+                ((seg0.get("marketing_carrier") or {}).get("iata_code") or "")
+            ).strip()
+            service_num = f"{carrier_code} {flight_no}".strip() or None
+            stops = max(0, len(segs) - 1)
+            stops_label = "Non-stop" if stops == 0 else f"{stops} stop{'s' if stops > 1 else ''}"
+            label_suffix = " (Sandbox)" if is_sandbox else ""
+            source_label = "Duffel Air API (Test Sandbox)" if is_sandbox else self.label
+            prov = make_provenance(
+                status="sandbox" if is_sandbox else "live",
+                provider="Duffel (Sandbox)" if is_sandbox else "Duffel",
+                source=source_label,
+                is_sandbox=is_sandbox,
+                retrieved_at=retrieved_at,
+                currency_original=cur,
+                price_original=raw_float / pax,
+                fx_rate=fx_rate,
+                disclaimer=(
+                    "Synthetic Duffel test-mode fare — not a real bookable price."
+                    if is_sandbox
+                    else "Live round-trip fare quote. Verify baggage & rules before booking."
+                ),
+            )
+            item = {
+                "id": f"{slugify(dest_id)}-flight-duffel-{idx}"[:64],
+                "mode": "flight",
+                "label": f"{carrier} ({stops_label}){label_suffix}",
+                "operatorNote": (
+                    f"{orig_hub[0]} → {dest_hub[0]} · "
+                    f"{'Sandbox test offer' if is_sandbox else 'Live Duffel offer'} ({out_date})"
+                ),
+                "departure": _hhmm(seg0.get("departing_at"), "09:00"),
+                "arrival": _hhmm(seg_last.get("arriving_at"), "12:00"),
+                "duration": _iso_duration_label(slice0.get("duration")),
+                "_dur_min": _iso_duration_minutes(slice0.get("duration")),
+                "costPerPersonRoundTrip": per_person,
+                "oneWayCost": round(per_person / 2),
+                "confidence": "estimated" if is_sandbox else "verified",
+                "available": True,
+                "carrier": carrier[:80],
+                "stops": stops,
+                "pros": (
+                    "Duffel sandbox fare for testing only — check Google Flights for real prices."
+                    if is_sandbox
+                    else f"Live round-trip fare from {self.label}. Verify baggage & terms."
+                ),
+                "routePoints": [origin_coords, dest_coords],
+                "originHub": orig_hub[1],
+                "destinationHub": dest_hub[1],
+                "source": source_label,
+                "retrievedAt": retrieved_at,
+                "bookingUrl": fallback_url,
+                "provenance": prov,
+            }
+            if service_num:
+                item["serviceNumber"] = service_num[:40]
+            parsed_offers.append(item)
+        selected = _pick_top_flight_offers(parsed_offers, limit=3)
+        if not selected:
+            return None
         return {
-            "options": [
-                {
-                    "id": f"{slugify(dest_id)}-flight-duffel",
-                    "mode": "flight",
-                    "label": f"{carrier} Round-Trip",
-                    "operatorNote": f"{orig_hub[0]} → {dest_hub[0]} · Live Duffel offer ({out_date})",
-                    "departure": _hhmm(seg0.get("departing_at"), "09:00"),
-                    "arrival": _hhmm(seg_last.get("arriving_at"), "12:00"),
-                    "duration": _iso_duration_label(slice0.get("duration")),
-                    "costPerPersonRoundTrip": per_person,
-                    "oneWayCost": round(per_person / 2),
-                    "confidence": "verified",
-                    "pros": f"Live round-trip fare from {self.label}. Verify baggage & terms.",
-                    "routePoints": [origin_coords, dest_coords],
-                    "originHub": orig_hub[1],
-                    "destinationHub": dest_hub[1],
-                    "source": self.label,
-                    "retrievedAt": now_iso(),
-                    "bookingUrl": _google_flights_url(orig_hub[0], dest_hub[0], out_date, ret_date),
-                }
-            ],
-            "source": self.label,
-            "confidence": "verified",
+            "options": selected,
+            "source": selected[0]["source"],
+            "confidence": "estimated" if is_sandbox else "verified",
+            "isSandbox": is_sandbox,
+            "pricingStatus": "sandbox" if is_sandbox else "live",
+            "provenance": selected[0]["provenance"],
         }
 
 
 class SerpApiFlightsProvider(ServiceProvider):
-    """Live Google Flights pricing via SerpApi."""
+    """Live Google Flights pricing via SerpApi (returns up to 3 distinct offers in INR)."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -220,41 +436,69 @@ class SerpApiFlightsProvider(ServiceProvider):
             ttl=900,
         )
         candidates = (data.get("best_flights") or []) + (data.get("other_flights") or [])
-        priced = [f for f in candidates if isinstance(f.get("price"), (int, float))]
+        priced = [
+            f for f in candidates if isinstance(f.get("price"), (int, float)) and f["price"] > 0
+        ]
         if not priced:
             return None
-        best = min(priced, key=lambda f: float(f["price"]))
-        legs = best.get("flights") or [{}]
-        first_leg, last_leg = legs[0], legs[-1]
-        airline = str(first_leg.get("airline") or "Airline")
-        per_person = int(round(float(best["price"])))
-        stops_label = "Non-stop" if len(legs) == 1 else f"{len(legs) - 1} stop(s)"
+        meta_url = safe_booking_url((data.get("search_metadata") or {}).get("google_flights_url"))
+        booking_url = meta_url or _google_flights_url(orig_hub[0], dest_hub[0], out_date, ret_date)
+        retrieved_at = now_iso()
+        parsed_offers: list[dict] = []
+        for idx, flight in enumerate(sorted(priced, key=lambda f: float(f["price"]))[:12]):
+            legs = flight.get("flights") or [{}]
+            first_leg, last_leg = legs[0], legs[-1]
+            airline = str(first_leg.get("airline") or "Airline").strip()
+            flight_no = str(first_leg.get("flight_number") or "").strip() or None
+            per_person = int(round(float(flight["price"])))
+            stops = max(0, len(legs) - 1)
+            stops_label = "Non-stop" if stops == 0 else f"{stops} stop{'s' if stops > 1 else ''}"
+            prov = make_provenance(
+                status="live",
+                provider="SerpApi",
+                source=self.label,
+                is_sandbox=False,
+                retrieved_at=retrieved_at,
+                currency_original="INR",
+                price_original=per_person,
+                fx_rate=1.0,
+                disclaimer="Live round-trip fare via Google Flights. Reconfirm before purchase.",
+            )
+            item = {
+                "id": f"{slugify(dest_id)}-flight-serpapi-{idx}"[:64],
+                "mode": "flight",
+                "label": f"{airline} ({stops_label})",
+                "operatorNote": f"{orig_hub[0]} → {dest_hub[0]} · Google Flights live ({out_date})",
+                "departure": _hhmm((first_leg.get("departure_airport") or {}).get("time"), "09:00"),
+                "arrival": _hhmm((last_leg.get("arrival_airport") or {}).get("time"), "12:00"),
+                "duration": _iso_duration_label(flight.get("total_duration")),
+                "_dur_min": _iso_duration_minutes(flight.get("total_duration")),
+                "costPerPersonRoundTrip": per_person,
+                "oneWayCost": round(per_person / 2),
+                "confidence": "verified",
+                "available": True,
+                "carrier": airline[:80],
+                "stops": stops,
+                "pros": "Live round-trip quote via Google Flights. Reconfirm before purchase.",
+                "routePoints": [origin_coords, dest_coords],
+                "originHub": orig_hub[1],
+                "destinationHub": dest_hub[1],
+                "source": self.label,
+                "retrievedAt": retrieved_at,
+                "bookingUrl": booking_url,
+                "provenance": prov,
+            }
+            if flight_no:
+                item["serviceNumber"] = flight_no[:40]
+            parsed_offers.append(item)
+        selected = _pick_top_flight_offers(parsed_offers, limit=3)
         return {
-            "options": [
-                {
-                    "id": f"{slugify(dest_id)}-flight-serpapi",
-                    "mode": "flight",
-                    "label": f"{airline} ({stops_label})",
-                    "operatorNote": f"{orig_hub[0]} → {dest_hub[0]} · Google Flights live ({out_date})",
-                    "departure": _hhmm(
-                        (first_leg.get("departure_airport") or {}).get("time"), "09:00"
-                    ),
-                    "arrival": _hhmm((last_leg.get("arrival_airport") or {}).get("time"), "12:00"),
-                    "duration": _iso_duration_label(best.get("total_duration")),
-                    "costPerPersonRoundTrip": per_person,
-                    "oneWayCost": round(per_person / 2),
-                    "confidence": "verified",
-                    "pros": "Live round-trip quote via Google Flights. Reconfirm before purchase.",
-                    "routePoints": [origin_coords, dest_coords],
-                    "originHub": orig_hub[1],
-                    "destinationHub": dest_hub[1],
-                    "source": self.label,
-                    "retrievedAt": now_iso(),
-                    "bookingUrl": _google_flights_url(orig_hub[0], dest_hub[0], out_date, ret_date),
-                }
-            ],
+            "options": selected,
             "source": self.label,
             "confidence": "verified",
+            "isSandbox": False,
+            "pricingStatus": "live",
+            "provenance": selected[0]["provenance"],
         }
 
 
@@ -298,6 +542,14 @@ class EstimatedFlightsProvider(ServiceProvider):
         total_min = int(round(60 + km / 13.0))
         h, m = divmod(total_min, 60)
         arr_h = (8 + h) % 24
+        retrieved_at = now_iso()
+        prov = make_provenance(
+            status="estimate",
+            provider="Corridor est.",
+            source=self.label,
+            retrieved_at=retrieved_at,
+            disclaimer="Distance-based estimate. Configure SERPAPI_API_KEY or DUFFEL_API_KEY for live fares.",
+        )
         return {
             "options": [
                 {
@@ -311,27 +563,31 @@ class EstimatedFlightsProvider(ServiceProvider):
                     "costPerPersonRoundTrip": round_trip,
                     "oneWayCost": round(round_trip / 2),
                     "confidence": "estimated",
-                    "pros": "Fastest option. Configure DUFFEL_API_KEY or SERPAPI_API_KEY for live fares.",
+                    "available": True,
+                    "pros": "Fastest option. Configure SERPAPI_API_KEY or DUFFEL_API_KEY for live fares.",
                     "routePoints": [origin_coords, dest_coords],
                     "originHub": orig_hub[1] if orig_hub else f"{origin} Airport",
                     "destinationHub": dest_hub[1] if dest_hub else f"{dest_name} Airport",
                     "source": self.label,
-                    "retrievedAt": now_iso(),
+                    "retrievedAt": retrieved_at,
                     "bookingUrl": _google_flights_url(
                         orig_hub[0] if orig_hub else origin,
                         dest_hub[0] if dest_hub else dest_name,
                         out_date,
                         ret_date,
                     ),
+                    "provenance": prov,
                 }
             ],
             "source": self.label,
             "confidence": "estimated",
+            "pricingStatus": "estimate",
+            "provenance": prov,
         }
 
 
 class RapidApiIrctcProvider(ServiceProvider):
-    """Pluggable RapidAPI Indian Railway / IRCTC fare adapter."""
+    """Pluggable RapidAPI Indian Railway / IRCTC fare adapter with station-code lookup."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -358,9 +614,30 @@ class RapidApiIrctcProvider(ServiceProvider):
         **_,
     ) -> dict | None:
         out_date, _ = _dates(start_date, days)
+        from_code = resolve_station_code(origin) or origin
+        to_code = resolve_station_code(dest_name) or dest_name
+        raw_url = os.getenv("RAPIDAPI_IRCTC_URL", "").strip()
+        if "{" in raw_url and "}" in raw_url:
+            url = raw_url.format(
+                origin=quote_plus(origin),
+                destination=quote_plus(dest_name),
+                from_code=quote_plus(from_code),
+                to_code=quote_plus(to_code),
+                date=quote_plus(out_date),
+            )
+            params = None
+        else:
+            url = raw_url
+            params = {
+                "from": origin,
+                "to": dest_name,
+                "fromStationCode": from_code,
+                "toStationCode": to_code,
+                "date": out_date,
+            }
         data = await fetch_json(
-            os.getenv("RAPIDAPI_IRCTC_URL", "").strip(),
-            params={"from": origin, "to": dest_name, "date": out_date},
+            url,
+            params=params,
             headers={
                 "X-RapidAPI-Key": os.getenv("RAPIDAPI_IRCTC_KEY", "").strip(),
                 "X-RapidAPI-Host": os.getenv("RAPIDAPI_IRCTC_HOST", "").strip(),
@@ -371,40 +648,71 @@ class RapidApiIrctcProvider(ServiceProvider):
         trains = data.get("data") or data.get("trains") or []
         if not isinstance(trains, list) or not trains:
             return None
-        row = trains[0]
-        fare = row.get("fare") or row.get("price") or row.get("oneWayCost")
-        if not isinstance(fare, (int, float)) or fare <= 0:
+        retrieved_at = now_iso()
+        options = []
+        for idx, row in enumerate(trains[:3]):
+            fare = row.get("fare") or row.get("price") or row.get("oneWayCost")
+            if not isinstance(fare, (int, float)) or fare <= 0:
+                continue
+            one_way = int(round(float(fare)))
+            label = str(row.get("train_name") or row.get("name") or "Express Train")
+            number = str(row.get("train_number") or row.get("number") or "").strip()
+            prov = make_provenance(
+                status="live",
+                provider="RapidAPI IRCTC",
+                source=self.label,
+                retrieved_at=retrieved_at,
+                currency_original="INR",
+                price_original=one_way * 2,
+                fx_rate=1.0,
+                disclaimer="Live fare returned by configured railway feed. Confirm seat availability on IRCTC.",
+            )
+            entry = {
+                "id": f"{slugify(dest_id)}-train-live-{idx}"[:64],
+                "mode": "train",
+                "label": f"{label} ({number})" if number else label,
+                "operatorNote": f"{from_code} → {to_code} · Live railway feed ({out_date})",
+                "departure": _hhmm(str(row.get("from_std") or row.get("departure") or ""), "06:45"),
+                "arrival": _hhmm(str(row.get("to_sta") or row.get("arrival") or ""), "13:30"),
+                "duration": str(row.get("duration") or "—")[:40],
+                "costPerPersonRoundTrip": one_way * 2,
+                "oneWayCost": one_way,
+                "confidence": "verified",
+                "available": True,
+                "carrier": label[:80],
+                "pros": "Live fare returned by configured railway provider.",
+                "routePoints": [origin_coords, dest_coords],
+                "originHub": f"{origin} ({from_code})" if from_code != origin else f"{origin} Jn",
+                "destinationHub": (
+                    f"{dest_name} ({to_code})" if to_code != dest_name else f"{dest_name} Jn"
+                ),
+                "source": self.label,
+                "retrievedAt": retrieved_at,
+                "bookingUrl": "https://www.irctc.co.in/nget/train-search",
+                "provenance": prov,
+            }
+            if number:
+                entry["serviceNumber"] = number[:40]
+            options.append(entry)
+        if not options:
             return None
-        one_way = int(round(float(fare)))
-        label = str(row.get("train_name") or row.get("name") or "Express Train")
-        number = str(row.get("train_number") or row.get("number") or "").strip()
         return {
-            "options": [
-                {
-                    "id": f"{slugify(dest_id)}-train-live",
-                    "mode": "train",
-                    "label": f"{label} ({number})" if number else label,
-                    "operatorNote": f"{origin} → {dest_name} · Live railway feed",
-                    "departure": _hhmm(
-                        str(row.get("from_std") or row.get("departure") or ""), "06:45"
-                    ),
-                    "arrival": _hhmm(str(row.get("to_sta") or row.get("arrival") or ""), "13:30"),
-                    "duration": str(row.get("duration") or "—")[:40],
-                    "costPerPersonRoundTrip": one_way * 2,
-                    "oneWayCost": one_way,
-                    "confidence": "verified",
-                    "pros": "Live fare returned by configured railway provider.",
-                    "routePoints": [origin_coords, dest_coords],
-                    "originHub": f"{origin} Jn",
-                    "destinationHub": f"{dest_name} Jn",
-                    "source": self.label,
-                    "retrievedAt": now_iso(),
-                    "bookingUrl": "https://www.irctc.co.in/nget/train-search",
-                }
-            ],
+            "options": options,
             "source": self.label,
             "confidence": "verified",
+            "pricingStatus": "live",
+            "provenance": options[0]["provenance"],
         }
+
+
+def _india_rail_fares(road_km: float) -> list[tuple[str, str, int]]:
+    """Indicative Indian Railways slab fares (one-way per person): (class_label, suffix, fare_inr)."""
+    ac3 = _round50(450 + min(road_km, 400) * 1.65 + max(0.0, road_km - 400) * 1.15)
+    sleeper = _round50(180 + min(road_km, 400) * 0.65 + max(0.0, road_km - 400) * 0.48)
+    if road_km < 550:
+        chair = _round50(380 + road_km * 1.85)
+        return [("AC Chair Car Express", "cc", chair), ("3A AC Express", "3a", ac3)]
+    return [("3A AC Overnight Express", "3a", ac3), ("Sleeper Express (SL)", "sl", sleeper)]
 
 
 class EstimatedTrainsProvider(ServiceProvider):
@@ -428,44 +736,98 @@ class EstimatedTrainsProvider(ServiceProvider):
         dest_coords: dict,
         origin_country: str = "India",
         dest_country: str = "India",
+        origin_country_code: str | None = None,
+        dest_country_code: str | None = None,
+        road_km: float | None = None,
         **_,
     ) -> dict | None:
         km = haversine_km(
             origin_coords["lat"], origin_coords["lng"], dest_coords["lat"], dest_coords["lng"]
         )
-        if not _overland_allowed(origin_country, dest_country, km, 3200):
+        if not _overland_allowed(
+            origin_country,
+            dest_country,
+            km,
+            3500,
+            origin_country_code=origin_country_code,
+            dest_country_code=dest_country_code,
+        ):
             return None
-        road_km = km * 1.25
-        one_way = _round50(280 + road_km * (1.15 if origin_country == "India" else 3.2))
-        total_min = int(round(road_km / 60.0 * 60))
+        rail_km = float(road_km) * 0.98 if road_km and road_km > 20 else km * 1.25
+        oc = (origin_country_code or resolve_country_code(origin_country) or "").upper()
+        dc = (dest_country_code or resolve_country_code(dest_country) or "").upper()
+        is_india = oc == "IN" and dc == "IN"
+        total_min = int(round(rail_km / (64.0 if is_india else 95.0) * 60))
         h, m = divmod(max(60, total_min), 60)
         overnight = h >= 8
         dep = "21:30" if overnight else "06:45"
         arr_h = ((21 if overnight else 6) + h) % 24
-        return {
-            "options": [
+        orig_stn = resolve_station_code(origin) if is_india else None
+        dest_stn = resolve_station_code(dest_name) if is_india else None
+        retrieved_at = now_iso()
+        booking_url = _rail_booking_url(origin, dest_name, is_india)
+        disclaimer = (
+            "Slab-based corridor estimate. Official IRCTC API requires commercial partnership — check IRCTC for live fares."
+            if is_india
+            else "Distance-based rail corridor estimate. Check local rail operator or Rome2Rio for live fares."
+        )
+        prov = make_provenance(
+            status="estimate",
+            provider="Corridor est.",
+            source=self.label,
+            retrieved_at=retrieved_at,
+            disclaimer=disclaimer,
+        )
+        if is_india:
+            bands = _india_rail_fares(rail_km)
+        else:
+            per_km = {
+                "budget_asia": 1.6,
+                "india": 1.3,
+                "mid_tier": 3.4,
+                "high_cost": 6.8,
+            }[cost_tier(dc, dest_country)]
+            bands = [("Regional / Intercity Rail", "std", _round50(420 + rail_km * per_km))]
+        options = []
+        for label, suffix, one_way in bands:
+            options.append(
                 {
-                    "id": f"{slugify(dest_id)}-train-est",
+                    "id": f"{slugify(dest_id)}-train-est-{suffix}"[:64],
                     "mode": "train",
-                    "label": "Overnight Express Rail" if overnight else "Regional Express Train",
-                    "operatorNote": f"{origin} to {dest_name} · ~{round(road_km)} km rail corridor",
+                    "label": label,
+                    "operatorNote": (
+                        f"{origin} to {dest_name} · ~{round(rail_km)} km rail corridor"
+                        + (" (OSRM road ref)" if road_km else "")
+                    ),
                     "departure": dep,
                     "arrival": f"{arr_h:02d}:{m:02d}",
                     "duration": f"{h}h {m}m",
                     "costPerPersonRoundTrip": one_way * 2,
                     "oneWayCost": one_way,
                     "confidence": "estimated",
-                    "pros": "Comfortable & budget-friendly. Check IRCTC for live seats & fares.",
+                    "available": True,
+                    "pros": (
+                        "Check IRCTC or ConfirmTkt for live seat availability and exact fares."
+                        if is_india
+                        else "Check local rail operator or Rome2Rio for live timetables and fares."
+                    ),
                     "routePoints": [origin_coords, dest_coords],
-                    "originHub": f"{origin} Jn",
-                    "destinationHub": f"{dest_name} Station",
+                    "originHub": f"{origin} ({orig_stn})" if orig_stn else f"{origin} Station",
+                    "destinationHub": (
+                        f"{dest_name} ({dest_stn})" if dest_stn else f"{dest_name} Station"
+                    ),
                     "source": self.label,
-                    "retrievedAt": now_iso(),
-                    "bookingUrl": "https://www.irctc.co.in/nget/train-search",
+                    "retrievedAt": retrieved_at,
+                    "bookingUrl": booking_url,
+                    "provenance": prov,
                 }
-            ],
+            )
+        return {
+            "options": options,
             "source": self.label,
             "confidence": "estimated",
+            "pricingStatus": "estimate",
+            "provenance": prov,
         }
 
 
@@ -507,35 +869,56 @@ class BusPartnerApiProvider(ServiceProvider):
         buses = data.get("buses") or data.get("data") or []
         if not isinstance(buses, list) or not buses:
             return None
-        row = buses[0]
-        fare = row.get("fare") or row.get("price") or row.get("oneWayCost")
-        if not isinstance(fare, (int, float)) or fare <= 0:
-            return None
-        one_way = int(round(float(fare)))
-        return {
-            "options": [
+        retrieved_at = now_iso()
+        options = []
+        for idx, row in enumerate(buses[:3]):
+            fare = row.get("fare") or row.get("price") or row.get("oneWayCost")
+            if not isinstance(fare, (int, float)) or fare <= 0:
+                continue
+            one_way = int(round(float(fare)))
+            label = str(row.get("label") or row.get("operator") or "AC Volvo Coach")[:120]
+            prov = make_provenance(
+                status="live",
+                provider="Bus Partner API",
+                source=self.label,
+                retrieved_at=retrieved_at,
+                currency_original="INR",
+                price_original=one_way * 2,
+                fx_rate=1.0,
+                disclaimer="Live seat fare returned by configured bus partner feed.",
+            )
+            options.append(
                 {
-                    "id": f"{slugify(dest_id)}-bus-live",
+                    "id": f"{slugify(dest_id)}-bus-live-{idx}"[:64],
                     "mode": "bus",
-                    "label": str(row.get("label") or row.get("operator") or "AC Volvo Coach")[:120],
-                    "operatorNote": f"{origin} → {dest_name} · Live bus feed",
+                    "label": label,
+                    "operatorNote": f"{origin} → {dest_name} · Live bus feed ({out_date})",
                     "departure": _hhmm(str(row.get("departure") or ""), "22:00"),
                     "arrival": _hhmm(str(row.get("arrival") or ""), "06:00"),
                     "duration": str(row.get("duration") or "—")[:40],
                     "costPerPersonRoundTrip": one_way * 2,
                     "oneWayCost": one_way,
                     "confidence": "verified",
+                    "available": True,
+                    "carrier": label[:80],
                     "pros": "Live seat fare returned by configured bus partner API.",
                     "routePoints": [origin_coords, dest_coords],
                     "originHub": f"{origin} Bus Hub",
                     "destinationHub": f"{dest_name} Bus Stand",
                     "source": self.label,
-                    "retrievedAt": now_iso(),
-                    "bookingUrl": "https://www.redbus.in/",
+                    "retrievedAt": retrieved_at,
+                    "bookingUrl": _bus_booking_url(origin, dest_name, True),
+                    "provenance": prov,
                 }
-            ],
+            )
+        if not options:
+            return None
+        return {
+            "options": options,
             "source": self.label,
             "confidence": "verified",
+            "pricingStatus": "live",
+            "provenance": options[0]["provenance"],
         }
 
 
@@ -560,48 +943,100 @@ class EstimatedBusesProvider(ServiceProvider):
         dest_coords: dict,
         origin_country: str = "India",
         dest_country: str = "India",
+        origin_country_code: str | None = None,
+        dest_country_code: str | None = None,
+        road_km: float | None = None,
         **_,
     ) -> dict | None:
         km = haversine_km(
             origin_coords["lat"], origin_coords["lng"], dest_coords["lat"], dest_coords["lng"]
         )
-        if not _overland_allowed(origin_country, dest_country, km, 1400):
+        if not _overland_allowed(
+            origin_country,
+            dest_country,
+            km,
+            1400,
+            origin_country_code=origin_country_code,
+            dest_country_code=dest_country_code,
+        ):
             return None
-        road_km = km * 1.28
-        one_way = _round50(250 + road_km * 2.1)
-        total_min = int(round(road_km / 48.0 * 60))
+        actual_road_km = float(road_km) if road_km and road_km > 20 else km * 1.28
+        oc = (origin_country_code or resolve_country_code(origin_country) or "").upper()
+        dc = (dest_country_code or resolve_country_code(dest_country) or "").upper()
+        is_india = oc == "IN" and dc == "IN"
+        per_km = {
+            "india": 2.0,
+            "budget_asia": 1.7,
+            "mid_tier": 2.8,
+            "high_cost": 4.5,
+        }[cost_tier(dc, dest_country)]
+        total_min = int(round(actual_road_km / 48.0 * 60))
         h, m = divmod(max(60, total_min), 60)
         overnight = h >= 6
         dep = "22:00" if overnight else "07:00"
         arr_h = ((22 if overnight else 7) + h) % 24
+        retrieved_at = now_iso()
+        booking_url = _bus_booking_url(origin, dest_name, is_india)
+        prov = make_provenance(
+            status="estimate",
+            provider="Corridor est.",
+            source=self.label,
+            retrieved_at=retrieved_at,
+            disclaimer=(
+                "Distance-based bus estimate. redBus/AbhiBus require commercial partner access — check redBus for live fares."
+                if is_india
+                else "Distance-based coach estimate. Check local coach operators or Rome2Rio for live fares."
+            ),
+        )
+        bands = (
+            [
+                ("AC Seater Coach", "seater", _round50(220 + actual_road_km * (per_km * 0.8))),
+                (
+                    "Overnight AC Volvo Sleeper" if overnight else "Volvo Multi-Axle AC",
+                    "volvo",
+                    _round50(320 + actual_road_km * (per_km * 1.25)),
+                ),
+            ]
+            if is_india
+            else [("Intercity Coach", "coach", _round50(280 + actual_road_km * per_km))]
+        )
+        options = [
+            {
+                "id": f"{slugify(dest_id)}-bus-est-{suffix}"[:64],
+                "mode": "bus",
+                "label": label,
+                "operatorNote": (
+                    f"{origin} to {dest_name} · ~{round(actual_road_km)} km by road"
+                    + (" (OSRM)" if road_km else "")
+                ),
+                "departure": dep,
+                "arrival": f"{arr_h:02d}:{m:02d}",
+                "duration": f"{h}h {m}m",
+                "costPerPersonRoundTrip": one_way * 2,
+                "oneWayCost": one_way,
+                "confidence": "estimated",
+                "available": True,
+                "pros": (
+                    "Saves one stay night on 3+ day trips. Check redBus for live seats & fares."
+                    if overnight and is_india
+                    else "Direct road connection. Verify live fares before booking."
+                ),
+                "routePoints": [origin_coords, dest_coords],
+                "originHub": f"{origin} Bus Hub",
+                "destinationHub": f"{dest_name} Bus Stand",
+                "source": self.label,
+                "retrievedAt": retrieved_at,
+                "bookingUrl": booking_url,
+                "provenance": prov,
+            }
+            for label, suffix, one_way in bands
+        ]
         return {
-            "options": [
-                {
-                    "id": f"{slugify(dest_id)}-bus-est",
-                    "mode": "bus",
-                    "label": "Overnight AC Volvo Bus" if overnight else "Intercity AC Coach",
-                    "operatorNote": f"{origin} to {dest_name} · ~{round(road_km)} km by road",
-                    "departure": dep,
-                    "arrival": f"{arr_h:02d}:{m:02d}",
-                    "duration": f"{h}h {m}m",
-                    "costPerPersonRoundTrip": one_way * 2,
-                    "oneWayCost": one_way,
-                    "confidence": "estimated",
-                    "pros": (
-                        "Saves one stay night on 3+ day trips. Check redBus for live fares."
-                        if overnight
-                        else "Direct road connection. Check redBus for live fares."
-                    ),
-                    "routePoints": [origin_coords, dest_coords],
-                    "originHub": f"{origin} Bus Hub",
-                    "destinationHub": f"{dest_name} Bus Stand",
-                    "source": self.label,
-                    "retrievedAt": now_iso(),
-                    "bookingUrl": "https://www.redbus.in/",
-                }
-            ],
+            "options": options,
             "source": self.label,
             "confidence": "estimated",
+            "pricingStatus": "estimate",
+            "provenance": prov,
         }
 
 
@@ -626,46 +1061,78 @@ class EstimatedCabsProvider(ServiceProvider):
         dest_coords: dict,
         origin_country: str = "India",
         dest_country: str = "India",
+        origin_country_code: str | None = None,
+        dest_country_code: str | None = None,
+        road_km: float | None = None,
         travellers: int = 2,
         **_,
     ) -> dict | None:
         km = haversine_km(
             origin_coords["lat"], origin_coords["lng"], dest_coords["lat"], dest_coords["lng"]
         )
-        if not _overland_allowed(origin_country, dest_country, km, 550):
+        if not _overland_allowed(
+            origin_country,
+            dest_country,
+            km,
+            550,
+            origin_country_code=origin_country_code,
+            dest_country_code=dest_country_code,
+        ):
             return None
-        road_km = km * 1.28
-        car_round_trip = max(1800, road_km * 2 * 13.0)
+        actual_road_km = float(road_km) if road_km and road_km > 20 else km * 1.28
+        per_km = {
+            "india": 13.0,
+            "budget_asia": 18.0,
+            "mid_tier": 38.0,
+            "high_cost": 72.0,
+        }[cost_tier(dest_country_code, dest_country)]
+        car_round_trip = max(1800, actual_road_km * 2 * per_km)
         per_person = _round50(car_round_trip / max(1, min(4, travellers)))
-        total_min = int(round(road_km / 52.0 * 60))
+        total_min = int(round(actual_road_km / 52.0 * 60))
         h, m = divmod(max(45, total_min), 60)
+        retrieved_at = now_iso()
+        prov = make_provenance(
+            status="estimate",
+            provider="Corridor est.",
+            source=self.label,
+            retrieved_at=retrieved_at,
+            disclaimer="Indicative private-car rate split across travellers; excludes tolls/parking.",
+        )
         return {
             "options": [
                 {
                     "id": f"{slugify(dest_id)}-cab-est",
                     "mode": "cab",
                     "label": "Private Hatchback / Sedan",
-                    "operatorNote": f"Door-to-door ~{round(road_km)} km (split across up to 4)",
+                    "operatorNote": (
+                        f"Door-to-door ~{round(actual_road_km)} km"
+                        + (" (OSRM)" if road_km else "")
+                        + " · split up to 4"
+                    ),
                     "departure": "06:30",
                     "arrival": f"{(6 + h) % 24:02d}:{m:02d}",
                     "duration": f"{h}h {m}m",
                     "costPerPersonRoundTrip": per_person,
                     "oneWayCost": round(per_person / 2),
                     "confidence": "estimated",
+                    "available": True,
                     "pros": "Flexible stops and door-to-door pickup.",
                     "routePoints": [origin_coords, dest_coords],
                     "originHub": f"Central {origin}",
                     "destinationHub": dest_name,
                     "source": self.label,
-                    "retrievedAt": now_iso(),
+                    "retrievedAt": retrieved_at,
                     "bookingUrl": (
                         "https://www.google.com/maps/dir/"
                         f"{quote_plus(origin)}/{quote_plus(dest_name)}"
                     ),
+                    "provenance": prov,
                 }
             ],
             "source": self.label,
             "confidence": "estimated",
+            "pricingStatus": "estimate",
+            "provenance": prov,
         }
 
 
@@ -707,7 +1174,9 @@ class SerpApiHotelsProvider(ServiceProvider):
         default_image: str = DEFAULT_IMAGE,
         **_,
     ) -> dict | None:
-        check_in, check_out = _dates(start_date, max(1, days - 1))
+        nights = max(1, days - 1)
+        check_in, check_out = _dates(start_date, nights)
+        pax = max(1, min(9, travellers))
         data = await fetch_json(
             "https://serpapi.com/search.json",
             params={
@@ -716,7 +1185,7 @@ class SerpApiHotelsProvider(ServiceProvider):
                 "q": f"{dest_name} hotels",
                 "check_in_date": check_in,
                 "check_out_date": check_out,
-                "adults": max(1, min(9, travellers)),
+                "adults": pax,
                 "currency": "INR",
                 "hl": "en",
             },
@@ -724,13 +1193,19 @@ class SerpApiHotelsProvider(ServiceProvider):
             ttl=1800,
         )
         props = data.get("properties") or []
+        meta_url = safe_booking_url((data.get("search_metadata") or {}).get("google_hotels_url"))
+        retrieved_at = now_iso()
         hotels = []
-        rooms = max(1, (max(1, travellers) + 1) // 2)
+        rooms = max(1, (pax + 1) // 2)
         for idx, prop in enumerate(props):
             rate = (prop.get("rate_per_night") or {}).get("extracted_lowest")
             if not isinstance(rate, (int, float)) or rate <= 0:
+                total_ext = (prop.get("total_rate") or {}).get("extracted_lowest")
+                if isinstance(total_ext, (int, float)) and total_ext > 0:
+                    rate = float(total_ext) / nights
+            if not isinstance(rate, (int, float)) or rate <= 0:
                 continue
-            per_person_night = max(250, int(round((float(rate) * rooms) / max(1, travellers))))
+            per_person_night = max(250, int(round((float(rate) * rooms) / pax)))
             gps = prop.get("gps_coordinates") or {}
             coords = {
                 "lat": float(gps.get("latitude", dest_coords["lat"])),
@@ -741,38 +1216,69 @@ class SerpApiHotelsProvider(ServiceProvider):
                 safe_image_url((imgs[0] or {}).get("thumbnail")) if imgs else None
             ) or default_image
             rating = prop.get("overall_rating")
+            reviews = prop.get("reviews")
+            room_type = str(prop.get("type") or "").strip()[:60] or None
             summary = f"Live nightly rate on Google Hotels ({check_in})."
             if rating:
                 summary = f"Rated {rating}/5 · {summary}"
-            hotels.append(
-                {
-                    "id": f"{slugify(dest_id)}-hotel-{idx}",
-                    "style": "guesthouse",
-                    "name": str(prop.get("name") or f"{dest_name} Stay")[:120],
-                    "area": str(prop.get("neighborhood") or dest_name)[:100],
-                    "summary": summary[:360],
-                    "costPerPersonPerNight": per_person_night,
-                    "confidence": "verified",
-                    "coords": coords,
-                    "image": img_url,
-                    "amenities": [str(a)[:40] for a in (prop.get("amenities") or [])[:5]],
-                    "comfort": "Balanced",
-                    "source": self.label,
-                    "retrievedAt": now_iso(),
-                    "bookingUrl": _booking_url(
-                        str(prop.get("name") or dest_name), check_in, check_out, travellers
-                    ),
-                }
+            prop_name = str(prop.get("name") or f"{dest_name} Stay")[:120]
+            booking_url = (
+                safe_booking_url(prop.get("link"))
+                or meta_url
+                or _booking_url(prop_name, check_in, check_out, pax)
             )
+            prov = make_provenance(
+                status="live",
+                provider="SerpApi",
+                source=self.label,
+                is_sandbox=False,
+                retrieved_at=retrieved_at,
+                currency_original="INR",
+                price_original=per_person_night,
+                fx_rate=1.0,
+                disclaimer="Live nightly rate from Google Hotels; taxes/fees may apply at checkout.",
+            )
+            entry = {
+                "id": f"{slugify(dest_id)}-hotel-{idx}"[:64],
+                "style": "guesthouse",
+                "name": prop_name,
+                "area": str(prop.get("neighborhood") or dest_name)[:100],
+                "summary": summary[:360],
+                "costPerPersonPerNight": per_person_night,
+                "confidence": "verified",
+                "coords": coords,
+                "image": img_url,
+                "amenities": [str(a)[:40] for a in (prop.get("amenities") or [])[:5]],
+                "comfort": "Balanced",
+                "source": self.label,
+                "retrievedAt": retrieved_at,
+                "bookingUrl": booking_url,
+                "provenance": prov,
+            }
+            if isinstance(rating, (int, float)):
+                entry["rating"] = round(float(rating), 1)
+            if isinstance(reviews, int) and reviews >= 0:
+                entry["reviewCount"] = reviews
+            if room_type:
+                entry["roomType"] = room_type
+            hotels.append(entry)
             if len(hotels) >= 6:
                 break
         if not hotels:
             return None
-        return {"hotels": _assign_styles(hotels), "source": self.label, "confidence": "verified"}
+        styled = _assign_styles(hotels)
+        return {
+            "hotels": styled,
+            "source": self.label,
+            "confidence": "verified",
+            "isSandbox": False,
+            "pricingStatus": "live",
+            "provenance": styled[0]["provenance"],
+        }
 
 
 class LiteApiHotelsProvider(ServiceProvider):
-    """Live hotel rates via LiteAPI v3.0 (Nuitée Connect)."""
+    """Live or sandbox hotel rates via LiteAPI v3.0 (Nuitée Connect)."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -793,35 +1299,44 @@ class LiteApiHotelsProvider(ServiceProvider):
         dest_name: str,
         dest_coords: dict,
         dest_country: str = "India",
+        dest_country_code: str | None = None,
         start_date: str | None = None,
         days: int = 3,
         travellers: int = 2,
         default_image: str = DEFAULT_IMAGE,
         **_,
     ) -> dict | None:
-        check_in, check_out = _dates(start_date, max(1, days - 1))
+        nights = max(1, days - 1)
+        check_in, check_out = _dates(start_date, nights)
+        pax = max(1, min(6, travellers))
+        token = os.getenv("LITEAPI_API_KEY", "").strip()
+        is_sandbox = is_liteapi_sandbox_key(token)
+        country_code = resolve_country_code(dest_country, dest_country_code)
+        body: dict[str, object] = {
+            "checkin": check_in,
+            "checkout": check_out,
+            "currency": "USD",
+            "guestNationality": "IN",
+            "cityName": dest_name,
+            "occupancies": [{"adults": pax}],
+            "timeout": 5,
+        }
+        if country_code:
+            body["countryCode"] = country_code
         data = await fetch_json(
             "https://api.liteapi.travel/v3.0/hotels/rates",
             method="POST",
             headers={
-                "X-API-Key": os.getenv("LITEAPI_API_KEY", "").strip(),
+                "X-API-Key": token,
                 "Content-Type": "application/json",
             },
-            json_body={
-                "checkin": check_in,
-                "checkout": check_out,
-                "currency": "USD",
-                "guestNationality": "IN",
-                "cityName": dest_name,
-                "countryCode": "IN" if dest_country == "India" else "",
-                "occupancies": [{"adults": max(1, min(6, travellers))}],
-                "timeout": 5,
-            },
+            json_body=body,
             http_timeout=self.timeout_s,
             ttl=1800,
         )
         rows = data.get("data") or []
-        nights = max(1, days - 1)
+        retrieved_at = now_iso()
+        source_label = "LiteAPI (Sandbox)" if is_sandbox else self.label
         hotels = []
         for idx, row in enumerate(rows[:6]):
             room_types = row.get("roomTypes") or []
@@ -829,36 +1344,76 @@ class LiteApiHotelsProvider(ServiceProvider):
                 continue
             offer = room_types[0].get("offerRetailRate") or {}
             amount = offer.get("amount")
-            currency = str(offer.get("currency") or "USD")
+            currency = str(offer.get("currency") or "USD").upper()
             if not isinstance(amount, (int, float)) or amount <= 0:
                 continue
-            total_inr = await fx_to_inr(float(amount), currency)
-            per_person_night = max(250, int(round(total_inr / (nights * max(1, travellers)))))
-            hotels.append(
-                {
-                    "id": f"{slugify(dest_id)}-lite-{idx}",
-                    "style": "guesthouse",
-                    "name": str(row.get("name") or f"{dest_name} Hotel")[:120],
-                    "area": dest_name,
-                    "summary": f"Live room rate via LiteAPI ({check_in} to {check_out}).",
-                    "costPerPersonPerNight": per_person_night,
-                    "confidence": "verified",
-                    "coords": dest_coords,
-                    "image": default_image,
-                    "amenities": ["Live rate", "Instant check"],
-                    "comfort": "Balanced",
-                    "source": self.label,
-                    "retrievedAt": now_iso(),
-                    "bookingUrl": _booking_url(dest_name, check_in, check_out, travellers),
-                }
+            converted = await convert_to_inr(float(amount), currency)
+            if converted is None:
+                continue  # Never fabricate FX rate for unknown currencies.
+            total_inr, fx_rate, _ = converted
+            per_person_night = max(250, int(round(total_inr / (nights * pax))))
+            hotel_name = str(row.get("name") or f"{dest_name} Hotel")[:120]
+            lat_val = row.get("latitude")
+            lng_val = row.get("longitude")
+            coords = (
+                {"lat": float(lat_val), "lng": float(lng_val)}
+                if isinstance(lat_val, (int, float)) and isinstance(lng_val, (int, float))
+                else dest_coords
             )
+            photo = safe_image_url(row.get("main_photo") or row.get("thumbnail")) or default_image
+            room_type = str(room_types[0].get("name") or "").strip()[:60] or None
+            prov = make_provenance(
+                status="sandbox" if is_sandbox else "live",
+                provider="LiteAPI (Sandbox)" if is_sandbox else "LiteAPI",
+                source=source_label,
+                is_sandbox=is_sandbox,
+                retrieved_at=retrieved_at,
+                currency_original=currency,
+                price_original=float(amount) / (nights * pax),
+                fx_rate=fx_rate,
+                disclaimer=(
+                    "Synthetic LiteAPI sandbox rate — not a real bookable hotel price."
+                    if is_sandbox
+                    else "Live room rate via LiteAPI. Reconfirm taxes & cancellation policy."
+                ),
+            )
+            entry = {
+                "id": f"{slugify(dest_id)}-lite-{idx}"[:64],
+                "style": "guesthouse",
+                "name": hotel_name,
+                "area": str(row.get("address") or dest_name)[:100],
+                "summary": (
+                    f"{'Sandbox rate' if is_sandbox else 'Live room rate'} via LiteAPI ({check_in} to {check_out})."
+                ),
+                "costPerPersonPerNight": per_person_night,
+                "confidence": "estimated" if is_sandbox else "verified",
+                "coords": coords,
+                "image": photo,
+                "amenities": ["Sandbox rate" if is_sandbox else "Live rate", "Instant check"],
+                "comfort": "Balanced",
+                "source": source_label,
+                "retrievedAt": retrieved_at,
+                "bookingUrl": _booking_url(hotel_name, check_in, check_out, pax),
+                "provenance": prov,
+            }
+            if room_type:
+                entry["roomType"] = room_type
+            hotels.append(entry)
         if not hotels:
             return None
-        return {"hotels": _assign_styles(hotels), "source": self.label, "confidence": "verified"}
+        styled = _assign_styles(hotels)
+        return {
+            "hotels": styled,
+            "source": source_label,
+            "confidence": "estimated" if is_sandbox else "verified",
+            "isSandbox": is_sandbox,
+            "pricingStatus": "sandbox" if is_sandbox else "live",
+            "provenance": styled[0]["provenance"],
+        }
 
 
 class OverpassHotelsProvider(ServiceProvider):
-    """Zero-key real named accommodations from OpenStreetMap Overpass (indicative rates)."""
+    """Zero-key real named accommodations from OSM Overpass (`nwr` + mirror) with regional rate est."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -878,6 +1433,7 @@ class OverpassHotelsProvider(ServiceProvider):
         dest_name: str,
         dest_coords: dict,
         dest_country: str = "India",
+        dest_country_code: str | None = None,
         start_date: str | None = None,
         days: int = 3,
         travellers: int = 2,
@@ -888,26 +1444,44 @@ class OverpassHotelsProvider(ServiceProvider):
         lat, lng = dest_coords["lat"], dest_coords["lng"]
         query = (
             f"[out:json][timeout:6];"
-            f'node["tourism"~"hotel|hostel|guest_house|camp_site"](around:6000,{lat},{lng});'
-            f"out 12;"
+            f'nwr["tourism"~"hotel|hostel|guest_house|camp_site"](around:7000,{lat},{lng});'
+            f"out center 20;"
         )
-        data = await fetch_json(
-            "https://overpass-api.de/api/interpreter",
-            params={"data": query},
-            http_timeout=self.timeout_s,
-            ttl=86400,
+        data = None
+        last_exc: Exception | None = None
+        for endpoint in OVERPASS_ENDPOINTS:
+            try:
+                data = await fetch_json(
+                    endpoint,
+                    params={"data": query},
+                    http_timeout=self.timeout_s,
+                    ttl=86400,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+        if not data:
+            if last_exc:
+                raise last_exc
+            return None
+
+        base_rates = country_stay_rates(dest_country_code, dest_country)
+        retrieved_at = now_iso()
+        prov = make_provenance(
+            status="open",
+            provider="OSM Overpass",
+            source="OpenStreetMap Stays (real venue · est. rate)",
+            retrieved_at=retrieved_at,
+            disclaimer="Real property on OpenStreetMap; nightly rate is a regional estimate — verify live prices on Booking.com.",
         )
-        is_india = dest_country.lower() == "india"
-        base_rates = {
-            "hostel": 750 if is_india else 2800,
-            "guesthouse": 1600 if is_india else 5200,
-            "camp": 2200 if is_india else 6800,
-        }
         chosen: dict[str, dict] = {}
         for el in data.get("elements") or []:
             tags = el.get("tags") or {}
             title = str(tags.get("name:en") or tags.get("name") or "").strip()
-            if not title:
+            center = el.get("center") or {}
+            elat = el.get("lat", center.get("lat"))
+            elng = el.get("lon", center.get("lon"))
+            if not title or elat is None or elng is None:
                 continue
             raw_kind = str(tags.get("tourism") or "hotel")
             style = (
@@ -918,12 +1492,13 @@ class OverpassHotelsProvider(ServiceProvider):
                 else "guesthouse"
             )
             if style in chosen:
-                # Re-slot extras into missing styles so user gets up to 3 comparisons.
                 alt = next((s for s in ("hostel", "guesthouse", "camp") if s not in chosen), None)
                 if not alt:
                     continue
                 style = alt
-            chosen[style] = {
+            website = safe_booking_url(tags.get("website") or tags.get("contact:website"))
+            stars_raw = str(tags.get("stars") or "").strip()
+            entry = {
                 "id": f"{slugify(dest_id)}-stay-{style}-{el.get('id', len(chosen))}"[:64],
                 "style": style,
                 "name": title[:120],
@@ -931,26 +1506,36 @@ class OverpassHotelsProvider(ServiceProvider):
                 "summary": "Real property mapped on OpenStreetMap. Check Booking.com for live rates.",
                 "costPerPersonPerNight": base_rates[style],
                 "confidence": "estimated",
-                "coords": {"lat": float(el["lat"]), "lng": float(el["lon"])},
+                "coords": {"lat": float(elat), "lng": float(elng)},
                 "image": default_image,
                 "amenities": [
                     raw_kind.replace("_", " ").title(),
-                    "Indicative est.",
+                    "Indicative rate",
                 ],
-                "comfort": "Budget"
-                if style == "hostel"
-                else "Quiet"
-                if style == "camp"
-                else "Balanced",
+                "comfort": (
+                    "Budget" if style == "hostel" else "Quiet" if style == "camp" else "Balanced"
+                ),
                 "source": self.label,
-                "retrievedAt": now_iso(),
-                "bookingUrl": _booking_url(title, check_in, check_out, travellers),
+                "retrievedAt": retrieved_at,
+                "bookingUrl": website or _booking_url(title, check_in, check_out, travellers),
+                "provenance": prov,
             }
+            if stars_raw.replace(".", "", 1).isdigit():
+                val = float(stars_raw)
+                if 1.0 <= val <= 5.0:
+                    entry["rating"] = val
+            chosen[style] = entry
             if len(chosen) >= 3:
                 break
         if not chosen:
             return None
-        return {"hotels": list(chosen.values()), "source": self.label, "confidence": "estimated"}
+        return {
+            "hotels": list(chosen.values()),
+            "source": self.label,
+            "confidence": "estimated",
+            "pricingStatus": "open",
+            "provenance": prov,
+        }
 
 
 class EstimatedHotelsProvider(ServiceProvider):
@@ -973,6 +1558,7 @@ class EstimatedHotelsProvider(ServiceProvider):
         dest_name: str,
         dest_coords: dict,
         dest_country: str = "India",
+        dest_country_code: str | None = None,
         start_date: str | None = None,
         days: int = 3,
         travellers: int = 2,
@@ -980,13 +1566,21 @@ class EstimatedHotelsProvider(ServiceProvider):
         **_,
     ) -> dict:
         check_in, check_out = _dates(start_date, max(1, days - 1))
-        is_india = dest_country.lower() == "india"
+        rates = country_stay_rates(dest_country_code, dest_country)
         tiers = [
-            ("hostel", f"{dest_name} Social Hostel", 700 if is_india else 2600, "Budget"),
-            ("guesthouse", f"{dest_name} Central Stay", 1500 if is_india else 4900, "Balanced"),
-            ("camp", f"{dest_name} Quiet Retreat", 2200 if is_india else 6500, "Quiet"),
+            ("hostel", f"{dest_name} Social Hostel", rates["hostel"], "Budget"),
+            ("guesthouse", f"{dest_name} Central Stay", rates["guesthouse"], "Balanced"),
+            ("camp", f"{dest_name} Quiet Retreat", rates["camp"], "Quiet"),
         ]
         url = _booking_url(dest_name, check_in, check_out, travellers)
+        retrieved_at = now_iso()
+        prov = make_provenance(
+            status="estimate",
+            provider="Regional est.",
+            source=self.label,
+            retrieved_at=retrieved_at,
+            disclaimer="Indicative regional nightly estimate. Set SERPAPI_API_KEY or LITEAPI_API_KEY for live rates.",
+        )
         hotels = [
             {
                 "id": f"{slugify(dest_id)}-stay-{style}",
@@ -1004,9 +1598,16 @@ class EstimatedHotelsProvider(ServiceProvider):
                 "amenities": ["Indicative est.", comfort],
                 "comfort": comfort,
                 "source": self.label,
-                "retrievedAt": now_iso(),
+                "retrievedAt": retrieved_at,
                 "bookingUrl": url,
+                "provenance": prov,
             }
             for idx, (style, name, rate, comfort) in enumerate(tiers)
         ]
-        return {"hotels": hotels, "source": self.label, "confidence": "estimated"}
+        return {
+            "hotels": hotels,
+            "source": self.label,
+            "confidence": "estimated",
+            "pricingStatus": "estimate",
+            "provenance": prov,
+        }

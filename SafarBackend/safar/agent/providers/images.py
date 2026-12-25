@@ -3,7 +3,7 @@
 import os
 from urllib.parse import quote
 
-from .base import ServiceProvider, fetch_json
+from .base import ServiceProvider, fetch_json, make_provenance
 from .geo import DEFAULT_IMAGE, safe_image_url
 
 
@@ -33,14 +33,28 @@ class UnsplashImageProvider(ServiceProvider):
             http_timeout=self.timeout_s,
             ttl=21600,
         )
-        urls = [
-            url
-            for item in data.get("results", [])
-            if (url := safe_image_url((item.get("urls") or {}).get("regular")))
-        ]
+        urls: list[str] = []
+        credits: list[str] = []
+        for item in data.get("results", []):
+            url = safe_image_url((item.get("urls") or {}).get("regular"))
+            if not url:
+                continue
+            urls.append(url)
+            author = str((item.get("user") or {}).get("name") or "").strip()
+            if author and author not in credits:
+                credits.append(author)
         if not urls:
             return None
-        return {"images": urls[:count], "source": self.label, "confidence": "verified"}
+        attribution = (
+            f"Photos by {', '.join(credits[:3])} on Unsplash" if credits else "Photos via Unsplash"
+        )
+        return {
+            "images": urls[:count],
+            "source": self.label,
+            "attribution": attribution,
+            "confidence": "verified",
+            "provenance": make_provenance(status="open", provider="Unsplash", source=attribution),
+        }
 
 
 class PexelsImageProvider(ServiceProvider):
@@ -65,14 +79,28 @@ class PexelsImageProvider(ServiceProvider):
             http_timeout=self.timeout_s,
             ttl=21600,
         )
-        urls = [
-            url
-            for item in data.get("photos", [])
-            if (url := safe_image_url((item.get("src") or {}).get("large")))
-        ]
+        urls: list[str] = []
+        credits: list[str] = []
+        for item in data.get("photos", []):
+            url = safe_image_url((item.get("src") or {}).get("large"))
+            if not url:
+                continue
+            urls.append(url)
+            author = str(item.get("photographer") or "").strip()
+            if author and author not in credits:
+                credits.append(author)
         if not urls:
             return None
-        return {"images": urls[:count], "source": self.label, "confidence": "verified"}
+        attribution = (
+            f"Photos by {', '.join(credits[:3])} on Pexels" if credits else "Photos via Pexels"
+        )
+        return {
+            "images": urls[:count],
+            "source": self.label,
+            "attribution": attribution,
+            "confidence": "verified",
+            "provenance": make_provenance(status="open", provider="Pexels", source=attribution),
+        }
 
 
 class WikipediaSummaryProvider(ServiceProvider):
@@ -87,13 +115,37 @@ class WikipediaSummaryProvider(ServiceProvider):
             timeout_s=5.0,
         )
 
-    async def query(self, *, place: str, **_) -> dict | None:
-        title = quote(place.strip().replace(" ", "_"))
-        data = await fetch_json(
-            f"https://en.wikipedia.org/api/rest_v1/page/summary/{title}",
-            http_timeout=self.timeout_s,
-            ttl=86400,
-        )
+    async def _fetch_summary(self, title: str) -> dict | None:
+        encoded = quote(title.strip().replace(" ", "_"))
+        try:
+            data = await fetch_json(
+                f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}",
+                http_timeout=self.timeout_s,
+                ttl=86400,
+            )
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    async def query(self, *, place: str, region: str = "", country: str = "", **_) -> dict | None:
+        candidates = [place]
+        if region and region.lower() != place.lower():
+            candidates.append(f"{place}, {region}")
+        if country and country.lower() not in (place.lower(), region.lower()):
+            candidates.append(f"{place}, {country}")
+
+        data = None
+        for candidate in candidates:
+            attempt = await self._fetch_summary(candidate)
+            if not attempt:
+                continue
+            if attempt.get("type") == "disambiguation":
+                continue
+            data = attempt
+            break
+        if not data:
+            return None
+
         urls = []
         for field in ("originalimage", "thumbnail"):
             url = safe_image_url((data.get(field) or {}).get("source"))
@@ -104,9 +156,15 @@ class WikipediaSummaryProvider(ServiceProvider):
             return None
         return {
             "images": urls,
-            "summary": summary[:320],
+            "summary": summary[:400],
             "source": self.label,
+            "attribution": "Wikipedia / Wikimedia (CC BY-SA)" if urls else "Wikipedia summary",
             "confidence": "verified" if urls else "estimated",
+            "provenance": make_provenance(
+                status="open",
+                provider="Wikipedia",
+                source=self.label,
+            ),
         }
 
 
@@ -130,7 +188,7 @@ class WikimediaCommonsImageProvider(ServiceProvider):
                 "generator": "geosearch",
                 "ggscoord": f"{lat}|{lng}",
                 "ggsradius": 8000,
-                "ggslimit": min(12, count * 2),
+                "ggslimit": min(14, count * 3),
                 "ggsnamespace": 6,
                 "prop": "imageinfo",
                 "iiprop": "url|size|mime",
@@ -157,7 +215,17 @@ class WikimediaCommonsImageProvider(ServiceProvider):
                 break
         if not urls:
             return None
-        return {"images": urls, "source": self.label, "confidence": "verified"}
+        return {
+            "images": urls,
+            "source": self.label,
+            "attribution": "Wikimedia Commons contributors",
+            "confidence": "verified",
+            "provenance": make_provenance(
+                status="open",
+                provider="Wikimedia Commons",
+                source=self.label,
+            ),
+        }
 
 
 class FallbackImageProvider(ServiceProvider):
@@ -172,4 +240,15 @@ class FallbackImageProvider(ServiceProvider):
         )
 
     async def query(self, **_) -> dict:
-        return {"images": [DEFAULT_IMAGE], "source": self.label, "confidence": "sample"}
+        return {
+            "images": [DEFAULT_IMAGE],
+            "source": self.label,
+            "attribution": "Safar fallback artwork",
+            "confidence": "sample",
+            "provenance": make_provenance(
+                status="estimate",
+                provider="Safar fallback",
+                source=self.label,
+                disclaimer="No live photo returned; showing default artwork.",
+            ),
+        }

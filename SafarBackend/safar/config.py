@@ -1,4 +1,4 @@
-"""Runtime configuration and Sarvam model IDs loaded from SafarBackend/.env."""
+"""Runtime configuration, Sarvam model IDs, and service-key readiness flags."""
 
 import os
 from pathlib import Path
@@ -29,11 +29,17 @@ DEFAULTS = {
     "SARVAM_TTS_SPEAKER": "simran_en_customer",
     "SARVAM_STT_LANGUAGE": "unknown",
     "SARVAM_STT_MODE": "codemix",
+    # Token Factory multimodal model for inspiration photo analysis.
+    "SARVAM_VISION_MODEL": "gemma4",
 }
 
 
 def setting(name: str) -> str:
     return os.getenv(name, "").strip() or DEFAULTS[name]
+
+
+def _has_env(name: str) -> bool:
+    return bool(os.getenv(name, "").strip())
 
 
 def sarvam_enabled() -> bool:
@@ -42,7 +48,42 @@ def sarvam_enabled() -> bool:
 
 def sarvam_ready() -> bool:
     """Sarvam is active only when explicitly enabled and a key is present."""
-    return sarvam_enabled() and bool(os.getenv("SARVAM_API_KEY", "").strip())
+    return sarvam_enabled() and _has_env("SARVAM_API_KEY")
+
+
+def live_research_enabled() -> bool:
+    return os.getenv("SAFAR_LIVE_RESEARCH", "true").strip().lower() in ("1", "true", "yes")
+
+
+def is_duffel_sandbox() -> bool:
+    key = os.getenv("DUFFEL_API_KEY", "").strip().lower()
+    return key.startswith("duffel_test_")
+
+
+def is_liteapi_sandbox() -> bool:
+    if os.getenv("LITEAPI_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    key = os.getenv("LITEAPI_API_KEY", "").strip().lower()
+    return key.startswith("sand_")
+
+
+def service_config_status() -> dict[str, bool]:
+    """Boolean-only configuration flags for travel services (never exposes secret values)."""
+    return {
+        "liveResearch": live_research_enabled(),
+        "sarvam": sarvam_ready(),
+        "duffel": _has_env("DUFFEL_API_KEY"),
+        "duffelSandbox": _has_env("DUFFEL_API_KEY") and is_duffel_sandbox(),
+        "serpapi": _has_env("SERPAPI_API_KEY"),
+        "liteapi": _has_env("LITEAPI_API_KEY"),
+        "liteapiSandbox": _has_env("LITEAPI_API_KEY") and is_liteapi_sandbox(),
+        "unsplash": _has_env("UNSPLASH_ACCESS_KEY"),
+        "pexels": _has_env("PEXELS_API_KEY"),
+        "irctcApi": all(
+            _has_env(k) for k in ("RAPIDAPI_IRCTC_KEY", "RAPIDAPI_IRCTC_HOST", "RAPIDAPI_IRCTC_URL")
+        ),
+        "busApi": _has_env("BUS_API_URL") and _has_env("BUS_API_KEY"),
+    }
 
 
 def stt_model() -> str:
@@ -67,6 +108,10 @@ def stt_language() -> str:
 
 def stt_mode() -> str:
     return setting("SARVAM_STT_MODE")
+
+
+def vision_model() -> str:
+    return setting("SARVAM_VISION_MODEL")
 
 
 def sarvam_models() -> dict[str, str]:
