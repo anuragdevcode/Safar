@@ -16,16 +16,28 @@ export interface AuthStatus {
   user: AuthUser | null;
 }
 
-export async function fetchAuthStatus(): Promise<AuthStatus> {
-  const res = await fetch(`${configuredBase}/api/auth/me`, {
-    method: 'GET',
-    credentials: 'include',
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) {
-    throw new Error('Could not verify session status.');
+export async function fetchAuthStatus(timeoutMs = 45000): Promise<AuthStatus> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${configuredBase}/api/auth/me`, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error('Could not verify session status.');
+    }
+    return (await res.json()) as AuthStatus;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Safar took too long to wake up. Please retry.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
   }
-  return (await res.json()) as AuthStatus;
 }
 
 export async function loginWithPassword(

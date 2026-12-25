@@ -1,13 +1,17 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   BookmarkCheck,
   CalendarPlus,
   Check,
   Copy,
+  Globe,
+  Loader2,
   Printer,
   Plus,
+  Square,
   ArrowLeft,
+  Volume2,
 } from 'lucide-react';
 import type {
   BudgetBreakdown,
@@ -17,8 +21,14 @@ import type {
   TransportOption,
   TripState,
 } from '../types/trip';
+import { SUPPORTED_LANGUAGES, type LanguageCode } from '../constants/languages';
 import { formatINR } from '../services/budget';
 import { downloadCalendarIcs, formatShareSummary } from '../services/export';
+import {
+  fetchJournalRecapAudio,
+  translateJournalPlan,
+  type JournalTranslateResponse,
+} from '../services/sarvam';
 import { SafarLogo } from './SafarLogo';
 
 interface JournalDocumentProps {
@@ -105,6 +115,29 @@ export function JournalDocument({
   const [newItem, setNewItem] = useState('');
   const [copied, setCopied] = useState(false);
 
+  const [selectedLang, setSelectedLang] = useState<LanguageCode>('en-IN');
+  const [showTranslated, setShowTranslated] = useState(false);
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const [translationCache, setTranslationCache] = useState<
+    Partial<Record<LanguageCode, JournalTranslateResponse>>
+  >({});
+
+  const [recapState, setRecapState] = useState<'idle' | 'loading' | 'playing'>('idle');
+  const [recapError, setRecapError] = useState<string | null>(null);
+  const [recapScript, setRecapScript] = useState<string>('');
+  const [recapMeta, setRecapMeta] = useState<{
+    source: string;
+    language: string;
+    speaker: string;
+    offlinePreview?: boolean;
+  } | null>(null);
+
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const recapAbortRef = useRef<AbortController | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+
   const selectedExps = destination.experiences.filter((e) =>
     trip.selectedExperienceIds.includes(e.id)
   );
@@ -116,6 +149,227 @@ export function JournalDocument({
     DESTINATION_CODES[destination.id] ?? destination.name.slice(0, 3).toUpperCase();
   const durationPhrase = DAY_WORDS[trip.days] ?? `${trip.days} days`;
   const daysPadded = String(trip.days).padStart(2, '0');
+  const englishPlanTitle = `${durationPhrase} in ${destination.name}.`;
+
+  // Fingerprint content so editing stops or packing list invalidates cached translations.
+  const contentFingerprint = useMemo(
+    () =>
+      JSON.stringify({
+        dest: destination.id,
+        title: englishPlanTitle,
+        stops: stops.map((s) => [s.id, s.title, s.note]),
+        packing: trip.packingList.map((p) => [p.id, p.label]),
+      }),
+    [destination.id, englishPlanTitle, stops, trip.packingList],
+  );
+
+  const stopRecap = () => {
+    recapAbortRef.current?.abort();
+    recapAbortRef.current = null;
+    if (audioRef.current) {
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    setRecapState('idle');
+  };
+
+  useEffect(() => {
+    setTranslationCache({});
+    setShowTranslated(false);
+    setTranslateError(null);
+  }, [contentFingerprint]);
+
+  useEffect(() => {
+    return () => {
+      translateAbortRef.current?.abort();
+      recapAbortRef.current?.abort();
+      if (audioRef.current) {
+        audioRef.current.onended = null;
+        audioRef.current.onerror = null;
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+        audioUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const activeTranslation =
+    showTranslated && selectedLang !== 'en-IN'
+      ? translationCache[selectedLang] ?? null
+      : null;
+
+  const translatedStopsById = useMemo(() => {
+    const map = new Map<string, { title: string; note: string }>();
+    if (activeTranslation) {
+      for (const s of activeTranslation.stops) {
+        map.set(s.id, { title: s.title, note: s.note });
+      }
+    }
+    return map;
+  }, [activeTranslation]);
+
+  const translatedPackingById = useMemo(() => {
+    const map = new Map<string, string>();
+    if (activeTranslation) {
+      for (const p of activeTranslation.packing) {
+        map.set(p.id, p.label);
+      }
+    }
+    return map;
+  }, [activeTranslation]);
+
+  const selectedLangOption =
+    SUPPORTED_LANGUAGES.find((l) => l.code === selectedLang) ?? SUPPORTED_LANGUAGES[0];
+
+  const handleLanguageChange = async (nextLang: LanguageCode) => {
+    translateAbortRef.current?.abort();
+    translateAbortRef.current = null;
+    if (recapState !== 'idle') stopRecap();
+    setRecapError(null);
+    setRecapScript('');
+    setRecapMeta(null);
+    setSelectedLang(nextLang);
+    setTranslateError(null);
+
+    if (nextLang === 'en-IN') {
+      setShowTranslated(false);
+      setTranslating(false);
+      return;
+    }
+
+    if (translationCache[nextLang]) {
+      setShowTranslated(true);
+      setTranslating(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    setTranslating(true);
+    const res = await translateJournalPlan(
+      {
+        targetLanguage: nextLang,
+        sourceLanguage: 'en-IN',
+        mode: 'modern-colloquial',
+        title: englishPlanTitle,
+        stops: stops.slice(0, 30).map((s) => ({
+          id: s.id,
+          title: s.title.slice(0, 160),
+          note: s.note ? s.note.slice(0, 400) : '',
+        })),
+        packing: trip.packingList.slice(0, 40).map((p) => ({
+          id: p.id,
+          label: p.label.slice(0, 160),
+        })),
+      },
+      controller.signal,
+    );
+    if (controller.signal.aborted) return;
+    setTranslating(false);
+    if (res.ok) {
+      setTranslationCache((prev) => ({ ...prev, [nextLang]: res.data }));
+      setShowTranslated(true);
+    } else if (res.status !== 499) {
+      setShowTranslated(false);
+      setTranslateError(res.error);
+    }
+  };
+
+  const handleToggleRecap = async () => {
+    if (recapState !== 'idle') {
+      stopRecap();
+      return;
+    }
+    const controller = new AbortController();
+    recapAbortRef.current = controller;
+    setRecapState('loading');
+    setRecapError(null);
+    setRecapScript('');
+    setRecapMeta(null);
+
+    const res = await fetchJournalRecapAudio(
+      {
+        title: activeTranslation?.title || englishPlanTitle,
+        destinationName: destination.name,
+        origin: trip.origin,
+        days: trip.days,
+        travellers: trip.travellers,
+        month: trip.month,
+        budgetPerPerson: budget.totalPerPerson,
+        transportMode: transport.mode,
+        stayStyle: stay.style,
+        language: selectedLang,
+        stops: stops.slice(0, 30).map((s) => ({
+          day: s.day,
+          title: s.title,
+          area: s.area,
+          time: s.time,
+        })),
+      },
+      controller.signal,
+    );
+    if (controller.signal.aborted) return;
+
+    if (!res.ok) {
+      setRecapState('idle');
+      if (res.status !== 499) {
+        setRecapError(res.error);
+        if (res.script) {
+          setRecapScript(res.script);
+          setRecapMeta({
+            source: res.scriptSource ?? 'template',
+            language: selectedLang,
+            speaker: '',
+            offlinePreview: true,
+          });
+        }
+      }
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(res.data.blob);
+    audioUrlRef.current = objectUrl;
+    const audio = new Audio(objectUrl);
+    audioRef.current = audio;
+    setRecapScript(res.data.script);
+    setRecapMeta({
+      source: res.data.source,
+      language: res.data.language,
+      speaker: res.data.speaker,
+      offlinePreview: false,
+    });
+
+    audio.onended = () => {
+      if (audioRef.current === audio) stopRecap();
+    };
+    audio.onerror = () => {
+      if (audioRef.current === audio) {
+        stopRecap();
+        setRecapError('Browser could not play the audio recap.');
+      }
+    };
+
+    try {
+      await audio.play();
+      if (audioRef.current === audio) {
+        setRecapState('playing');
+      }
+    } catch {
+      if (audioRef.current === audio) {
+        stopRecap();
+        setRecapError('Playback blocked by browser. Click Audio recap again to play.');
+      }
+    }
+  };
 
   const segments = [
     { label: 'Transit', value: budget.transportPerPerson, color: 'var(--color-ink)' },
@@ -207,14 +461,26 @@ export function JournalDocument({
               {copied ? 'Copied' : 'Share text'}
             </button>
             {!trip.startDate && (
-              <label className="text-xs">Day 1 for calendar <input type="date" value={calendarDate}
-                onChange={e => setCalendarDate(e.target.value)} className="rounded-md border p-1" /></label>
+              <label className="inline-flex items-center gap-1.5 text-[0.75rem] text-[var(--color-ink-secondary)]">
+                Day 1 for calendar
+                <input
+                  type="date"
+                  value={calendarDate}
+                  onChange={(e) => setCalendarDate(e.target.value)}
+                  className="h-8 rounded-[var(--radius-sm)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-2 text-[0.75rem] text-[var(--color-ink)] focus:border-[var(--color-ink)] focus:outline-none"
+                />
+              </label>
             )}
             <button
               type="button"
               disabled={!trip.startDate && !calendarDate}
+              title={
+                !trip.startDate && !calendarDate
+                  ? 'Pick a Day 1 date to export .ics'
+                  : 'Download calendar .ics file'
+              }
               onClick={() => downloadCalendarIcs(trip, destination, stops, trip.startDate || calendarDate)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-3 text-[0.8125rem] text-[var(--color-ink)] hover:border-[var(--color-ink)]"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-3 text-[0.8125rem] text-[var(--color-ink)] transition-colors hover:border-[var(--color-ink)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-[var(--color-border-strong)]"
             >
               <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />
               Calendar .ics
@@ -228,6 +494,115 @@ export function JournalDocument({
               Print
             </button>
           </div>
+        </div>
+
+        {/* Language & Audio Recap Strip */}
+        <div className="no-print border-t border-[var(--color-border)] bg-[var(--color-sand-soft)]/75 px-5 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-3 text-[0.8125rem] text-[var(--color-ink)]">
+                {translating ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-accent-text)]" aria-hidden="true" />
+                ) : (
+                  <Globe className="h-3.5 w-3.5 text-[var(--color-ink-secondary)]" aria-hidden="true" />
+                )}
+                <span className="sr-only">Translate plan</span>
+                <select
+                  value={selectedLang}
+                  onChange={(e) => void handleLanguageChange(e.target.value as LanguageCode)}
+                  aria-label="Translate plan language"
+                  className="bg-transparent pr-1 text-[0.8125rem] font-medium text-[var(--color-ink)] focus:outline-none"
+                >
+                  {SUPPORTED_LANGUAGES.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.code === 'en-IN'
+                        ? 'English (Original)'
+                        : `${lang.nativeName} · ${lang.name}`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {selectedLang !== 'en-IN' && translationCache[selectedLang] && !translating && (
+                <button
+                  type="button"
+                  onClick={() => setShowTranslated((v) => !v)}
+                  className="inline-flex h-8 items-center rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-3 text-[0.75rem] font-medium text-[var(--color-ink-secondary)] transition-colors hover:border-[var(--color-ink)] hover:text-[var(--color-ink)]"
+                >
+                  {showTranslated ? 'Show English' : `Show ${selectedLangOption.name}`}
+                </button>
+              )}
+
+              {translating && (
+                <span className="text-[0.75rem] text-[var(--color-ink-secondary)]">
+                  Translating into {selectedLangOption.name}…
+                </span>
+              )}
+
+              {activeTranslation && !translating && (
+                <span className="font-meta text-[0.7rem] text-[var(--color-muted)]">
+                  {activeTranslation.model}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleRecap()}
+              aria-pressed={recapState === 'playing'}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] border px-3.5 text-[0.8125rem] font-medium transition-colors ${
+                recapState === 'playing'
+                  ? 'border-[var(--color-accent)] bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
+                  : 'border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] text-[var(--color-ink)] hover:border-[var(--color-ink)]'
+              }`}
+            >
+              {recapState === 'loading' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : recapState === 'playing' ? (
+                <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>
+                {recapState === 'loading'
+                  ? 'Preparing recap…'
+                  : recapState === 'playing'
+                    ? 'Stop recap'
+                    : 'Audio recap'}
+              </span>
+            </button>
+          </div>
+
+          {(translateError || recapError) && (
+            <p
+              role="status"
+              className="mt-2 rounded-[var(--radius-sm)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-3 py-1.5 text-[0.75rem] text-[var(--color-warning)]"
+            >
+              {translateError || recapError}
+            </p>
+          )}
+
+          {recapScript && (
+            <div className="mt-2 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] px-3 py-2">
+              <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <span className="font-eyebrow text-[0.65rem] text-[var(--color-muted)]">
+                  {recapMeta?.offlinePreview
+                    ? 'Recap script preview (audio offline)'
+                    : 'Spoken recap script'}
+                </span>
+                {recapMeta && (
+                  <span className="font-meta text-[0.68rem] text-[var(--color-muted)]">
+                    {recapMeta.language}
+                    {recapMeta.speaker ? ` · ${recapMeta.speaker}` : ''}
+                    {recapMeta.source ? ` · ${recapMeta.source}` : ''}
+                  </span>
+                )}
+              </div>
+              <p className="text-[0.8125rem] leading-relaxed text-[var(--color-ink-secondary)]">
+                {recapScript}
+              </p>
+            </div>
+          )}
         </div>
       </motion.div>
 
@@ -246,7 +621,7 @@ export function JournalDocument({
 
             <div className="space-y-1.5">
               <h3 className="font-editorial text-[2.45rem] sm:text-[3.05rem] leading-[0.98] text-[var(--color-ink)]">
-                {durationPhrase} in {destination.name}.
+                {activeTranslation?.title || englishPlanTitle}
               </h3>
               <p className="text-[0.9375rem] text-[var(--color-ink-secondary)] max-w-[52ch]">
                 {destination.tagline}
@@ -374,17 +749,27 @@ export function JournalDocument({
               <ol className="space-y-3">
                 {stops
                   .filter((s) => s.day === day)
-                  .map((stop) => (
-                    <li key={stop.id} className="grid grid-cols-[58px_1fr] gap-3 text-[0.8125rem]">
-                      <span className="font-meta text-[var(--color-ink-secondary)]">{stop.time}</span>
-                      <div>
-                        <p className="font-medium text-[var(--color-ink)]">{stop.title}</p>
-                        <p className="font-meta mt-0.5 text-[0.72rem] text-[var(--color-muted)]">
-                          {stop.duration} · {stop.costPerPerson > 0 ? `${formatINR(stop.costPerPerson)} est.` : 'Free'}
-                        </p>
-                      </div>
-                    </li>
-                  ))}
+                  .map((stop) => {
+                    const trStop = translatedStopsById.get(stop.id);
+                    return (
+                      <li key={stop.id} className="grid grid-cols-[58px_1fr] gap-3 text-[0.8125rem]">
+                        <span className="font-meta text-[var(--color-ink-secondary)]">{stop.time}</span>
+                        <div>
+                          <p className="font-medium text-[var(--color-ink)]">
+                            {trStop?.title || stop.title}
+                          </p>
+                          {trStop?.note && (
+                            <p className="mt-0.5 text-[0.75rem] leading-snug text-[var(--color-ink-secondary)]">
+                              {trStop.note}
+                            </p>
+                          )}
+                          <p className="font-meta mt-0.5 text-[0.72rem] text-[var(--color-muted)]">
+                            {stop.duration} · {stop.costPerPerson > 0 ? `${formatINR(stop.costPerPerson)} est.` : 'Free'}
+                          </p>
+                        </div>
+                      </li>
+                    );
+                  })}
               </ol>
             </div>
           ))}
@@ -460,7 +845,7 @@ export function JournalDocument({
                     item.checked ? 'line-through text-[var(--color-ink-secondary)]' : 'text-[var(--color-ink)]'
                   }`}
                 >
-                  {item.label}
+                  {translatedPackingById.get(item.id) || item.label}
                 </span>
                 {item.reason && (
                   <span className="block text-[0.75rem] text-[var(--color-ink-secondary)]">

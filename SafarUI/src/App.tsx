@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'motion/react';
 import {
   Map as MapIcon,
   Check,
+  Loader2,
   X,
   CreditCard,
   Menu,
@@ -24,7 +25,7 @@ import {
   getSelectedTransport,
 } from './services/budget';
 import { matchInspiration } from './services/nlu';
-import { isVoiceRecognitionSupported } from './services/sarvam';
+import { analyzeInspirationImage, isVoiceRecognitionSupported } from './services/sarvam';
 import { useVoiceMode } from './useVoiceMode';
 import { useSafarStore } from './store/useSafarStore';
 import { runUiAction } from './actions/uiActionRegistry';
@@ -85,6 +86,8 @@ export default function App() {
   const voiceSupported = useMemo(() => isVoiceRecognitionSupported(), []);
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
   const [mapDayFilter, setMapDayFilter] = useState<number | 'all'>('all');
+  const [analyzingPhoto, setAnalyzingPhoto] = useState(false);
+  const inspirationReqRef = useRef(0);
 
   const destinationCatalog = research.destinationsById;
   const destinationList = useMemo(
@@ -220,41 +223,117 @@ export default function App() {
 
   const handleUploadInspiration = useCallback(
     (file: File) => {
-      const match = matchInspiration({ sourceType: 'image', label: file.name });
-      if (!match) {
-        void emitUserIntent('user.inspiration.submit', { sourceType: 'image' });
-        return;
-      }
+      const reqId = ++inspirationReqRef.current;
       const previewUrl = URL.createObjectURL(file);
-      const dest = destinationCatalog[match.destinationId] ?? DESTINATIONS[match.destinationId];
-      if (!dest) return;
+      patchUi({ errorBanner: null });
+      setAnalyzingPhoto(true);
 
-      void runUiAction('setDestination', {
-        destinationId: dest.id,
-        destination: dest,
-        phase: 'conversation',
-        view: 'explore',
-        reason: 'Inspiration photo matched',
-      });
-      commitTrip(
-        {
-          pendingInspiration: {
-            sourceType: 'image',
-            label: file.name,
-            previewUrl,
-            matchedDestinationId: dest.id,
-            confidenceNote: match.confidenceNote,
+      const attachDestination = (destinationId: string, confidenceNote: string, reason: string) => {
+        const dest = destinationCatalog[destinationId] ?? DESTINATIONS[destinationId];
+        if (!dest) {
+          URL.revokeObjectURL(previewUrl);
+          return false;
+        }
+        void runUiAction('setDestination', {
+          destinationId: dest.id,
+          destination: dest,
+          phase: 'conversation',
+          view: 'explore',
+          reason,
+        });
+        commitTrip(
+          {
+            pendingInspiration: {
+              sourceType: 'image',
+              label: file.name,
+              previewUrl,
+              matchedDestinationId: dest.id,
+              confidenceNote,
+            },
           },
-        },
-        'Inspiration photo attached',
-        true
-      );
-      void emitUserIntent('user.inspiration.submit', {
-        sourceType: 'image',
-        matchedDestinationId: dest.id,
-      });
+          'Inspiration photo attached',
+          true
+        );
+        void emitUserIntent('user.inspiration.submit', {
+          sourceType: 'image',
+          matchedDestinationId: dest.id,
+        });
+        return true;
+      };
+
+      void (async () => {
+        try {
+          const res = await analyzeInspirationImage(file);
+          if (reqId !== inspirationReqRef.current) {
+            URL.revokeObjectURL(previewUrl);
+            return;
+          }
+
+          if (res.ok) {
+            const data = res.data;
+            const confident = Boolean(
+              data.destinationId && (data.confidence === 'high' || data.confidence === 'medium')
+            );
+            if (confident && data.destinationId) {
+              const noteParts =
+                data.mode === 'sarvam_vision'
+                  ? [
+                      data.summary || `Matched via Sarvam Vision (${data.confidence} confidence).`,
+                      data.clues.length ? `Clues: ${data.clues.slice(0, 3).join(', ')}.` : '',
+                    ]
+                  : [data.message || `Possible match from filename (${data.filenameHint ?? file.name}).`];
+              if (
+                attachDestination(
+                  data.destinationId,
+                  noteParts.filter(Boolean).join(' '),
+                  data.mode === 'sarvam_vision'
+                    ? 'Inspiration photo analyzed'
+                    : 'Inspiration photo matched'
+                )
+              ) {
+                return;
+              }
+            }
+
+            if (data.mode === 'filename_fallback') {
+              const localMatch = matchInspiration({ sourceType: 'image', label: file.name });
+              if (localMatch && attachDestination(localMatch.destinationId, localMatch.confidenceNote, 'Inspiration photo matched')) {
+                return;
+              }
+            }
+
+            URL.revokeObjectURL(previewUrl);
+            const hint =
+              data.destinationGuess
+                ? `Detected "${data.destinationGuess}", which isn't in Safar's quick catalog yet. Try typing that city to plan it.`
+                : data.message || 'Could not match a destination from that photo. Try naming the place or uploading another angle.';
+            patchUi({ errorBanner: hint });
+            void emitUserIntent('user.inspiration.submit', { sourceType: 'image' });
+            return;
+          }
+
+          // Offline / 503 / validation fallback to filename matching.
+          const fallback = matchInspiration({ sourceType: 'image', label: file.name });
+          if (fallback && attachDestination(fallback.destinationId, fallback.confidenceNote, 'Inspiration photo matched')) {
+            return;
+          }
+
+          URL.revokeObjectURL(previewUrl);
+          patchUi({
+            errorBanner:
+              res.status === 400 || res.status === 413
+                ? res.error
+                : 'Could not analyze that photo right now. Try typing the destination or uploading a smaller JPG, PNG, or WebP.',
+          });
+          void emitUserIntent('user.inspiration.submit', { sourceType: 'image' });
+        } finally {
+          if (reqId === inspirationReqRef.current) {
+            setAnalyzingPhoto(false);
+          }
+        }
+      })();
     },
-    [destinationCatalog, commitTrip]
+    [destinationCatalog, commitTrip, patchUi]
   );
 
   const handleSubmitLink = useCallback(
@@ -1164,6 +1243,17 @@ export default function App() {
 
           {/* Dev-only Event Testing & State Inspector Panel */}
           {IS_DEV && <DevEventPanel />}
+
+          {analyzingPhoto && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="no-print safar-glass-strong fixed left-1/2 top-4 z-[var(--z-popover)] inline-flex -translate-x-1/2 items-center gap-2 rounded-[var(--radius-full)] px-4 py-2 text-[0.8125rem] font-medium text-[var(--color-ink)] shadow-[var(--shadow-float)]"
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-accent-text)]" aria-hidden="true" />
+              <span>Analyzing inspiration photo…</span>
+            </div>
+          )}
         </div>
       </LayoutGroup>
     </MotionConfig>
