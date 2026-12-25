@@ -52,6 +52,14 @@ from .config import (
 )
 from .languages import SUPPORTED_LANGUAGES, serialize_languages, speaker_for_language
 from .models import ROOT, Profile, RequestTurn, SavedTrip, Snapshot, Speech
+from .sarvam_extras import (
+    InspirationAnalyzeRequest,
+    JournalRecapRequest,
+    JournalTranslateRequest,
+    analyze_inspiration_image,
+    synthesize_recap_audio,
+    translate_journal_payload,
+)
 from .storage import Store
 from .voice_harness import VoiceHarnessSession, voice_settings, warm_delegation_ack_cache
 
@@ -89,6 +97,7 @@ async def lifespan(app):
     app.state.calls = defaultdict(deque)
     key = os.getenv("SARVAM_API_KEY", "").strip()
     async with httpx.AsyncClient(timeout=15) as client:
+        app.state.http = client
         app.state.ai = (
             AsyncSarvamAI(api_subscription_key=key, httpx_client=client) if sarvam_ready() else None
         )
@@ -119,6 +128,13 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Content-Type", "X-Safar-Session"],
+    expose_headers=[
+        "X-Safar-Recap-Script",
+        "X-Safar-Recap-Source",
+        "X-Safar-Recap-Language",
+        "X-Safar-Recap-Speaker",
+        "X-Safar-Recap-Model",
+    ],
 )
 
 
@@ -145,7 +161,7 @@ async def bounds(request, call_next):
             return JSONResponse({"detail": "Origin denied"}, 403)
         if request.method in ("POST", "PUT") and not path.endswith(("/cancel", "/logout")):
             size = request.headers.get("content-length", "")
-            cap = 512 * 1024
+            cap = 6 * 1024 * 1024 if path == "/api/inspiration/analyze" else 512 * 1024
             if not size.isdecimal() or len(size) > 9 or int(size) > cap:
                 return JSONResponse({"detail": "Unsupported request size"}, 413)
         try:
@@ -565,6 +581,24 @@ async def speak(body: Speech, ai=Depends(voice)):
         return Response(base64.b64decode(result.audios[0], validate=True), media_type="audio/wav")
     except Exception:
         raise HTTPException(502, "Voice playback unavailable.") from None
+
+
+@app.post("/api/journal/translate")
+async def journal_translate(request: Request, body: JournalTranslateRequest, user: Owner):
+    limit(("translate", user), 20)
+    return await translate_journal_payload(request, body)
+
+
+@app.post("/api/inspiration/analyze")
+async def inspiration_analyze(request: Request, body: InspirationAnalyzeRequest, user: Owner):
+    limit(("inspiration", user), 12)
+    return await analyze_inspiration_image(request, body)
+
+
+@app.post("/api/journal/recap-audio")
+async def journal_recap_audio(request: Request, body: JournalRecapRequest, user: Owner):
+    limit(("recap", user), 15)
+    return await synthesize_recap_audio(request, body)
 
 
 dist = ROOT.parent / "SafarUI" / "dist"

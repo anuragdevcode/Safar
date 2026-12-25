@@ -1,0 +1,867 @@
+"""Sarvam-deep journal and inspiration endpoints with honest offline fallbacks.
+
+Endpoints (mounted under Safar's existing auth & workspace guards in ``main.py``):
+- ``POST /api/journal/translate`` — Sarvam ``mayura:v1`` translation (11 BCP-47 codes incl. ``od-IN``)
+- ``POST /api/inspiration/analyze`` — Token Factory ``gemma4`` multimodal vision + filename fallback
+- ``POST /api/journal/recap-audio`` — Sarvam 105B recap script + ``bulbul:v4-flash`` WAV synthesis
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import json
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import quote
+
+import httpx
+from fastapi import HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .config import llm_model, tts_model, tts_speaker
+from .languages import (
+    LANGUAGE_BY_CODE,
+    response_instruction_for,
+    speaker_for_language,
+)
+from .models import PLACES, Id, Language
+
+logger = logging.getLogger("safar.sarvam_extras")
+
+SARVAM_BASE_URL = "https://api.sarvam.ai"
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_TRANSLATE_CHUNK_CHARS = 950
+MAX_TRANSLATE_TOTAL_CHARS = 12_000
+MAX_RECAP_SCRIPT_CHARS = 420
+MAX_ENCODED_HEADER_BYTES = 3_800
+ALLOWED_IMAGE_MIMES = frozenset({"image/jpeg", "image/png", "image/webp"})
+_DATA_URI_RE = re.compile(
+    r"^data:(image/(?:jpeg|png|webp));base64,(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_DESTINATION_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "rishikesh": ("shivpuri", "lakshman jhula", "ram jhula", "triveni ghat", "beatles ashram"),
+    "landour": ("mussoorie", "char dukan", "lal tibba", "sister bazaar"),
+    "jaipur": ("hawa mahal", "amer fort", "amber fort", "nahargarh", "pink city", "jantar mantar"),
+    "kasol": ("parvati valley", "kheerganga", "tosh", "malana", "chalal"),
+    "gokarna": ("om beach", "kudle beach", "half moon beach", "paradise beach", "mahabaleshwar"),
+    "udaipur": ("lake pichola", "city palace", "fateh sagar", "jag mandir", "sajjangarh"),
+    "japan": ("tokyo", "shibuya", "shinjuku", "asakusa", "sensoji", "mount fuji", "fuji", "kyoto"),
+}
+
+
+def translate_model() -> str:
+    return os.getenv("SARVAM_TRANSLATE_MODEL", "mayura:v1").strip() or "mayura:v1"
+
+
+def vision_model() -> str:
+    return os.getenv("SARVAM_VISION_MODEL", "gemma4").strip() or "gemma4"
+
+
+def _sarvam_headers() -> dict[str, str]:
+    key = os.getenv("SARVAM_API_KEY", "").strip()
+    return {
+        "api-subscription-key": key,
+        "Content-Type": "application/json",
+    }
+
+
+def _http_client(request: Request) -> httpx.AsyncClient | None:
+    return getattr(request.app.state, "http", None)
+
+
+def _has_sarvam(request: Request) -> bool:
+    return bool(getattr(request.app.state, "ai", None)) and bool(
+        os.getenv("SARVAM_API_KEY", "").strip()
+    )
+
+
+def _map_sarvam_error(status_code: int, feature: str) -> HTTPException:
+    if status_code == 402:
+        return HTTPException(503, f"Sarvam credits exhausted; {feature} is temporarily paused.")
+    if status_code == 429:
+        return HTTPException(429, f"Sarvam rate limit reached for {feature}. Please retry shortly.")
+    if status_code in (401, 403):
+        return HTTPException(502, f"Sarvam authentication failed for {feature}.")
+    return HTTPException(502, f"{feature.capitalize()} unavailable.")
+
+
+def _clean_single_line(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _split_long_text(text: str, max_chars: int) -> list[str]:
+    clean = text.strip()
+    if len(clean) <= max_chars:
+        return [clean] if clean else []
+    chunks: list[str] = []
+    rest = clean
+    while len(rest) > max_chars:
+        cut = -1
+        for mark in (". ", "! ", "? ", "। ", "; ", ", ", " "):
+            idx = rest.rfind(mark, 0, max_chars)
+            if idx > 0:
+                cut = max(cut, idx + len(mark))
+        if cut <= 0:
+            cut = max_chars
+        part = rest[:cut].strip()
+        if part:
+            chunks.append(part)
+        rest = rest[cut:].strip()
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
+def _pack_batches(items: list[tuple[str, str]], max_chars: int) -> list[list[tuple[str, str]]]:
+    batches: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    current_len = 0
+    for key, text in items:
+        addition = len(text) + (1 if current else 0)
+        if current and current_len + addition > max_chars:
+            batches.append(current)
+            current = [(key, text)]
+            current_len = len(text)
+        else:
+            current.append((key, text))
+            current_len += addition
+    if current:
+        batches.append(current)
+    return batches
+
+
+# ---------------------------------------------------------------------------
+# 1. Journal translation (POST /api/journal/translate)
+# ---------------------------------------------------------------------------
+
+
+class TranslateStopInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: Id
+    title: str = Field(min_length=1, max_length=160)
+    note: str = Field(default="", max_length=400)
+
+
+class TranslatePackingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: Id
+    label: str = Field(min_length=1, max_length=160)
+
+
+class JournalTranslateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    targetLanguage: Language
+    sourceLanguage: Language | Literal["auto"] = "en-IN"
+    mode: Literal["modern-colloquial", "formal", "classic-colloquial", "code-mixed"] = (
+        "modern-colloquial"
+    )
+    title: str = Field(default="", max_length=160)
+    stops: list[TranslateStopInput] = Field(default_factory=list, max_length=30)
+    packing: list[TranslatePackingInput] = Field(default_factory=list, max_length=40)
+
+    @model_validator(mode="after")
+    def validate_total_size(self) -> JournalTranslateRequest:
+        parts = [self.title]
+        for stop in self.stops:
+            parts.extend((stop.title, stop.note))
+        for item in self.packing:
+            parts.append(item.label)
+        total = sum(len(part.strip()) for part in parts if part)
+        if total == 0:
+            raise ValueError("Provide at least one non-empty field to translate.")
+        if total > MAX_TRANSLATE_TOTAL_CHARS:
+            raise ValueError("Journal payload exceeds maximum translation size.")
+        return self
+
+
+async def _call_sarvam_translate(
+    client: httpx.AsyncClient,
+    text: str,
+    *,
+    source_language: str,
+    target_language: str,
+    mode: str,
+    model: str,
+) -> tuple[str, str | None]:
+    payload: dict[str, Any] = {
+        "input": text,
+        "source_language_code": source_language,
+        "target_language_code": target_language,
+        "model": model,
+        "mode": mode,
+        "numerals_format": "international",
+    }
+    resp = await client.post(
+        f"{SARVAM_BASE_URL}/translate",
+        headers=_sarvam_headers(),
+        json=payload,
+        timeout=20.0,
+    )
+    if resp.status_code >= 400:
+        raise _map_sarvam_error(resp.status_code, "translation")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise HTTPException(502, "Translation returned malformed JSON.") from None
+    translated = data.get("translated_text") if isinstance(data, dict) else None
+    if not isinstance(translated, str):
+        raise HTTPException(502, "Translation response missing translated_text.")
+    detected = data.get("source_language_code") if isinstance(data, dict) else None
+    return translated, detected if isinstance(detected, str) else None
+
+
+async def translate_journal_payload(
+    request: Request,
+    body: JournalTranslateRequest,
+) -> dict[str, Any]:
+    # Instant honest passthrough when source and target languages match.
+    if body.sourceLanguage != "auto" and body.targetLanguage == body.sourceLanguage:
+        return {
+            "targetLanguage": body.targetLanguage,
+            "sourceLanguage": body.sourceLanguage,
+            "detectedSourceLanguage": body.sourceLanguage,
+            "model": "passthrough",
+            "mode": body.mode,
+            "title": body.title,
+            "stops": [{"id": s.id, "title": s.title, "note": s.note} for s in body.stops],
+            "packing": [{"id": p.id, "label": p.label} for p in body.packing],
+            "apiCalls": 0,
+            "provider": "passthrough",
+        }
+
+    if not _has_sarvam(request):
+        raise HTTPException(
+            503,
+            "Translation requires Sarvam AI to be enabled (SAFAR_ENABLE_SARVAM=true).",
+        )
+
+    client = _http_client(request)
+    if client is None:
+        raise HTTPException(503, "HTTP client unavailable for translation.")
+
+    model = translate_model()
+    entries: list[tuple[str, str]] = []
+    if body.title.strip():
+        entries.append(("title", _clean_single_line(body.title)))
+    for idx, stop in enumerate(body.stops):
+        entries.append((f"stop:{idx}:title", _clean_single_line(stop.title)))
+        if stop.note.strip():
+            entries.append((f"stop:{idx}:note", _clean_single_line(stop.note)))
+    for idx, item in enumerate(body.packing):
+        entries.append((f"pack:{idx}", _clean_single_line(item.label)))
+
+    translated_map: dict[str, str] = {}
+    api_calls = 0
+    detected_source: str | None = None
+    sem = asyncio.Semaphore(4)
+
+    async def translate_single(text: str) -> str:
+        nonlocal api_calls, detected_source
+        chunks = _split_long_text(text, MAX_TRANSLATE_CHUNK_CHARS)
+        out_parts: list[str] = []
+        for chunk in chunks:
+            async with sem:
+                result, detected = await _call_sarvam_translate(
+                    client,
+                    chunk,
+                    source_language=body.sourceLanguage,
+                    target_language=body.targetLanguage,
+                    mode=body.mode,
+                    model=model,
+                )
+            api_calls += 1
+            if detected and not detected_source:
+                detected_source = detected
+            out_parts.append(result.strip())
+        return " ".join(part for part in out_parts if part)
+
+    try:
+        for batch in _pack_batches(entries, MAX_TRANSLATE_CHUNK_CHARS):
+            if len(batch) == 1:
+                key, text = batch[0]
+                translated_map[key] = await translate_single(text)
+                continue
+            joined = "\n".join(text for _, text in batch)
+            raw_out, detected = await _call_sarvam_translate(
+                client,
+                joined,
+                source_language=body.sourceLanguage,
+                target_language=body.targetLanguage,
+                mode=body.mode,
+                model=model,
+            )
+            api_calls += 1
+            if detected and not detected_source:
+                detected_source = detected
+            lines = [line.strip() for line in raw_out.splitlines() if line.strip()]
+            if len(lines) == len(batch):
+                for (key, _), line in zip(batch, lines, strict=True):
+                    translated_map[key] = line
+            else:
+                # Fall back to exact per-item translation if delimiter count shifts.
+                results = await asyncio.gather(*(translate_single(text) for _, text in batch))
+                for (key, _), value in zip(batch, results, strict=True):
+                    translated_map[key] = value
+    except HTTPException:
+        raise
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Translation timed out. Please retry.") from None
+    except httpx.HTTPError:
+        raise HTTPException(502, "Translation service unreachable.") from None
+
+    return {
+        "targetLanguage": body.targetLanguage,
+        "sourceLanguage": body.sourceLanguage,
+        "detectedSourceLanguage": detected_source or body.sourceLanguage,
+        "model": model,
+        "mode": body.mode,
+        "title": translated_map.get("title", body.title),
+        "stops": [
+            {
+                "id": stop.id,
+                "title": translated_map.get(f"stop:{idx}:title", stop.title),
+                "note": (
+                    translated_map.get(f"stop:{idx}:note", stop.note) if stop.note.strip() else ""
+                ),
+            }
+            for idx, stop in enumerate(body.stops)
+        ],
+        "packing": [
+            {
+                "id": item.id,
+                "label": translated_map.get(f"pack:{idx}", item.label),
+            }
+            for idx, item in enumerate(body.packing)
+        ],
+        "apiCalls": api_calls,
+        "provider": "sarvam",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Inspiration image analysis (POST /api/inspiration/analyze)
+# ---------------------------------------------------------------------------
+
+
+class InspirationAnalyzeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    filename: str = Field(default="inspiration.jpg", max_length=200)
+    mimeType: Literal["image/jpeg", "image/png", "image/webp"] | None = None
+    imageBase64: str = Field(min_length=16, max_length=5_800_000)
+
+
+def _decode_and_verify_image(body: InspirationAnalyzeRequest) -> tuple[str, str, bytes]:
+    raw_input = body.imageBase64.strip()
+    data_uri_mime: str | None = None
+    b64_payload = raw_input
+    match = _DATA_URI_RE.match(raw_input)
+    if match:
+        data_uri_mime = match.group(1).lower()
+        b64_payload = match.group(2)
+    elif raw_input.lower().startswith("data:"):
+        raise HTTPException(400, "Only image/jpeg, image/png, and image/webp are supported.")
+
+    declared_mime = (body.mimeType or data_uri_mime or "").lower()
+    if data_uri_mime and body.mimeType and data_uri_mime != body.mimeType.lower():
+        raise HTTPException(400, "Image MIME type does not match data URI header.")
+    if declared_mime not in ALLOWED_IMAGE_MIMES:
+        raise HTTPException(
+            400, "Specify mimeType as image/jpeg, image/png, or image/webp (or pass a data URI)."
+        )
+
+    compact = "".join(b64_payload.split())
+    try:
+        raw_bytes = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(400, "Invalid base64 image payload.") from None
+
+    if not raw_bytes:
+        raise HTTPException(400, "Image payload is empty.")
+    if len(raw_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, "Image must be 4 MiB or smaller.")
+
+    if not _matches_image_magic(raw_bytes, declared_mime):
+        raise HTTPException(400, "Image bytes do not match declared MIME type.")
+
+    clean_b64 = base64.b64encode(raw_bytes).decode("ascii")
+    return declared_mime, clean_b64, raw_bytes
+
+
+def _matches_image_magic(raw: bytes, mime: str) -> bool:
+    if mime == "image/jpeg":
+        return len(raw) >= 3 and raw[:3] == b"\xff\xd8\xff"
+    if mime == "image/png":
+        return len(raw) >= 8 and raw[:8] == b"\x89PNG\r\n\x1a\n"
+    if mime == "image/webp":
+        return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    return False
+
+
+def _match_catalog_destination(text: str) -> str | None:
+    if not text:
+        return None
+    normalized = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    if not normalized:
+        return None
+    padded = f" {normalized} "
+    for dest_id, place in PLACES.items():
+        tokens = [dest_id, str(place.get("name", "")).lower(), str(place.get("region", "")).lower()]
+        tokens.extend(_DESTINATION_SYNONYMS.get(dest_id, ()))
+        for token in tokens:
+            clean_tok = re.sub(r"[^a-z0-9]+", " ", token.lower()).strip()
+            if clean_tok and f" {clean_tok} " in padded:
+                return dest_id
+    return None
+
+
+def _parse_json_object(content: str) -> dict[str, Any] | None:
+    stripped = content.strip()
+    if not stripped:
+        return None
+    fenced = _CODE_FENCE_RE.match(stripped)
+    if fenced:
+        stripped = fenced.group(1).strip()
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        start = stripped.find("{")
+        end = stripped.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            parsed = json.loads(stripped[start : end + 1])
+        except ValueError:
+            return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _fallback_analysis(
+    *,
+    filename: str,
+    mime_type: str,
+    size_bytes: int,
+    status: Literal["offline_fallback", "unavailable_fallback"],
+    message: str,
+) -> dict[str, Any]:
+    stem = Path(filename).stem
+    hint_id = _match_catalog_destination(stem)
+    dest_name = PLACES[hint_id]["name"] if hint_id and hint_id in PLACES else None
+    return {
+        "mode": "filename_fallback",
+        "status": status,
+        "visionAvailable": False,
+        "model": None,
+        "destinationId": hint_id,
+        "destinationName": dest_name,
+        "destinationGuess": dest_name,
+        "confidence": "low" if hint_id else "none",
+        "visibleText": "",
+        "clues": [],
+        "moodTags": [],
+        "summary": "",
+        "filenameHint": hint_id,
+        "mimeType": mime_type,
+        "sizeBytes": size_bytes,
+        "message": message,
+    }
+
+
+async def analyze_inspiration_image(
+    request: Request,
+    body: InspirationAnalyzeRequest,
+) -> dict[str, Any]:
+    mime_type, clean_b64, raw_bytes = _decode_and_verify_image(body)
+    safe_name = Path(body.filename).name[:120] or "inspiration.jpg"
+    filename_hint = _match_catalog_destination(Path(safe_name).stem)
+
+    if not _has_sarvam(request):
+        detail = (
+            f"Sarvam Vision is disabled in offline mode; matched filename hint ({PLACES[filename_hint]['name']})."
+            if filename_hint
+            else "Sarvam Vision is disabled in offline mode and no destination was recognized from the filename."
+        )
+        return _fallback_analysis(
+            filename=safe_name,
+            mime_type=mime_type,
+            size_bytes=len(raw_bytes),
+            status="offline_fallback",
+            message=detail,
+        )
+
+    client = _http_client(request)
+    if client is None:
+        return _fallback_analysis(
+            filename=safe_name,
+            mime_type=mime_type,
+            size_bytes=len(raw_bytes),
+            status="unavailable_fallback",
+            message="Sarvam Vision HTTP client unavailable; matched filename only.",
+        )
+
+    model = vision_model()
+    catalog_summary = ", ".join(f"{dest_id} ({info['name']})" for dest_id, info in PLACES.items())
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": 350,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You analyze travel photos and screenshots for Safar. "
+                    "Return a single JSON object only with keys: "
+                    "destinationGuess (string or null), destinationId (string or null), "
+                    'confidence ("high"|"medium"|"low"|"none"), visibleText (string), '
+                    "clues (array of short strings), moodTags (array of short strings), "
+                    "summary (one short sentence). "
+                    f"Known Safar catalog destinationIds: {catalog_summary}. "
+                    "Set destinationId ONLY if the image clearly matches one of those catalog "
+                    "destinations; otherwise null. Do not fabricate unreadable text or places."
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Identify travel destination clues, landmarks, mood tags, and any "
+                            "readable travel text in this image. Return JSON only."
+                        ),
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime_type};base64,{clean_b64}"},
+                    },
+                ],
+            },
+        ],
+    }
+    if "glm" in model.lower():
+        payload["reasoning_effort"] = "low"
+
+    try:
+        resp = await client.post(
+            f"{SARVAM_BASE_URL}/v2/chat/completions",
+            headers=_sarvam_headers(),
+            json=payload,
+            timeout=25.0,
+        )
+    except httpx.TimeoutException:
+        return _fallback_analysis(
+            filename=safe_name,
+            mime_type=mime_type,
+            size_bytes=len(raw_bytes),
+            status="unavailable_fallback",
+            message="Sarvam Vision timed out; matched filename only.",
+        )
+    except httpx.HTTPError:
+        return _fallback_analysis(
+            filename=safe_name,
+            mime_type=mime_type,
+            size_bytes=len(raw_bytes),
+            status="unavailable_fallback",
+            message="Sarvam Vision was unreachable; matched filename only.",
+        )
+
+    if resp.status_code >= 400:
+        reason = (
+            "credits exhausted (HTTP 402)"
+            if resp.status_code == 402
+            else "rate limit reached (HTTP 429)"
+            if resp.status_code == 429
+            else f"HTTP {resp.status_code}"
+        )
+        return _fallback_analysis(
+            filename=safe_name,
+            mime_type=mime_type,
+            size_bytes=len(raw_bytes),
+            status="unavailable_fallback",
+            message=f"Sarvam Vision unavailable ({reason}); matched filename only.",
+        )
+
+    try:
+        raw_json = resp.json()
+        choices = raw_json.get("choices") or []
+        content = ((choices[0].get("message") or {}).get("content")) if choices else ""
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+        content = ""
+
+    parsed = _parse_json_object(str(content or ""))
+    if parsed is None:
+        return _fallback_analysis(
+            filename=safe_name,
+            mime_type=mime_type,
+            size_bytes=len(raw_bytes),
+            status="unavailable_fallback",
+            message="Sarvam Vision returned an unreadable response; matched filename only.",
+        )
+
+    raw_dest_id = parsed.get("destinationId")
+    dest_id = str(raw_dest_id).strip().lower() if isinstance(raw_dest_id, str) else None
+    if dest_id not in PLACES:
+        dest_id = None
+
+    raw_guess = parsed.get("destinationGuess")
+    guess = _clean_single_line(raw_guess)[:120] if isinstance(raw_guess, str) else None
+    if not guess:
+        guess = PLACES[dest_id]["name"] if dest_id else None
+
+    if dest_id is None and guess:
+        matched_from_guess = _match_catalog_destination(guess)
+        if matched_from_guess:
+            dest_id = matched_from_guess
+
+    raw_conf = str(parsed.get("confidence", "")).strip().lower()
+    confidence = raw_conf if raw_conf in ("high", "medium", "low", "none") else "low"
+    if not dest_id and not guess and confidence == "high":
+        confidence = "low"
+
+    visible_text = (
+        _clean_single_line(parsed["visibleText"])[:600]
+        if isinstance(parsed.get("visibleText"), str)
+        else ""
+    )
+    clues = [
+        _clean_single_line(item)[:100]
+        for item in (parsed.get("clues") if isinstance(parsed.get("clues"), list) else [])
+        if isinstance(item, str) and item.strip()
+    ][:6]
+    mood_tags = [
+        _clean_single_line(item)[:40]
+        for item in (parsed.get("moodTags") if isinstance(parsed.get("moodTags"), list) else [])
+        if isinstance(item, str) and item.strip()
+    ][:6]
+    summary = (
+        _clean_single_line(parsed["summary"])[:300]
+        if isinstance(parsed.get("summary"), str)
+        else ""
+    )
+
+    return {
+        "mode": "sarvam_vision",
+        "status": "analyzed",
+        "visionAvailable": True,
+        "model": model,
+        "destinationId": dest_id,
+        "destinationName": PLACES[dest_id]["name"] if dest_id else None,
+        "destinationGuess": guess,
+        "confidence": confidence,
+        "visibleText": visible_text,
+        "clues": clues,
+        "moodTags": mood_tags,
+        "summary": summary,
+        "filenameHint": filename_hint,
+        "mimeType": mime_type,
+        "sizeBytes": len(raw_bytes),
+        "message": f"Analyzed with Sarvam Token Factory Vision ({model}).",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Spoken trip recap audio (POST /api/journal/recap-audio)
+# ---------------------------------------------------------------------------
+
+
+class RecapStopInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    day: int = Field(ge=1, le=30)
+    title: str = Field(min_length=1, max_length=160)
+    area: str = Field(default="", max_length=120)
+    time: str = Field(default="", max_length=10)
+
+
+class JournalRecapRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(default="Your Safar trip", max_length=160)
+    destinationName: str = Field(min_length=1, max_length=100)
+    origin: str = Field(default="", max_length=100)
+    days: int = Field(ge=1, le=30)
+    travellers: int = Field(default=2, ge=1, le=20)
+    month: str = Field(default="", max_length=40)
+    budgetPerPerson: int | None = Field(default=None, ge=0, le=500000)
+    transportMode: str = Field(default="", max_length=30)
+    stayStyle: str = Field(default="", max_length=30)
+    language: Language = "en-IN"
+    stops: list[RecapStopInput] = Field(default_factory=list, max_length=30)
+
+
+def _trim_for_header(text: str, max_chars: int = MAX_RECAP_SCRIPT_CHARS) -> str:
+    clean = _clean_single_line(text)
+    if len(clean) > max_chars:
+        cut = clean.rfind(" ", 0, max_chars)
+        clean = (clean[:cut] if cut > 0 else clean[:max_chars]).rstrip(" ,;:-") + "…"
+    while len(quote(clean, safe="")) > MAX_ENCODED_HEADER_BYTES and len(clean) > 20:
+        cut = clean.rfind(" ", 0, max(10, int(len(clean) * 0.85)))
+        clean = (clean[:cut] if cut > 0 else clean[:-10]).rstrip(" ,;:-") + "…"
+    return clean
+
+
+def build_recap_template(body: JournalRecapRequest) -> str:
+    day_word = "day" if body.days == 1 else "days"
+    people_word = "traveller" if body.travellers == 1 else "travellers"
+    when = f" in {body.month.strip()}" if body.month.strip() else ""
+    route = (
+        f" from {body.origin.strip()} by {body.transportMode.strip()}"
+        if body.origin.strip() and body.transportMode.strip()
+        else (f" from {body.origin.strip()}" if body.origin.strip() else "")
+    )
+    sentences = [
+        f"Here is your {body.days}-{day_word} {body.destinationName.strip()} recap"
+        f"{when}{route} for {body.travellers} {people_word}."
+    ]
+    highlights = [_clean_single_line(s.title) for s in body.stops[:3] if s.title.strip()]
+    if highlights:
+        if len(highlights) == 1:
+            joined = highlights[0]
+        elif len(highlights) == 2:
+            joined = f"{highlights[0]} and {highlights[1]}"
+        else:
+            joined = f"{highlights[0]}, {highlights[1]}, and {highlights[2]}"
+        sentences.append(f"Highlights include {joined}.")
+    if body.budgetPerPerson:
+        stay = f" with a {body.stayStyle.strip()} stay" if body.stayStyle.strip() else ""
+        sentences.append(f"Estimated around {body.budgetPerPerson:,} rupees per person{stay}.")
+    return _trim_for_header(" ".join(sentences))
+
+
+async def _generate_recap_script(
+    ai: Any,
+    body: JournalRecapRequest,
+) -> tuple[str, str, str]:
+    """Return ``(script, script_source, tts_language)`` using Sarvam 105B with safe fallback."""
+    template = build_recap_template(body)
+    lang_spec = LANGUAGE_BY_CODE[body.language]
+    stops_text = "; ".join(
+        f"Day {s.day}: {_clean_single_line(s.title)}" for s in body.stops[:6] if s.title.strip()
+    )
+    trip_facts = (
+        f"Title: {body.title}\n"
+        f"Destination: {body.destinationName}\n"
+        f"Origin: {body.origin or 'not specified'}\n"
+        f"Duration: {body.days} days\n"
+        f"Travellers: {body.travellers}\n"
+        f"Month: {body.month or 'flexible'}\n"
+        f"Transport: {body.transportMode or 'flexible'}\n"
+        f"Stay: {body.stayStyle or 'flexible'}\n"
+        f"Budget per person (INR): {body.budgetPerPerson or 'flexible'}\n"
+        f"Highlights: {stops_text or 'custom itinerary'}"
+    )
+    model_name = llm_model()
+    try:
+        res = await ai.chat.completions(
+            model=model_name,
+            temperature=0.45,
+            max_tokens=220,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are Safar writing a warm, crisp spoken trip recap to be read aloud. "
+                        "Write 2 to 3 natural sentences, plain text only (no markdown, bullets, "
+                        "quotes, or emojis), under 360 characters. Mention only facts given. "
+                        f"{response_instruction_for(lang_spec.code)}"
+                    ),
+                },
+                {"role": "user", "content": trip_facts},
+            ],
+            request_options={"max_retries": 0},
+        )
+        content = (res.choices[0].message.content or "").strip() if res.choices else ""
+        cleaned = _trim_for_header(content.replace("*", "").replace("#", ""))
+        if cleaned:
+            return cleaned, model_name, body.language
+    except Exception as exc:
+        logger.warning("Recap script LLM fallback (%s)", type(exc).__name__)
+    return template, "template", "en-IN"
+
+
+async def synthesize_recap_audio(
+    request: Request,
+    body: JournalRecapRequest,
+) -> Response:
+    template_script = build_recap_template(body)
+    if not _has_sarvam(request):
+        return JSONResponse(
+            {
+                "detail": "Audio recap requires Sarvam AI to be enabled (SAFAR_ENABLE_SARVAM=true).",
+                "script": template_script,
+                "scriptSource": "template",
+                "language": "en-IN",
+            },
+            status_code=503,
+            headers={
+                "X-Safar-Recap-Script": quote(template_script, safe=""),
+                "X-Safar-Recap-Source": "template",
+                "X-Safar-Recap-Language": "en-IN",
+            },
+        )
+
+    ai = request.app.state.ai
+    script, script_source, tts_lang = await _generate_recap_script(ai, body)
+    speaker = speaker_for_language(tts_lang, default_en_speaker=tts_speaker())
+    model_name = tts_model()
+    try:
+        result = await ai.text_to_speech.convert(
+            text=script,
+            language_code=tts_lang,
+            model=model_name,
+            speaker=speaker,
+            output_audio_codec="wav",
+            enable_preprocessing=True,
+            request_options={"max_retries": 0},
+        )
+        audios = getattr(result, "audios", None) or []
+        if not audios:
+            raise HTTPException(502, "Voice recap returned no audio.")
+        wav_bytes = base64.b64decode(audios[0], validate=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Recap TTS failed (%s)", type(exc).__name__)
+        status_code = getattr(exc, "status_code", None)
+        if status_code == 402:
+            detail = "Sarvam credits exhausted; audio recap is temporarily paused."
+            http_status = 503
+        elif status_code == 429:
+            detail = "Sarvam rate limit reached for audio recap. Please retry shortly."
+            http_status = 429
+        else:
+            detail = "Audio recap synthesis unavailable."
+            http_status = 502
+        return JSONResponse(
+            {
+                "detail": detail,
+                "script": script,
+                "scriptSource": script_source,
+                "language": tts_lang,
+            },
+            status_code=http_status,
+            headers={
+                "X-Safar-Recap-Script": quote(script, safe=""),
+                "X-Safar-Recap-Source": script_source,
+                "X-Safar-Recap-Language": tts_lang,
+            },
+        )
+
+    return Response(
+        wav_bytes,
+        media_type="audio/wav",
+        headers={
+            "X-Safar-Recap-Script": quote(script, safe=""),
+            "X-Safar-Recap-Source": script_source,
+            "X-Safar-Recap-Language": tts_lang,
+            "X-Safar-Recap-Speaker": speaker,
+            "X-Safar-Recap-Model": model_name,
+        },
+    )
