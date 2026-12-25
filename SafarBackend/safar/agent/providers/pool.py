@@ -332,7 +332,9 @@ class ServicesPool:
             "images": images[:count],
             "summary": summary,
             "source": " + ".join(sources) if sources else "Safar default artwork",
-            "photoAttribution": " · ".join(attributions) if attributions else "Safar fallback art",
+            "photoAttribution": (
+                " · ".join(attributions) if attributions else "Safar fallback art"
+            )[:240],
             "retrievedAt": now_iso(),
         }
 
