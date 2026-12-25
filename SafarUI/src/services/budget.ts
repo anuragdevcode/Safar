@@ -3,7 +3,10 @@ import type {
   BudgetBreakdown,
   BudgetConflict,
   DestinationProfile,
+  ExperienceItem,
   ItineraryStop,
+  Provenance,
+  ProvenanceStatus,
   StayOption,
   TransportOption,
   TripState,
@@ -17,27 +20,58 @@ export function getDestination(
   return catalog[trip.destinationId] ?? DESTINATIONS[trip.destinationId] ?? null;
 }
 
-export function getSelectedTransport(trip: TripState, dest: DestinationProfile): TransportOption {
+export function getSelectedTransport(
+  trip: TripState,
+  dest: DestinationProfile
+): TransportOption | null {
+  const options = dest.transportOptions ?? [];
+  if (options.length === 0) return null;
   return (
-    dest.transportOptions.find((t) => t.mode === trip.transportMode) ??
-    dest.transportOptions[0]
+    options.find((t) => t.mode === trip.transportMode && t.available !== false) ??
+    options.find((t) => t.mode === trip.transportMode) ??
+    options.find((t) => t.available !== false) ??
+    options[0]
   );
 }
 
-export function getSelectedStay(trip: TripState, dest: DestinationProfile): StayOption {
-  return (
-    dest.stayOptions.find((s) => s.style === trip.stayStyle) ??
-    dest.stayOptions[0]
-  );
+export function getSelectedStay(
+  trip: TripState,
+  dest: DestinationProfile
+): StayOption | null {
+  const options = dest.stayOptions ?? [];
+  if (options.length === 0) return null;
+  return options.find((s) => s.style === trip.stayStyle) ?? options[0];
 }
 
-export function getNights(trip: TripState, transport: TransportOption): number {
+export function isOvernightTransit(transport: TransportOption | null): boolean {
+  if (!transport || transport.available === false || transport.mode !== 'bus') return false;
+  const dep = transport.departure ?? '';
+  const arr = transport.arrival ?? '';
+  if (!/^\d{2}:\d{2}$/.test(dep) || !/^\d{2}:\d{2}$/.test(arr)) return false;
+  return dep >= '20:00' && arr < dep;
+}
+
+export function getNights(trip: TripState, transport: TransportOption | null): number {
   const baseNights = Math.max(0, trip.days - 1);
-  // Overnight buses save one night stay on short trips when days >= 3
-  if (transport.mode === 'bus' && trip.days >= 3 && transport.departure >= '20:00') {
+  // Overnight buses save one night stay on short trips when departure runs past midnight
+  if (trip.days >= 3 && isOvernightTransit(transport)) {
     return Math.max(1, baseNights - 1);
   }
   return baseNights;
+}
+
+function emptyBudget(trip: TripState): BudgetBreakdown {
+  return {
+    transportPerPerson: 0,
+    stayPerPerson: 0,
+    activitiesPerPerson: 0,
+    foodEstimatePerPerson: 0,
+    bufferPerPerson: 0,
+    totalPerPerson: 0,
+    groupTotal: 0,
+    deltaFromTarget: trip.budgetPerPerson,
+    isOverBudget: false,
+  };
 }
 
 export function computeBudget(
@@ -45,28 +79,18 @@ export function computeBudget(
   catalog: Record<string, DestinationProfile> = DESTINATIONS
 ): BudgetBreakdown {
   const dest = getDestination(trip, catalog);
-  if (!dest) {
-    return {
-      transportPerPerson: 0,
-      stayPerPerson: 0,
-      activitiesPerPerson: 0,
-      foodEstimatePerPerson: 0,
-      bufferPerPerson: 0,
-      totalPerPerson: 0,
-      groupTotal: 0,
-      deltaFromTarget: trip.budgetPerPerson,
-      isOverBudget: false,
-    };
-  }
+  if (!dest) return emptyBudget(trip);
 
   const transport = getSelectedTransport(trip, dest);
   const stay = getSelectedStay(trip, dest);
   const nights = getNights(trip, transport);
 
-  const transportPerPerson = transport.costPerPersonRoundTrip;
-  const stayPerPerson = stay.costPerPersonPerNight * nights;
+  const transportPerPerson = transport && transport.available !== false
+    ? transport.costPerPersonRoundTrip
+    : 0;
+  const stayPerPerson = stay ? stay.costPerPersonPerNight * nights : 0;
 
-  const selectedExps = dest.experiences.filter((e) =>
+  const selectedExps = (dest.experiences ?? []).filter((e) =>
     trip.selectedExperienceIds.includes(e.id)
   );
   const activitiesPerPerson = selectedExps.reduce((sum, e) => sum + e.costPerPerson, 0);
@@ -95,6 +119,73 @@ export function computeBudget(
   };
 }
 
+const PROVENANCE_RANK: Record<ProvenanceStatus, number> = {
+  unavailable: 0,
+  estimate: 1,
+  sandbox: 2,
+  open: 3,
+  live: 4,
+};
+
+export function inferProvenanceStatus(item: {
+  provenance?: Provenance;
+  confidence?: string;
+  available?: boolean;
+}): ProvenanceStatus {
+  if (item.available === false) return 'unavailable';
+  if (item.provenance) {
+    if (item.provenance.isSandbox && item.provenance.status === 'live') return 'sandbox';
+    return item.provenance.status;
+  }
+  if (item.confidence === 'verified') return 'live';
+  return 'estimate';
+}
+
+export function summarizeTripProvenance(
+  trip: TripState,
+  catalog: Record<string, DestinationProfile> = DESTINATIONS
+): Provenance | undefined {
+  const dest = getDestination(trip, catalog);
+  if (!dest) return undefined;
+  const transport = getSelectedTransport(trip, dest);
+  const stay = getSelectedStay(trip, dest);
+  const items = [transport, stay].filter(Boolean) as (TransportOption | StayOption)[];
+  if (items.length === 0) return undefined;
+
+  const statuses = items.map(inferProvenanceStatus);
+  const worst = statuses.reduce((acc, s) =>
+    PROVENANCE_RANK[s] < PROVENANCE_RANK[acc] ? s : acc
+  );
+  const isSandbox = items.some((i) => i.provenance?.isSandbox || i.provenance?.status === 'sandbox');
+  const providers = Array.from(
+    new Set(
+      items
+        .map((i) => i.provenance?.provider ?? i.source)
+        .filter((v): v is string => Boolean(v))
+    )
+  );
+  const retrievedAt = items
+    .map((i) => i.provenance?.retrievedAt ?? i.retrievedAt)
+    .filter((v): v is string => Boolean(v))
+    .sort()
+    .at(-1) ?? new Date().toISOString();
+
+  return {
+    status: isSandbox && worst === 'live' ? 'sandbox' : worst,
+    provider: providers.length > 0 ? providers.join(' · ') : 'Safar estimates',
+    source:
+      worst === 'live' && !isSandbox
+        ? 'Live provider quotes'
+        : isSandbox
+          ? 'Sandbox test data — verify live fares before booking'
+          : worst === 'open'
+            ? 'Open-data sources with indicative rates'
+            : 'Estimated planning ranges — verify before booking',
+    isSandbox,
+    retrievedAt,
+  };
+}
+
 export function detectBudgetConflict(
   trip: TripState,
   catalog: Record<string, DestinationProfile> = DESTINATIONS
@@ -110,9 +201,15 @@ export function detectBudgetConflict(
 
   const alternatives: BudgetConflict['alternatives'] = [];
 
-  const cheaperTransport = [...dest.transportOptions]
-    .filter((t) => t.costPerPersonRoundTrip < currentTransport.costPerPersonRoundTrip)
-    .sort((a, b) => a.costPerPersonRoundTrip - b.costPerPersonRoundTrip)[0];
+  const cheaperTransport = currentTransport
+    ? [...(dest.transportOptions ?? [])]
+        .filter(
+          (t) =>
+            t.available !== false &&
+            t.costPerPersonRoundTrip < currentTransport.costPerPersonRoundTrip
+        )
+        .sort((a, b) => a.costPerPersonRoundTrip - b.costPerPersonRoundTrip)[0]
+    : undefined;
 
   if (cheaperTransport) {
     const save = breakdown.totalPerPerson - computeBudget({ ...trip, transportMode: cheaperTransport.mode }, catalog).totalPerPerson;
@@ -125,9 +222,11 @@ export function detectBudgetConflict(
     });
   }
 
-  const cheaperStay = [...dest.stayOptions]
-    .filter((s) => s.costPerPersonPerNight < currentStay.costPerPersonPerNight)
-    .sort((a, b) => a.costPerPersonPerNight - b.costPerPersonPerNight)[0];
+  const cheaperStay = currentStay
+    ? [...(dest.stayOptions ?? [])]
+        .filter((s) => s.costPerPersonPerNight < currentStay.costPerPersonPerNight)
+        .sort((a, b) => a.costPerPersonPerNight - b.costPerPersonPerNight)[0]
+    : undefined;
 
   if (cheaperStay) {
     const save = breakdown.totalPerPerson - computeBudget({ ...trip, stayStyle: cheaperStay.style }, catalog).totalPerPerson;
@@ -175,7 +274,8 @@ export function detectBudgetConflict(
 
 export function buildItinerary(
   trip: TripState,
-  catalog: Record<string, DestinationProfile> = DESTINATIONS
+  catalog: Record<string, DestinationProfile> = DESTINATIONS,
+  overrideExperiences?: ExperienceItem[]
 ): ItineraryStop[] {
   if (trip.customItinerary && trip.customItinerary.length > 0) {
     return trip.customItinerary;
@@ -186,42 +286,50 @@ export function buildItinerary(
 
   const transport = getSelectedTransport(trip, dest);
   const stay = getSelectedStay(trip, dest);
-  const selectedExps = dest.experiences.filter((e) =>
+  const expPool =
+    overrideExperiences && overrideExperiences.length > 0
+      ? overrideExperiences
+      : dest.experiences ?? [];
+  const selectedExps = expPool.filter((e) =>
     trip.selectedExperienceIds.includes(e.id)
   );
   const changedSet = new Set(trip.lastChange?.affectedIds ?? []);
 
   const stops: ItineraryStop[] = [];
 
-  stops.push({
-    id: `stop-dep-${transport.id}`,
-    day: 1,
-    time: transport.departure,
-    title: `${transport.originHub} → ${transport.destinationHub}`,
-    area: transport.label,
-    note: transport.pros,
-    duration: transport.duration,
-    costPerPerson: transport.oneWayCost,
-    category: 'transit',
-    coords: transport.routePoints[0] ?? dest.coords,
-    confidence: transport.confidence,
-    changedTag: changedSet.has('transport') ? 'Updated' : undefined,
-  });
+  if (transport) {
+    stops.push({
+      id: `stop-dep-${transport.id}`,
+      day: 1,
+      time: /^\d{2}:\d{2}$/.test(transport.departure) ? transport.departure : '08:00',
+      title: `${transport.originHub} → ${transport.destinationHub}`,
+      area: transport.label,
+      note: transport.pros,
+      duration: transport.duration,
+      costPerPerson: transport.oneWayCost,
+      category: 'transit',
+      coords: transport.routePoints[0] ?? dest.coords,
+      confidence: transport.confidence,
+      changedTag: changedSet.has('transport') ? 'Updated' : undefined,
+    });
+  }
 
-  stops.push({
-    id: `stop-stay-${stay.id}`,
-    day: 1,
-    time: transport.arrival,
-    title: `Arrive & drop bags at ${stay.name}`,
-    area: stay.area,
-    note: stay.summary,
-    duration: '45m',
-    costPerPerson: stay.costPerPersonPerNight * getNights(trip, transport),
-    category: 'stay',
-    coords: stay.coords,
-    confidence: stay.confidence,
-    changedTag: changedSet.has('stay') ? 'Updated' : undefined,
-  });
+  if (stay) {
+    stops.push({
+      id: `stop-stay-${stay.id}`,
+      day: 1,
+      time: transport && /^\d{2}:\d{2}$/.test(transport.arrival) ? transport.arrival : '14:00',
+      title: `Arrive & drop bags at ${stay.name}`,
+      area: stay.area,
+      note: stay.summary,
+      duration: '45m',
+      costPerPerson: stay.costPerPersonPerNight * getNights(trip, transport),
+      category: 'stay',
+      coords: stay.coords,
+      confidence: stay.confidence,
+      changedTag: changedSet.has('stay') ? 'Updated' : undefined,
+    });
+  }
 
   const sortedExps = [...selectedExps].sort((a, b) => {
     if (a.dayHint !== b.dayHint) return a.dayHint - b.dayHint;
@@ -246,21 +354,25 @@ export function buildItinerary(
     });
   }
 
-  const returnDay = trip.days;
-  stops.push({
-    id: `stop-ret-${transport.id}`,
-    day: returnDay,
-    time: transport.mode === 'bus' ? '21:30' : '18:00',
-    title: `Return to ${trip.origin}`,
-    area: transport.destinationHub,
-    note: `${transport.label} · allow 30m buffer for boarding.`,
-    duration: transport.duration,
-    costPerPerson: transport.oneWayCost,
-    category: 'transit',
-    coords: dest.coords,
-    confidence: transport.confidence,
-    changedTag: changedSet.has('transport') ? 'Updated' : undefined,
-  });
+  if (transport) {
+    const returnDay = trip.days;
+    const returnTime =
+      transport.mode === 'bus' ? '21:30' : transport.mode === 'flight' ? '17:00' : '18:00';
+    stops.push({
+      id: `stop-ret-${transport.id}`,
+      day: returnDay,
+      time: returnTime,
+      title: `Return to ${trip.origin}`,
+      area: transport.destinationHub,
+      note: `${transport.label} · allow 30m buffer for boarding.`,
+      duration: transport.duration,
+      costPerPerson: transport.oneWayCost,
+      category: 'transit',
+      coords: dest.coords,
+      confidence: transport.confidence,
+      changedTag: changedSet.has('transport') ? 'Updated' : undefined,
+    });
+  }
 
   return stops.sort((a, b) => {
     if (a.day !== b.day) return a.day - b.day;

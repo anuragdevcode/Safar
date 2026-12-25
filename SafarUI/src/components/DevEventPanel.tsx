@@ -4,7 +4,10 @@ import { Bug, Play, Send, Trash2, X, StopCircle, AlertTriangle } from 'lucide-re
 import { useSafarStore } from '../store/useSafarStore';
 import { listRegisteredUiActions, runUiAction } from '../actions/uiActionRegistry';
 import { dispatchAgentEvent, dispatchEventBatch } from '../services/eventDispatcher';
-import { buildScriptedJourneyEvents } from '../services/mockBackend';
+import {
+  buildDynamicDestinationDemoEvents,
+  buildScriptedJourneyEvents,
+} from '../services/mockBackend';
 import { emitUserIntent } from '../services/intentRouter';
 
 /**
@@ -42,9 +45,9 @@ export function DevEventPanel() {
 
   const actions = listRegisteredUiActions();
 
-  const handleRunScript = async () => {
+  const handleRunScript = async (builder: (sid: string) => unknown[] = buildScriptedJourneyEvents) => {
     setRunningScript(true);
-    const events = buildScriptedJourneyEvents(agent.sessionId);
+    const events = builder(agent.sessionId);
     for (const evt of events) {
       await dispatchAgentEvent(evt);
       await new Promise((r) => window.setTimeout(r, 220));
@@ -136,11 +139,19 @@ export function DevEventPanel() {
                     <button
                       type="button"
                       disabled={runningScript}
-                      onClick={() => void handleRunScript()}
+                      onClick={() => void handleRunScript(buildScriptedJourneyEvents)}
                       className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--color-accent)] px-3 font-semibold text-[var(--color-accent-ink)] disabled:opacity-50"
                     >
                       <Play className="h-3.5 w-3.5" aria-hidden="true" />
                       {runningScript ? 'Playing...' : 'Run scripted journey'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={runningScript}
+                      onClick={() => void handleRunScript(buildDynamicDestinationDemoEvents)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-2.5 font-medium text-[var(--color-ink)] disabled:opacity-50 hover:border-[var(--color-ink)]"
+                    >
+                      Dynamic Kyoto demo
                     </button>
                     <button
                       type="button"

@@ -15,6 +15,7 @@ import { DESTINATION_LIST } from '../data/destinations';
 import type {
   BudgetBreakdown,
   BudgetConflict,
+  DestinationProfile,
   ExperienceCategory,
   TransportMode,
   TripState,
@@ -26,6 +27,7 @@ interface ContextualControlsProps {
   budget: BudgetBreakdown;
   conflict: BudgetConflict | null;
   canUndo: boolean;
+  destinationsById?: Record<string, DestinationProfile>;
   onUpdate: (patch: Partial<TripState>, label: string) => void;
   onApplyConflictAlternative: (alt: BudgetConflict['alternatives'][number]) => void;
   onUndo: () => void;
@@ -53,6 +55,7 @@ export function ContextualControls({
   budget,
   conflict,
   canUndo,
+  destinationsById,
   onUpdate,
   onApplyConflictAlternative,
   onUndo,
@@ -60,7 +63,18 @@ export function ContextualControls({
   onChangeDestination,
 }: ContextualControlsProps) {
   const [openPopover, setOpenPopover] = useState<'route' | 'travellers' | 'date' | 'budget' | 'prefs' | null>(null);
-  const currentDest = DESTINATION_LIST.find((d) => d.id === trip.destinationId) ?? null;
+  const destinationList = destinationsById
+    ? Object.values(destinationsById)
+    : DESTINATION_LIST;
+  const currentDest =
+    (trip.destinationId
+      ? (destinationsById?.[trip.destinationId] ?? destinationList.find((d) => d.id === trip.destinationId))
+      : null) ?? null;
+  const maxSlider = Math.max(
+    18000,
+    Math.ceil(Math.max(trip.budgetPerPerson, budget.totalPerPerson, currentDest?.typicalWeekendBudget ?? 0) * 1.6 / 1000) * 1000
+  );
+  const durationPresets = Array.from(new Set([2, 3, 5, 7, trip.days])).sort((a, b) => a - b).slice(0, 5);
 
   const toggle = (key: typeof openPopover) => {
     setOpenPopover((prev) => (prev === key ? null : key));
@@ -173,17 +187,35 @@ export function ContextualControls({
                   <label className="block text-[0.75rem] text-[var(--color-ink-secondary)] mb-1.5">
                     Departing from
                   </label>
-                  <select
-                    value={trip.origin}
-                    onChange={(e) => onUpdate({ origin: e.target.value }, `Origin: ${e.target.value}`)}
+                  <input
+                    type="text"
+                    list="safar-origin-cities"
+                    defaultValue={trip.origin}
+                    key={trip.origin}
+                    onBlur={(e) => {
+                      const next = e.target.value.trim();
+                      if (next && next !== trip.origin) {
+                        onUpdate({ origin: next }, `Origin: ${next}`);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const next = e.currentTarget.value.trim();
+                        if (next && next !== trip.origin) {
+                          onUpdate({ origin: next }, `Origin: ${next}`);
+                        }
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    placeholder="Any city (e.g. Kochi, Delhi, London)"
                     className="h-9 w-full rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-canvas)] px-2.5 text-[0.875rem] text-[var(--color-ink)]"
-                  >
-                    {['Delhi', 'Mumbai', 'Bengaluru', 'Chandigarh', 'Jaipur', 'Pune'].map((city) => (
-                      <option key={city} value={city}>
-                        {city}
-                      </option>
+                  />
+                  <datalist id="safar-origin-cities">
+                    {['Delhi', 'Mumbai', 'Bengaluru', 'Hyderabad', 'Chennai', 'Kolkata', 'Kochi', 'Chandigarh', 'Jaipur', 'Pune', 'Ahmedabad', 'London', 'Singapore', 'Dubai'].map((city) => (
+                      <option key={city} value={city} />
                     ))}
-                  </select>
+                  </datalist>
                 </div>
                 <div>
                   <label className="block text-[0.75rem] text-[var(--color-ink-secondary)] mb-1.5">
@@ -197,9 +229,9 @@ export function ContextualControls({
                     className="h-9 w-full rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-canvas)] px-2.5 text-[0.875rem] text-[var(--color-ink)]"
                   >
                     <option value="">Open to suggestions</option>
-                    {DESTINATION_LIST.map((d) => (
+                    {destinationList.map((d) => (
                       <option key={d.id} value={d.id}>
-                        {d.name}, {d.region}
+                        {d.name}, {d.region}{d.country && d.country !== d.region ? ` (${d.country})` : ''}
                       </option>
                     ))}
                   </select>
@@ -270,9 +302,17 @@ export function ContextualControls({
                   ))}
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-border)] pt-3">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[0.8125rem] text-[var(--color-ink-secondary)]">Duration</span>
-                    {[2, 3, 4].map((d) => (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[0.8125rem] text-[var(--color-ink-secondary)] mr-0.5">Duration</span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdate({ days: Math.max(1, trip.days - 1), customItinerary: null }, `${Math.max(1, trip.days - 1)} days`)}
+                      aria-label="Decrease days"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-canvas)] text-[var(--color-ink)] hover:border-[var(--color-border-strong)]"
+                    >
+                      <Minus className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                    {durationPresets.map((d) => (
                       <button
                         key={d}
                         type="button"
@@ -286,6 +326,14 @@ export function ContextualControls({
                         {d}d
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={() => onUpdate({ days: Math.min(30, trip.days + 1), customItinerary: null }, `${Math.min(30, trip.days + 1)} days`)}
+                      aria-label="Increase days"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-canvas)] text-[var(--color-ink)] hover:border-[var(--color-border-strong)]"
+                    >
+                      <Plus className="h-3 w-3" aria-hidden="true" />
+                    </button>
                   </div>
                   <select
                     value={trip.dateFlexibility}
@@ -319,8 +367,8 @@ export function ContextualControls({
                   id="safar-budget-slider"
                   type="range"
                   min={500}
-                  max={currentDest?.country === 'Japan' ? 180000 : Math.max(18000, trip.budgetPerPerson)}
-                  step={250}
+                  max={maxSlider}
+                  step={maxSlider > 50000 ? 1000 : 250}
                   value={trip.budgetPerPerson}
                   onChange={(e) =>
                     onUpdate({ budgetPerPerson: Number(e.target.value) }, 'Adjusted budget')

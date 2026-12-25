@@ -282,7 +282,7 @@ export function SafarMap({
       const showLabel =
         pin.active ||
         pin.kind === 'origin' ||
-        (pin.kind === 'destination' && (destination !== null || pin.id === 'kasol' || pin.id === 'jaipur' || pin.id === 'gokarna' || pin.id === 'udaipur'));
+        pin.kind === 'destination';
 
       const classes = [
         'safar-pin-button',
@@ -398,10 +398,9 @@ export function SafarMap({
         if (!destination) {
           if (candidateDestinations.length > 0) {
             const pts: [number, number][] = candidateDestinations.map((d) => [d.coords.lat, d.coords.lng]);
-            pts.push([28.6692, 77.2295]);
-            safeFit(pts, 6);
+            safeFit(pts, candidateDestinations.length === 1 ? 8 : 6);
           } else {
-            map.setView([26.8, 77.2], 5, { animate: hasFittedOnceRef.current });
+            map.setView(INDIA_CENTER, 4, { animate: hasFittedOnceRef.current });
             hasFittedOnceRef.current = true;
           }
           return;
@@ -451,8 +450,14 @@ export function SafarMap({
     const map = mapRef.current;
     if (!map) return;
     if (!destination) {
-      map.flyTo([26.8, 77.2], 5, { duration: 0.6 });
-    } else if (showRoute && activeTransport) {
+      if (candidateDestinations.length > 0) {
+        const pts = candidateDestinations.map((d) => [d.coords.lat, d.coords.lng] as [number, number]);
+        if (pts.length === 1) map.flyTo(pts[0], 8, { duration: 0.6 });
+        else map.flyToBounds(L.latLngBounds(pts).pad(0.24), { duration: 0.6 });
+      } else {
+        map.flyTo(INDIA_CENTER, 4, { duration: 0.6 });
+      }
+    } else if (showRoute && activeTransport && activeTransport.routePoints.length > 1) {
       const bounds = L.latLngBounds(
         activeTransport.routePoints.map((p) => [p.lat, p.lng] as [number, number])
       );
@@ -462,6 +467,8 @@ export function SafarMap({
         experiences.map((e) => [e.coords.lat, e.coords.lng] as [number, number])
       );
       map.flyToBounds(bounds.pad(0.26), { duration: 0.6 });
+    } else {
+      map.flyTo([destination.coords.lat, destination.coords.lng], 11, { duration: 0.6 });
     }
   };
 
@@ -513,7 +520,11 @@ export function SafarMap({
       <div className="safar-glass pointer-events-none absolute left-3 top-3 z-20 flex items-center gap-2 rounded-[var(--radius-full)] px-3 py-1.5">
         <Compass className="h-3.5 w-3.5 text-[var(--color-ink)]" aria-hidden="true" />
         <span className="font-meta text-[11px] font-medium text-[var(--color-ink)]">
-          {destination ? destination.coordLabel : '26.8000° N, 77.2000° E'}
+          {destination
+            ? destination.coordLabel
+            : candidateDestinations[0]
+              ? `${candidateDestinations.length} places mapped`
+              : 'World view'}
         </span>
       </div>
 

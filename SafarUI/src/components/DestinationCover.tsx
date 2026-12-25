@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Images, Sparkles } from 'lucide-react';
 import type { DestinationProfile, WeatherProfile } from '../types/trip';
+import { DEFAULT_DESTINATION_IMAGE, SafeImage } from './PriceSourceBadge';
 
 interface DestinationCoverProps {
   destination: DestinationProfile;
@@ -26,6 +27,12 @@ const IMAGE_LABELS: Record<string, string> = {
   '/images/udaipur.jpg': 'Lake Pichola',
 };
 
+function labelForCover(url: string, destinationName: string, index?: number): string {
+  if (IMAGE_LABELS[url]) return IMAGE_LABELS[url];
+  if (index !== undefined) return `${destinationName} view ${index + 1}`;
+  return `${destinationName} cover`;
+}
+
 export function DestinationCover({
   destination,
   coverImage,
@@ -35,9 +42,21 @@ export function DestinationCover({
   compact = false,
 }: DestinationCoverProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [resolvedCover, setResolvedCover] = useState(coverImage || DEFAULT_DESTINATION_IMAGE);
+
+  useEffect(() => {
+    setResolvedCover(coverImage || DEFAULT_DESTINATION_IMAGE);
+  }, [coverImage]);
 
   const isDefaultAi = coverImage === destination.heroImage;
-  const gallery = destination.galleryImages.length > 0 ? destination.galleryImages : [destination.heroImage];
+  const gallery =
+    destination.galleryImages.length > 0
+      ? destination.galleryImages
+      : [destination.heroImage || DEFAULT_DESTINATION_IMAGE];
+  const weatherSourceLabel =
+    weather?.provenance?.provider ??
+    weather?.source ??
+    (weather?.confidence === 'sample' ? 'Seasonal sample' : 'Weather forecast');
 
   return (
     <motion.div
@@ -51,9 +70,14 @@ export function DestinationCover({
       >
         <AnimatePresence mode="wait">
           <motion.img
-            key={coverImage}
-            src={coverImage}
+            key={resolvedCover}
+            src={resolvedCover}
             alt={`${destination.name}, ${destination.region}`}
+            onError={() => {
+              if (resolvedCover !== DEFAULT_DESTINATION_IMAGE) {
+                setResolvedCover(DEFAULT_DESTINATION_IMAGE);
+              }
+            }}
             initial={{ opacity: 0.45, scale: 1.03 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0.45 }}
@@ -96,10 +120,10 @@ export function DestinationCover({
                 className="safar-glass-strong w-[248px] rounded-[var(--radius-lg)] p-2.5"
               >
                 <p className="px-1 pb-2 text-[0.72rem] text-[var(--color-ink-secondary)]">
-                  Safar chose <strong className="text-[var(--color-ink)]">{IMAGE_LABELS[destination.heroImage] ?? 'morning light'}</strong>. Swap cover:
+                  Safar chose <strong className="text-[var(--color-ink)]">{labelForCover(destination.heroImage, destination.name)}</strong>. Swap cover:
                 </p>
                 <div className="grid grid-cols-2 gap-1.5">
-                  {gallery.slice(0, 4).map((url) => {
+                  {gallery.slice(0, 4).map((url, idx) => {
                     const active = url === coverImage;
                     return (
                       <button
@@ -113,9 +137,9 @@ export function DestinationCover({
                           active ? 'border-[var(--color-accent)]' : 'border-[var(--color-border)]'
                         }`}
                       >
-                        <img
+                        <SafeImage
                           src={url}
-                          alt={IMAGE_LABELS[url] ?? destination.name}
+                          alt={labelForCover(url, destination.name, idx)}
                           className="aspect-[16/10] w-full object-cover"
                         />
                         {active && (
@@ -156,10 +180,17 @@ export function DestinationCover({
               <p className="font-meta font-medium">
                 {weather.tempLow}° to {weather.tempHigh}°C
               </p>
-              <p className="font-eyebrow text-[0.625rem] opacity-85 mt-0.5">{weather.monthLabel || month} · {weather.confidence === 'sample' ? 'Seasonal sample' : 'Open-Meteo'}</p>
+              <p className="font-eyebrow text-[0.625rem] opacity-85 mt-0.5">
+                {weather.monthLabel || month} · {weatherSourceLabel}
+              </p>
             </div>
           )}
         </div>
+        {destination.photoAttribution && !compact && (
+          <p className="relative z-10 mt-1 text-right font-meta text-[0.625rem] text-[var(--color-paper-raised)]/65">
+            {destination.photoAttribution}
+          </p>
+        )}
       </div>
     </motion.div>
   );

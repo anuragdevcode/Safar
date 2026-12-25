@@ -1,7 +1,8 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { Minus, Plus, Route as RouteIcon, ShieldCheck, Utensils, Sun } from 'lucide-react';
-import type { BudgetBreakdown, DestinationProfile, TripState, WeatherProfile } from '../types/trip';
+import type { BudgetBreakdown, DestinationProfile, Provenance, TripState, WeatherProfile } from '../types/trip';
 import { TravellerFigure, WeatherGlyph } from './DimensionalIcons';
+import { PriceSourceBadge } from './PriceSourceBadge';
 import { formatINR } from '../services/budget';
 
 interface LiveJourneyBoardProps {
@@ -9,6 +10,7 @@ interface LiveJourneyBoardProps {
   destination: DestinationProfile;
   weather: WeatherProfile | null;
   budget: BudgetBreakdown;
+  pricingProvenance?: Provenance;
   onChangeTravellers: (count: number) => void;
   onOpenBudgetControl: () => void;
 }
@@ -26,12 +28,16 @@ export function LiveJourneyBoard({
   destination,
   weather,
   budget,
+  pricingProvenance,
   onChangeTravellers,
   onOpenBudgetControl,
 }: LiveJourneyBoardProps) {
   const showCrew = trip.phase !== 'conversation' || trip.travellers !== 2;
   const maxShown = Math.min(trip.travellers, 6);
   const extraCount = trip.travellers - maxShown;
+  const distanceKm =
+    destination.distanceFromOriginKm ??
+    (/^(new )?delhi$/i.test(trip.origin.trim()) ? destination.distanceFromDelhiKm : undefined);
 
   const total = Math.max(budget.totalPerPerson, 1);
   const segments = [
@@ -131,13 +137,14 @@ export function LiveJourneyBoard({
                 {weather ? `${weather.tempLow}° to ${weather.tempHigh}°` : 'Mild'}
               </p>
             </div>
-            <WeatherGlyph cool />
+            <WeatherGlyph cool={weather ? weather.tempHigh < 22 : true} />
           </div>
 
           <div className="mt-2.5 flex items-center gap-1.5 text-[0.75rem] text-[var(--color-ink-secondary)]">
             <RouteIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" aria-hidden="true" />
             <span className="truncate font-meta">
-              {trip.origin} to {destination.name} {/^(new )?delhi$/i.test(trip.origin) && '(' + destination.distanceFromDelhiKm + ' km)'}
+              {trip.origin} to {destination.name}
+              {distanceKm !== undefined ? ` (${Math.round(distanceKm)} km)` : ''}
             </span>
           </div>
           <p className="mt-1 text-[0.72rem] text-[var(--color-ink-secondary)] leading-snug">
@@ -192,9 +199,19 @@ export function LiveJourneyBoard({
             </div>
           </div>
 
-          <p className="font-meta text-[0.72rem] text-[var(--color-ink-secondary)]">
-            Group total: {formatINR(budget.groupTotal)}
-          </p>
+          <div className="flex w-full items-center justify-between gap-2">
+            <p className="font-meta text-[0.72rem] text-[var(--color-ink-secondary)]">
+              Group total: {formatINR(budget.groupTotal)}
+            </p>
+            {pricingProvenance && (
+              <PriceSourceBadge
+                provenance={pricingProvenance}
+                showProvider={false}
+                showFreshness={false}
+                compact
+              />
+            )}
+          </div>
         </motion.button>
       </div>
 

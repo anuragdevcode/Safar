@@ -1,7 +1,9 @@
+import { useEffect, useRef } from 'react';
 import { motion } from 'motion/react';
-import { ArrowRight, Sparkles } from 'lucide-react';
+import { ArrowRight, ExternalLink, Sparkles } from 'lucide-react';
 import type { TransportMode, TransportOption } from '../types/trip';
 import { TransitEmblem } from './DimensionalIcons';
+import { PriceSourceBadge, resolveProvenanceStatus } from './PriceSourceBadge';
 import { formatINR } from '../services/budget';
 
 interface TransitTicketProps {
@@ -11,36 +13,29 @@ interface TransitTicketProps {
   destName: string;
   travellers: number;
   highlightChanged?: boolean;
+  activeTargetId?: string | null;
   onSelectMode: (mode: TransportMode) => void;
   savesNight?: boolean;
 }
 
-const SHORT_CODES: Record<string, string> = {
+const KNOWN_HUB_CODES: Record<string, string> = {
   Delhi: 'DEL',
   'Delhi ISBT': 'ISBT',
   'New Delhi Jn': 'NDLS',
-  'Central Delhi': 'DEL',
   'Delhi IGI (T3)': 'DEL',
   'Delhi NZM': 'NZM',
   'Delhi Majnu Ka Tila': 'MKT',
   'Delhi Jn': 'DLI',
-  Rishikesh: 'RSH',
-  'Rishikesh Bus Stand': 'RSH',
-  'Haridwar → Tapovan': 'HW',
-  'Tapovan Guesthouse': 'RSH',
-  'Jolly Grant → Rishikesh': 'DED',
-  'Dehradun → Landour': 'DDN',
-  Jaipur: 'JAI',
-  'Jaipur Sindhi Camp': 'JPR',
   'Jaipur Jn': 'JP',
-  'Kasol Bridge': 'KSL',
-  'Gokarna Road': 'GOK',
-  'Goa → Gokarna': 'GOI',
   'Udaipur City': 'UDZ',
 };
 
 function codeOf(label: string, fallback: string): string {
-  return SHORT_CODES[label] ?? fallback.slice(0, 3).toUpperCase();
+  const iataMatch = label.match(/\(([A-Z]{3})\)/);
+  if (iataMatch) return iataMatch[1];
+  if (KNOWN_HUB_CODES[label]) return KNOWN_HUB_CODES[label];
+  const clean = (label || fallback).replace(/[^A-Za-z]/g, '');
+  return (clean.slice(0, 3) || fallback.slice(0, 3) || 'SRC').toUpperCase();
 }
 
 /** Deterministic crisp barcode bars (sample pass visual) */
@@ -90,71 +85,87 @@ export function TransitTicket({
   destName,
   travellers,
   highlightChanged = false,
+  activeTargetId = null,
   onSelectMode,
   savesNight = false,
 }: TransitTicketProps) {
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const isHighlighted = highlightChanged || activeTargetId === transport.id;
+  const provStatus = resolveProvenanceStatus(transport);
+  const isUnavailable = provStatus === 'unavailable';
   const originCode = codeOf(transport.originHub, originName);
   const destCode = codeOf(transport.destinationHub, destName);
 
-  // Per-mode visual identity (Apple Wallet / Flighty / Swiss Rail / Intercity Coach / Road Pass)
+  useEffect(() => {
+    if (activeTargetId === transport.id) {
+      cardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [activeTargetId, transport.id]);
+
+  // Per-mode visual identity derived strictly from transport fields (never fabricated hubs/seats)
+  const stopsText =
+    transport.stops === undefined
+      ? 'Check live'
+      : transport.stops === 0
+        ? 'Non-stop'
+        : `${transport.stops} ${transport.stops === 1 ? 'stop' : 'stops'}`;
+
   const theme = {
     flight: {
-      badge: 'Boarding pass',
+      badge: 'Flight pass',
       headerBg: 'var(--color-ink)',
       headerInk: 'var(--color-canvas)',
-      stripe: 'var(--color-ink)',
-      tag: 'Air est.',
-      refLabel: 'Terminal',
-      refVal: 'T3 / IGI',
-      slotLabel: 'Boarding',
-      slotVal: '07:35',
-      seatLabel: 'Cabin',
-      seatVal: 'Eco',
+      tag: transport.serviceNumber || 'Air',
+      refLabel: 'Carrier',
+      refVal: transport.carrier || transport.label.split('·')[0].trim(),
+      slotLabel: 'Departs',
+      slotVal: transport.departure || 'Check live',
+      seatLabel: 'Stops',
+      seatVal: stopsText,
     },
     train: {
       badge: 'Rail ticket',
       headerBg: 'var(--color-forest)',
       headerInk: 'var(--color-forest-ink)',
-      stripe: 'var(--color-forest)',
-      tag: 'Rail 12055',
-      refLabel: 'Coach',
-      refVal: 'CC (est.)',
+      tag: transport.serviceNumber || 'Rail',
+      refLabel: 'Service',
+      refVal: transport.serviceNumber || transport.carrier || 'Rail route',
       slotLabel: 'Departs',
-      slotVal: transport.departure,
-      seatLabel: 'Platform',
-      seatVal: 'Check live',
+      slotVal: transport.departure || 'Check live',
+      seatLabel: 'Arrives',
+      seatVal: transport.arrival || 'Check live',
     },
     bus: {
-      badge: 'Volvo sleeper pass',
+      badge: 'Intercity bus pass',
       headerBg: 'var(--color-accent)',
       headerInk: 'var(--color-accent-ink)',
-      stripe: 'var(--color-accent)',
-      tag: 'AC Volvo',
+      tag: transport.carrier || 'Coach',
       refLabel: 'Pickup',
-      refVal: transport.originHub.replace('Delhi ', ''),
-      slotLabel: 'Seat',
-      slotVal: 'U-4 (est.)',
+      refVal: transport.originHub || originName,
+      slotLabel: 'Departs',
+      slotVal: transport.departure || 'Check live',
       seatLabel: 'Overnight',
-      seatVal: savesNight ? 'Saves 1n' : 'Direct',
+      seatVal: savesNight ? 'Saves 1n' : transport.duration || 'Direct',
     },
     cab: {
       badge: 'Private road pass',
       headerBg: 'var(--color-sand)',
       headerInk: 'var(--color-ink)',
-      stripe: 'var(--color-border-strong)',
-      tag: 'Highway NH',
+      tag: 'Road',
       refLabel: 'Vehicle',
-      refVal: 'SUV (4+)',
+      refVal: transport.carrier || 'Private cab',
       slotLabel: 'Split',
-      slotVal: `${travellers} ways`,
+      slotVal: `${travellers} ${travellers === 1 ? 'person' : 'ways'}`,
       seatLabel: 'Group total',
-      seatVal: formatINR(transport.costPerPersonRoundTrip * travellers),
+      seatVal: isUnavailable
+        ? 'Unavailable'
+        : formatINR(transport.costPerPersonRoundTrip * travellers),
     },
   }[transport.mode];
 
   const notchStyle = {
     backgroundColor: 'var(--color-canvas)',
-    borderColor: highlightChanged ? 'var(--color-accent)' : 'var(--color-border-strong)',
+    borderColor: isHighlighted ? 'var(--color-accent)' : 'var(--color-border-strong)',
   };
 
   return (
@@ -164,15 +175,19 @@ export function TransitTicket({
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           {options.map((opt) => {
             const active = opt.mode === transport.mode;
-            const lowestCost = Math.min(...options.map((o) => o.costPerPersonRoundTrip));
-            const isCheapest = opt.costPerPersonRoundTrip === lowestCost;
+            const optStatus = resolveProvenanceStatus(opt);
+            const pricedOptions = options.filter((o) => o.available !== false && o.costPerPersonRoundTrip > 0);
+            const lowestCost = pricedOptions.length > 0
+              ? Math.min(...pricedOptions.map((o) => o.costPerPersonRoundTrip))
+              : Infinity;
+            const isCheapest = opt.available !== false && opt.costPerPersonRoundTrip === lowestCost;
             return (
               <button
                 key={opt.id}
                 type="button"
                 onClick={() => onSelectMode(opt.mode)}
                 className={`flex items-center gap-2 rounded-[var(--radius-md)] border px-2.5 py-2 text-left transition-colors ${
-                  active
+                  active || activeTargetId === opt.id
                     ? 'border-[var(--color-ink)] bg-[var(--color-paper-raised)] shadow-[var(--shadow-subtle)]'
                     : 'border-[var(--color-border)] bg-[var(--color-surface)]/55 hover:border-[var(--color-border-strong)]'
                 }`}
@@ -188,7 +203,9 @@ export function TransitTicket({
                     )}
                   </div>
                   <p className="font-meta text-[0.7rem] text-[var(--color-ink-secondary)]">
-                    {formatINR(opt.costPerPersonRoundTrip)}
+                    {optStatus === 'unavailable'
+                      ? 'N/A'
+                      : `${formatINR(opt.costPerPersonRoundTrip)}${optStatus === 'live' ? ' · live' : optStatus === 'sandbox' ? ' · test' : ''}`}
                   </p>
                 </div>
               </button>
@@ -199,12 +216,15 @@ export function TransitTicket({
 
       {/* Realistic side-notched, mode-distinct transit ticket */}
       <motion.div
+        ref={cardRef}
         key={transport.id}
         initial={{ opacity: 0, y: 8, scale: 0.99 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
         className={`relative overflow-hidden rounded-[var(--radius-lg)] border bg-[var(--color-paper-raised)] shadow-[var(--shadow-subtle)] ${
-          highlightChanged ? 'border-[var(--color-accent)]' : 'border-[var(--color-border-strong)]'
+          isHighlighted
+            ? 'border-[var(--color-accent)] ring-2 ring-[var(--color-accent)]/35'
+            : 'border-[var(--color-border-strong)]'
         }`}
       >
         {/* Distinctive mode header band */}
@@ -220,20 +240,22 @@ export function TransitTicket({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {savesNight && transport.mode === 'bus' && (
+          <div className="flex flex-wrap items-center gap-2">
+            {savesNight && transport.mode === 'bus' && !isUnavailable && (
               <span className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--color-ink)] px-2 py-0.5 text-[0.6875rem] font-medium text-[var(--color-canvas)]">
                 <Sparkles className="h-3 w-3 text-[var(--color-accent)]" aria-hidden="true" />
                 Saves 1 stay night
               </span>
             )}
-            <span className="rounded-[var(--radius-sm)] border border-current/25 px-2 py-0.5 font-meta text-[0.6875rem] font-medium">
-              {transport.confidence === 'verified'
-                ? 'Live price'
-                : transport.confidence === 'sample'
-                  ? 'Sample est.'
-                  : 'Est. fare'}
-            </span>
+            <PriceSourceBadge
+              provenance={transport.provenance}
+              confidence={transport.confidence}
+              available={transport.available}
+              source={transport.source}
+              retrievedAt={transport.retrievedAt}
+              inverted
+              compact
+            />
           </div>
         </div>
 
@@ -326,11 +348,19 @@ export function TransitTicket({
               <div>
                 <p className="text-[0.6875rem] text-[var(--color-muted)]">Round-trip / person</p>
                 <p className="font-meta text-[1.25rem] font-semibold leading-tight text-[var(--color-ink)]">
-                  {formatINR(transport.costPerPersonRoundTrip)}
+                  {isUnavailable ? 'Unavailable' : formatINR(transport.costPerPersonRoundTrip)}
                 </p>
-                <p className="font-meta text-[0.7rem] text-[var(--color-ink-secondary)]">
-                  {formatINR(transport.oneWayCost)} each way
-                </p>
+                {!isUnavailable ? (
+                  <p className="font-meta text-[0.7rem] text-[var(--color-ink-secondary)]">
+                    {formatINR(transport.oneWayCost)} each way
+                  </p>
+                ) : (
+                  transport.unavailableReason && (
+                    <p className="mt-0.5 text-[0.7rem] text-[var(--color-warning)]">
+                      {transport.unavailableReason}
+                    </p>
+                  )
+                )}
               </div>
 
               {transport.mode === 'train' ? (
@@ -344,9 +374,22 @@ export function TransitTicket({
               )}
             </div>
 
-            <p className="text-[0.7rem] text-[var(--color-ink-secondary)] leading-snug">
-              {transport.operatorNote}
-            </p>
+            <div className="space-y-1.5">
+              <p className="text-[0.7rem] text-[var(--color-ink-secondary)] leading-snug">
+                {transport.provenance?.disclaimer || transport.operatorNote}
+              </p>
+              {transport.bookingUrl && (
+                <a
+                  href={transport.bookingUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-[0.72rem] font-medium text-[var(--color-ink)] underline underline-offset-2 hover:text-[var(--color-forest-text)]"
+                >
+                  Check live fare
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              )}
+            </div>
           </div>
         </div>
       </motion.div>

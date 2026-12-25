@@ -2,11 +2,13 @@ import { motion } from 'motion/react';
 import { ArrowRight, Compass } from 'lucide-react';
 import type { DestinationProfile } from '../types/trip';
 import { formatINR } from '../services/budget';
+import { SafeImage } from './PriceSourceBadge';
 
 interface DestinationCompareProps {
   destinations: DestinationProfile[];
   budgetPerPerson: number;
   origin: string;
+  month?: string;
   activeId: string | null;
   onHover: (id: string | null) => void;
   onChoose: (id: string) => void;
@@ -16,20 +18,22 @@ export function DestinationCompare({
   destinations,
   budgetPerPerson,
   origin,
+  month = 'February',
   activeId,
   onHover,
   onChoose,
 }: DestinationCompareProps) {
+  const isDelhiOrigin = /^(new )?delhi$/i.test(origin.trim());
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--color-border)] pb-3">
         <div>
           <p className="font-eyebrow text-[var(--color-muted)]">OPEN DISCOVERY / {origin}</p>
           <h2 className="font-editorial mt-1 text-[2.3rem] leading-[0.98] text-[var(--color-ink)]">
-            Weekend options around {formatINR(budgetPerPerson)}
+            Options around {formatINR(budgetPerPerson)}
           </h2>
           <p className="mt-1 text-[0.875rem] text-[var(--color-ink-secondary)]">
-            Matched from {origin} using sample transit and stay estimates. Hover to inspect on the map.
+            Matched from {origin} using live quotes where available and planning estimates. Hover to inspect on the map.
           </p>
         </div>
         <span className="font-eyebrow text-[var(--color-muted)]">
@@ -41,7 +45,13 @@ export function DestinationCompare({
         {destinations.map((dest) => {
           const isWithin = dest.typicalWeekendBudget <= budgetPerPerson + 200;
           const isActive = activeId === dest.id;
-          const weather = dest.weather.February ?? dest.weather.default;
+          const weather =
+            dest.weather?.[month] ??
+            dest.weather?.default ??
+            Object.values(dest.weather ?? {})[0] ??
+            null;
+          const distanceKm =
+            dest.distanceFromOriginKm ?? (isDelhiOrigin ? dest.distanceFromDelhiKm : undefined);
           return (
             <motion.article
               key={dest.id}
@@ -58,7 +68,7 @@ export function DestinationCompare({
                 transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
                 className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--color-surface)]"
               >
-                <img
+                <SafeImage
                   src={dest.heroImage}
                   alt={`${dest.name}, ${dest.region}`}
                   className="h-full w-full object-cover"
@@ -80,7 +90,9 @@ export function DestinationCompare({
                 </div>
 
                 <p className="mt-1.5 font-eyebrow text-[0.625rem] text-[var(--color-muted)]">
-                  {dest.region} · {dest.distanceFromDelhiKm} km · {weather.tempLow}°–{weather.tempHigh}°C
+                  {dest.region}
+                  {distanceKm !== undefined ? ` · ${Math.round(distanceKm)} km` : ''}
+                  {weather ? ` · ${weather.tempLow}°–${weather.tempHigh}°C` : ''}
                 </p>
 
                 <p className="mt-2.5 text-[0.875rem] text-[var(--color-ink-secondary)] leading-snug">

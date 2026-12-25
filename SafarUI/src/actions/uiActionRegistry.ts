@@ -130,42 +130,59 @@ function bootstrapCoreActions(): void {
           'Cleared destination'
         );
         store.syncResearchFromDestination(null);
+        store.patchResearch({ steps: [], weather: null, error: null });
         store.patchMap({ showRoute: false, mode: 'regional' });
         return;
       }
 
+      const isSwitch = store.trip.destinationId !== payload.destinationId;
       const dest = useSafarStore.getState().research.destinationsById[payload.destinationId];
       const nextPhase =
         payload.phase ??
         (store.trip.phase === 'arrival' ? 'conversation' : store.trip.phase);
+      const shouldSeedExperiences =
+        Boolean(dest?.experiences?.length) &&
+        (isSwitch || store.trip.selectedExperienceIds.length === 0);
+      const shouldSeedPacking =
+        Boolean(dest?.packingBase?.length) &&
+        (isSwitch || store.trip.packingList.length === 0);
 
       store.commitTrip(
         {
           destinationId: payload.destinationId,
           candidateDestinationIds: [payload.destinationId],
           title: dest ? `${dest.name} getaway` : store.trip.title,
-          days: dest ? dest.defaultDays : store.trip.days,
+          days: isSwitch && dest ? dest.defaultDays : store.trip.days,
           phase: nextPhase,
-          view: payload.view ?? 'explore',
-          customItinerary: null,
-          customCoverImage: null,
-          selectedExperienceIds:
-            dest && store.trip.destinationId !== payload.destinationId
-              ? dest.experiences.slice(0, 3).map((e) => e.id)
-              : store.trip.selectedExperienceIds,
-          packingList:
-            dest && store.trip.destinationId !== payload.destinationId
-              ? dest.packingBase.map((p) => ({ ...p, checked: false }))
-              : store.trip.packingList,
+          view: payload.view ?? (isSwitch ? 'explore' : store.trip.view),
+          customItinerary: isSwitch ? null : store.trip.customItinerary,
+          customCoverImage: isSwitch ? null : store.trip.customCoverImage,
+          selectedExperienceIds: shouldSeedExperiences && dest
+            ? dest.experiences.slice(0, 3).map((e) => e.id)
+            : store.trip.selectedExperienceIds,
+          packingList: shouldSeedPacking && dest
+            ? dest.packingBase.map((p) => ({ ...p, checked: false }))
+            : store.trip.packingList,
         },
         payload.reason ?? `Destination: ${dest?.name ?? payload.destinationId}`
       );
 
+      if (isSwitch) {
+        store.patchResearch({
+          steps: [],
+          weather: null,
+          transportError: null,
+          hotelsError: null,
+          experiencesError: null,
+          error: null,
+        });
+      }
       store.syncResearchFromDestination(payload.destinationId, store.trip.month);
       if (dest) {
         store.patchMap({
           center: dest.coords,
-          mode: 'local',
+          mode: isSwitch ? 'local' : store.map.mode,
+          highlightedTargetId: isSwitch ? null : store.map.highlightedTargetId,
         });
       }
     },
@@ -241,14 +258,14 @@ function bootstrapCoreActions(): void {
     description: 'Update transport options list, loading/error state, and selected mode.',
     execute: (payload) => {
       const store = useSafarStore.getState();
-      if (payload.options && payload.options.length > 0 && store.trip.destinationId) {
+      if (payload.options !== undefined && store.trip.destinationId) {
         const currentDest = store.research.destinationsById[store.trip.destinationId];
         if (currentDest) {
           store.upsertDestination({ ...currentDest, transportOptions: payload.options });
         }
       }
       store.patchResearch({
-        ...(payload.options ? { transportOptions: payload.options } : {}),
+        ...(payload.options !== undefined ? { transportOptions: payload.options } : {}),
         transportStatus: payload.status ?? (payload.options?.length === 0 ? 'empty' : 'success'),
         transportError: payload.error ?? null,
       });
@@ -276,14 +293,14 @@ function bootstrapCoreActions(): void {
     description: 'Update accommodation options, async state, and selected stay style.',
     execute: (payload) => {
       const store = useSafarStore.getState();
-      if (payload.hotels && payload.hotels.length > 0 && store.trip.destinationId) {
+      if (payload.hotels !== undefined && store.trip.destinationId) {
         const currentDest = store.research.destinationsById[store.trip.destinationId];
         if (currentDest) {
           store.upsertDestination({ ...currentDest, stayOptions: payload.hotels });
         }
       }
       store.patchResearch({
-        ...(payload.hotels ? { stayOptions: payload.hotels } : {}),
+        ...(payload.hotels !== undefined ? { stayOptions: payload.hotels } : {}),
         hotelsStatus: payload.status ?? (payload.hotels?.length === 0 ? 'empty' : 'success'),
         hotelsError: payload.error ?? null,
       });
@@ -520,6 +537,12 @@ function bootstrapCoreActions(): void {
     description: 'Populate dynamic experience recommendations and optional selection list.',
     execute: (payload) => {
       const store = useSafarStore.getState();
+      if (store.trip.destinationId) {
+        const currentDest = store.research.destinationsById[store.trip.destinationId];
+        if (currentDest) {
+          store.upsertDestination({ ...currentDest, experiences: payload.experiences });
+        }
+      }
       store.patchResearch({
         experiences: payload.experiences,
         experiencesStatus: payload.status ?? (payload.experiences.length === 0 ? 'empty' : 'success'),
@@ -574,6 +597,82 @@ function bootstrapCoreActions(): void {
     description: 'Swap the AI-selected destination cover image.',
     execute: (payload) => {
       useSafarStore.getState().commitTrip({ customCoverImage: payload.url }, 'Updated cover image', true);
+    },
+  });
+
+  // 19. navigateView()
+  registerUiAction('navigateView', {
+    schema: UI_ACTION_SCHEMAS.navigateView,
+    description: 'Navigate the workspace to explore, map, tickets, stays, itinerary, or journal.',
+    execute: (payload) => {
+      const store = useSafarStore.getState();
+      const nextPhase =
+        payload.view === 'journal'
+          ? 'journal'
+          : payload.view === 'itinerary'
+            ? 'itinerary'
+            : store.trip.phase === 'arrival'
+              ? 'discovery'
+              : store.trip.phase;
+      store.commitTrip(
+        {
+          view: payload.view,
+          phase: nextPhase,
+          ...(payload.view === 'journal' ? { isComplete: true } : {}),
+        },
+        payload.reason ?? `Opened ${payload.view} view`
+      );
+      store.patchMap({ mobilePane: payload.view === 'map' ? 'map' : 'canvas' });
+    },
+  });
+
+  // 20. patchDestinationMeta()
+  registerUiAction('patchDestinationMeta', {
+    schema: UI_ACTION_SCHEMAS.patchDestinationMeta,
+    description: 'Incrementally patch destination tagline, photos, weather, sources, pricing summary, or origin distance.',
+    execute: (payload) => {
+      const store = useSafarStore.getState();
+      const { destinationId, gallery, galleryImages, ...rest } = payload;
+      const mergedGallery = galleryImages ?? gallery;
+      store.patchDestinationMeta(destinationId, {
+        ...rest,
+        ...(mergedGallery ? { galleryImages: mergedGallery } : {}),
+      });
+    },
+  });
+
+  // 21. highlightCard()
+  registerUiAction('highlightCard', {
+    schema: UI_ACTION_SCHEMAS.highlightCard,
+    description: 'Highlight (and optionally open the view containing) a researched transport, stay, or experience card.',
+    execute: (payload) => {
+      const store = useSafarStore.getState();
+      if (payload.view) {
+        const nextPhase =
+          payload.view === 'journal'
+            ? 'journal'
+            : payload.view === 'itinerary'
+              ? 'itinerary'
+              : store.trip.phase === 'arrival'
+                ? 'discovery'
+                : store.trip.phase;
+        store.commitTrip(
+          { view: payload.view, phase: nextPhase },
+          payload.label ?? `Focused ${payload.kind}`,
+          true
+        );
+        store.patchMap({ mobilePane: payload.view === 'map' ? 'map' : 'canvas' });
+      }
+      store.patchMap({
+        activeTargetId: payload.targetId,
+        highlightedTargetId: payload.targetId,
+      });
+      if (highlightTimer) window.clearTimeout(highlightTimer);
+      if (payload.durationMs) {
+        highlightTimer = window.setTimeout(() => {
+          useSafarStore.getState().patchMap({ highlightedTargetId: null });
+        }, payload.durationMs);
+      }
     },
   });
 }

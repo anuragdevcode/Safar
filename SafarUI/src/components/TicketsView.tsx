@@ -8,15 +8,21 @@ import type {
   TripState,
 } from '../schemas/events';
 import type { BookingStatus } from '../store/useSafarStore';
-import { formatINR } from '../services/budget';
+import { formatINR, isOvernightTransit } from '../services/budget';
 import { TransitTicket } from './TransitTicket';
 import { BookingPreviewPanel } from './BookingPreviewPanel';
+import {
+  PriceSourceBadge,
+  buildBookingDeepLinks,
+  resolveProvenanceStatus,
+} from './PriceSourceBadge';
 
 interface TicketsViewProps {
   trip: TripState;
   destination: DestinationProfile | null;
   activeTransport: TransportOption | null;
   options: TransportOption[];
+  activeTargetId?: string | null;
   bookingStatus: BookingStatus;
   bookingPreview: BookingPreview | null;
   bookingRef: string | null;
@@ -40,6 +46,7 @@ export function TicketsView({
   destination,
   activeTransport,
   options,
+  activeTargetId = null,
   bookingStatus,
   bookingPreview,
   bookingRef,
@@ -75,8 +82,17 @@ export function TicketsView({
     );
   }
 
-  const savesNight =
-    activeTransport.mode === 'bus' && trip.days >= 3 && activeTransport.departure >= '20:00';
+  const savesNight = trip.days >= 3 && isOvernightTransit(activeTransport);
+  const hasSandbox = options.some((o) => o.provenance?.isSandbox || o.provenance?.status === 'sandbox');
+  const deepLinks = buildBookingDeepLinks({
+    origin: trip.origin,
+    destinationName: destination.name,
+    country: destination.country,
+    countryCode: destination.countryCode,
+    startDate: trip.startDate,
+    travellers: trip.travellers,
+  });
+  const activeProv = resolveProvenanceStatus(activeTransport);
 
   return (
     <div className="space-y-6 pb-4">
@@ -95,26 +111,44 @@ export function TicketsView({
           </p>
         </div>
 
-        <span
-          className={`inline-flex items-center gap-1.5 rounded-[var(--radius-full)] border px-3 py-1 font-eyebrow text-[0.625rem] ${
-            isConfirmed
-              ? 'border-[var(--color-forest)]/45 bg-[var(--color-forest-soft)] text-[var(--color-forest-text)]'
-              : 'border-[var(--color-border-strong)] bg-[var(--color-surface)] text-[var(--color-ink-secondary)]'
-          }`}
-        >
-          {isConfirmed ? (
-            <>
-              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Sample approved · {bookingRef}
-            </>
-          ) : (
-            <>
-              <Clock3 className="h-3.5 w-3.5" aria-hidden="true" />
-              Suggested · Estimated
-            </>
-          )}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <PriceSourceBadge
+            provenance={activeTransport.provenance}
+            confidence={activeTransport.confidence}
+            available={activeTransport.available}
+            source={activeTransport.source}
+            retrievedAt={activeTransport.retrievedAt}
+          />
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-[var(--radius-full)] border px-3 py-1 font-eyebrow text-[0.625rem] ${
+              isConfirmed
+                ? 'border-[var(--color-forest)]/45 bg-[var(--color-forest-soft)] text-[var(--color-forest-text)]'
+                : 'border-[var(--color-border-strong)] bg-[var(--color-surface)] text-[var(--color-ink-secondary)]'
+            }`}
+          >
+            {isConfirmed ? (
+              <>
+                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Sample approved · {bookingRef}
+              </>
+            ) : (
+              <>
+                <Clock3 className="h-3.5 w-3.5" aria-hidden="true" />
+                {activeProv === 'live' ? 'Live quote · Unbooked' : 'Suggested · Unbooked'}
+              </>
+            )}
+          </span>
+        </div>
       </div>
+
+      {hasSandbox && (
+        <div
+          role="status"
+          className="rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-4 py-2.5 text-[0.8125rem] text-[var(--color-warning)]"
+        >
+          Sandbox test fares detected. Values shown below are test-environment quotes — verify live pricing on the booking links before purchasing.
+        </div>
+      )}
 
       {/* Untouched TransitTicket Pass + Mode Selector */}
       <TransitTicket
@@ -123,6 +157,7 @@ export function TicketsView({
         originName={trip.origin}
         destName={destination.name}
         travellers={trip.travellers}
+        activeTargetId={activeTargetId}
         highlightChanged={Boolean(trip.lastChange?.affectedIds.includes('transport'))}
         savesNight={savesNight}
         onSelectMode={onSelectMode}
@@ -151,29 +186,46 @@ export function TicketsView({
             <tbody>
               {options.map((opt) => {
                 const selected = opt.mode === activeTransport.mode;
+                const isHighlighted = activeTargetId === opt.id;
+                const optStatus = resolveProvenanceStatus(opt);
                 return (
                   <tr
                     key={opt.id}
                     className={`border-b border-[var(--color-border)]/70 last:border-b-0 ${
-                      selected ? 'bg-[var(--color-accent-soft)]/50' : ''
+                      isHighlighted
+                        ? 'bg-[var(--color-accent-soft)] ring-1 ring-inset ring-[var(--color-accent)]'
+                        : selected
+                          ? 'bg-[var(--color-accent-soft)]/50'
+                          : ''
                     }`}
                   >
                     <td className="px-4 py-3">
                       <p className="font-medium text-[var(--color-ink)]">{opt.label}</p>
                       <p className="mt-0.5 text-[0.72rem] text-[var(--color-ink-secondary)]">
-                        {opt.pros}
+                        {optStatus === 'unavailable' && opt.unavailableReason
+                          ? opt.unavailableReason
+                          : opt.pros}
                       </p>
+                      <div className="mt-1.5">
+                        <PriceSourceBadge
+                          provenance={opt.provenance}
+                          confidence={opt.confidence}
+                          available={opt.available}
+                          source={opt.source}
+                          retrievedAt={opt.retrievedAt}
+                          compact
+                        />
+                      </div>
                     </td>
                     <td className="px-4 py-3 font-meta text-[0.78rem] whitespace-nowrap">
-                      {opt.departure} → {opt.arrival}
+                      {optStatus === 'unavailable' ? '—' : `${opt.departure} → ${opt.arrival}`}
                     </td>
                     <td className="px-4 py-3 font-meta text-[0.78rem] whitespace-nowrap">
-                      {opt.duration}
+                      {optStatus === 'unavailable' ? '—' : opt.duration}
                     </td>
                     <td className="px-4 py-3 font-meta font-medium whitespace-nowrap text-[var(--color-ink)]">
-                      <span>{formatINR(opt.costPerPersonRoundTrip)}</span>
-                      <span className="ml-1.5 text-[0.6875rem] font-normal text-[var(--color-muted)]">
-                        {opt.confidence === 'verified' ? 'live' : 'est.'}
+                      <span>
+                        {optStatus === 'unavailable' ? 'N/A' : formatINR(opt.costPerPersonRoundTrip)}
                       </span>
                       {opt.bookingUrl && (
                         <a
@@ -191,6 +243,8 @@ export function TicketsView({
                         <span className="inline-flex items-center gap-1 rounded-[var(--radius-full)] bg-[var(--color-ink)] px-2.5 py-1 text-[0.72rem] font-medium text-[var(--color-paper-raised)]">
                           {isConfirmed ? 'Sample approved' : 'Selected'}
                         </span>
+                      ) : optStatus === 'unavailable' ? (
+                        <span className="text-[0.72rem] text-[var(--color-muted)]">Not offered</span>
                       ) : (
                         <button
                           type="button"
@@ -210,10 +264,12 @@ export function TicketsView({
       </section>
 
       {/* Safety-Gated Booking Preview & Action */}
-      <div className="flex gap-4 text-sm underline">
-        <a href="https://www.irctc.co.in/nget/train-search" target="_blank" rel="noreferrer">Check trains</a>
-        <a href="https://www.redbus.in/" target="_blank" rel="noreferrer">Check buses</a>
-        <a href="https://www.google.com/travel/flights" target="_blank" rel="noreferrer">Check flights</a>
+      <div className="flex flex-wrap gap-4 text-sm underline">
+        {deepLinks.map((link) => (
+          <a key={link.label} href={link.href} target="_blank" rel="noreferrer">
+            {link.label}
+          </a>
+        ))}
       </div>
       <BookingPreviewPanel
         status={bookingStatus}

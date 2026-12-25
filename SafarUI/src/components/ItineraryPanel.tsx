@@ -12,22 +12,27 @@ import {
 import type {
   BudgetBreakdown,
   DestinationProfile,
+  ExperienceItem,
   ItineraryStop,
+  Provenance,
   StayOption,
   TransportOption,
   TripState,
 } from '../types/trip';
 import type { BookingStatus } from '../store/useSafarStore';
-import { formatINR, getNights } from '../services/budget';
+import { formatINR, getNights, isOvernightTransit } from '../services/budget';
 import { TransitTicket } from './TransitTicket';
+import { PriceSourceBadge } from './PriceSourceBadge';
 
 interface ItineraryPanelProps {
   trip: TripState;
   destination: DestinationProfile;
+  experiences?: ExperienceItem[];
   stops: ItineraryStop[];
   transport: TransportOption;
   stay: StayOption;
   budget: BudgetBreakdown;
+  pricingProvenance?: Provenance;
   activeTargetId: string | null;
   bookingStatus?: BookingStatus;
   bookingRef?: string | null;
@@ -43,10 +48,12 @@ interface ItineraryPanelProps {
 export function ItineraryPanel({
   trip,
   destination,
+  experiences,
   stops,
   transport,
   stay,
   budget,
+  pricingProvenance,
   activeTargetId,
   bookingStatus = 'idle',
   bookingRef = null,
@@ -60,11 +67,12 @@ export function ItineraryPanel({
 }: ItineraryPanelProps) {
   const isConfirmed = bookingStatus === 'confirmed';
   const days = Array.from({ length: trip.days }, (_, i) => i + 1);
-  const unscheduled = destination.experiences.filter(e => trip.selectedExperienceIds.includes(e.id) &&
+  const expPool = experiences && experiences.length > 0 ? experiences : destination.experiences;
+  const unscheduled = expPool.filter(e => trip.selectedExperienceIds.includes(e.id) &&
     !stops.some(stop => stop.experienceId === e.id));
   const nights = getNights(trip, transport);
   const changedSet = new Set(trip.lastChange?.affectedIds ?? []);
-  const savesNight = transport.mode === 'bus' && trip.days >= 3 && transport.departure >= '20:00';
+  const savesNight = trip.days >= 3 && isOvernightTransit(transport);
 
   return (
     <div className="space-y-6 pb-2">
@@ -119,6 +127,7 @@ export function ItineraryPanel({
         originName={trip.origin}
         destName={destination.name}
         travellers={trip.travellers}
+        activeTargetId={activeTargetId}
         highlightChanged={changedSet.has('transport')}
         savesNight={savesNight}
         onSelectMode={onSelectTransport}
@@ -248,7 +257,7 @@ export function ItineraryPanel({
                               </span>
                             ) : (
                               <span className="rounded-[var(--radius-full)] bg-[var(--color-surface)] px-1.5 py-0.5 font-eyebrow text-[0.55rem] text-[var(--color-muted)]">
-                                Suggestion
+                                {stop.confidence === 'verified' ? 'Verified' : 'Planned'}
                               </span>
                             )}
                             {stop.changedTag && (
@@ -319,11 +328,16 @@ export function ItineraryPanel({
       <div className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]/75 p-4 space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div>
-            <h3 className="text-[0.9375rem] font-semibold text-[var(--color-ink)]">
-              Estimated expenditure
-            </h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-[0.9375rem] font-semibold text-[var(--color-ink)]">
+                Estimated expenditure
+              </h3>
+              {pricingProvenance && (
+                <PriceSourceBadge provenance={pricingProvenance} showFreshness={false} compact />
+              )}
+            </div>
             <p className="text-[0.75rem] text-[var(--color-ink-secondary)]">
-              Sample planning estimates. Verify live fares before booking.
+              {pricingProvenance?.source ?? 'Verify live fares before booking.'}
             </p>
           </div>
           <div className="text-right">
