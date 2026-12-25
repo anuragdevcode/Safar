@@ -179,24 +179,28 @@ def _tier_from_items(result: dict) -> str:
     return "live_priced" if result.get("livePriced") else "catalog"
 
 
-def _meta_patch(dest: dict, *, weather: dict | None = None) -> dict:
+def _meta_patch(dest: dict, *, weather: dict | None = None, month: str | None = None) -> dict:
     patch: dict = {"destinationId": dest["id"]}
     for key in (
         "tagline",
         "heroImage",
         "sources",
         "pricingSummary",
+        "pricingExpiresAt",
         "distanceFromOriginKm",
         "countryCode",
         "photoAttribution",
         "bestMonths",
     ):
         if dest.get(key) is not None:
-            patch[key] = dest[key]
+            patch[key] = str(dest[key])[:240] if key == "photoAttribution" else dest[key]
     if dest.get("galleryImages"):
         patch["gallery"] = dest["galleryImages"]
-    if weather:
-        patch["weather"] = weather
+    if isinstance(weather, dict):
+        if "monthLabel" in weather:
+            patch["weather"] = {month or "default": weather}
+        else:
+            patch["weather"] = weather
     return patch
 
 
@@ -893,7 +897,9 @@ class Agent:
                     register_destination(updated)
                     await self.db.save_destination(updated)
                     dest = updated
-                await self.action("patchDestinationMeta", **_meta_patch(dest, weather=weather))
+                await self.action(
+                    "patchDestinationMeta", **_meta_patch(dest, weather=weather, month=t.month)
+                )
         transit, stay, acts = choices(t, transport_options=live_options, stay_options=live_hotels)
         cost = estimate_budget_with_live(
             t, transport_options=live_options, stay_options=live_hotels

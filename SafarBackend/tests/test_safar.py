@@ -568,7 +568,9 @@ def test_dynamic_parsing_provenance_and_ui_actions(client):
         s = session(client)
         events = send(client, s, text="Show cheapest flights to kyoto-test")
         assert action(events, "setDestination")["view"] == "tickets"
-        assert any(e.get("action") == "patchDestinationMeta" for e in events)
+        meta = action(events, "patchDestinationMeta")
+        assert isinstance(meta.get("weather"), dict) and "monthLabel" not in meta["weather"]
+        assert "pricingExpiresAt" in meta
         assert any(e.get("action") == "highlightCard" for e in events)
         reply = next(e["text"] for e in events if e["type"] == "agent.message.complete")
         assert ".env" not in reply
