@@ -315,17 +315,22 @@ function handleUnauthorized(status: number) {
 function createTimeoutSignal(
   parent: AbortSignal | undefined,
   timeoutMs: number,
-): { signal: AbortSignal; cleanup: () => void } {
+): { signal: AbortSignal; didTimeout: () => boolean; cleanup: () => void } {
   const controller = new AbortController();
+  let timedOut = false;
   if (parent?.aborted) {
     controller.abort();
-    return { signal: controller.signal, cleanup: () => {} };
+    return { signal: controller.signal, didTimeout: () => false, cleanup: () => {} };
   }
   const onParentAbort = () => controller.abort();
   parent?.addEventListener('abort', onParentAbort, { once: true });
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   return {
     signal: controller.signal,
+    didTimeout: () => timedOut && !parent?.aborted,
     cleanup: () => {
       window.clearTimeout(timer);
       parent?.removeEventListener('abort', onParentAbort);
@@ -360,6 +365,9 @@ export async function translateJournalPlan(
     return { ok: true, status: res.status, data };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
+      if (reqSignal.didTimeout()) {
+        return { ok: false, status: 504, error: 'Request timed out. Please retry.' };
+      }
       return { ok: false, status: 499, error: 'Translation cancelled.' };
     }
     return {
@@ -417,6 +425,9 @@ export async function fetchJournalRecapAudio(
     };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
+      if (reqSignal.didTimeout()) {
+        return { ok: false, status: 504, error: 'Request timed out. Please retry.' };
+      }
       return { ok: false, status: 499, error: 'Audio recap cancelled.' };
     }
     return {
@@ -486,6 +497,9 @@ export async function analyzeInspirationImage(
     return { ok: true, status: res.status, data };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
+      if (reqSignal.didTimeout()) {
+        return { ok: false, status: 504, error: 'Request timed out. Please retry.' };
+      }
       return { ok: false, status: 499, error: 'Photo analysis cancelled.' };
     }
     return {
