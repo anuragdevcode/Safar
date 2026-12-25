@@ -1,0 +1,48 @@
+# Git & metadata
+.git
+.gitignore
+*.md
+
+# Secrets & local databases (NEVER bake into container images)
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.db
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+secrets.*
+credentials*.json
+service-account*.json
+
+# Dependencies & build caches
+node_modules
+**/node_modules
+.venv
+venv
+env
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+SafarUI/dist
+*.tsbuildinfo
+*.log
+
+# Tests, local dev scripts & design inspiration
+SafarBackend/tests
+SafarBackend/chat.py
+SafarBackend/pyproject.toml
+SafarBackend/requirements-dev.txt
+SafarUI/assets
+Inspo
+.vscode
+.idea
+.DS_Store
+**/.DS_Store

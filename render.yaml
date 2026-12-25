@@ -1,0 +1,56 @@
+# Render Blueprint for Safar (Docker single-service deployment: FastAPI + WS + built React SPA)
+services:
+  - type: web
+    name: safar
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: AUTH_REQUIRED
+        value: "true"
+      - key: AUTH_OWNER_NAME
+        value: "Anurag"
+      - key: AUTH_CONTACT_HINT
+        value: "Want to try Safar? DM Anurag to request access."
+      - key: AUTH_ADMIN_EMAIL
+        sync: false
+      - key: AUTH_ADMIN_PASSWORD
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: SAFAR_ENABLE_SARVAM
+        value: "true"
+      - key: SARVAM_STT_MODEL
+        value: "saaras:v4"
+      - key: SARVAM_STT_MODE
+        value: "codemix"
+      - key: SARVAM_STT_LANGUAGE
+        value: "unknown"
+      - key: SARVAM_LLM_MODEL
+        value: "sarvam-105b-conversations"
+      - key: SARVAM_TTS_MODEL
+        value: "bulbul:v4-flash"
+      - key: SARVAM_TTS_SPEAKER
+        value: "simran_en_customer"
+      - key: VOICE_TTS_MODEL
+        value: "bulbul:v4-flash"
+      - key: VOICE_TTS_SPEAKER
+        value: "simran_en_customer"
+      - key: SAFAR_LIVE_RESEARCH
+        value: "true"
+      - key: SAFAR_ORIGINS
+        sync: false
+      # Optional live pricing / image provider keys (set in Render Dashboard if used):
+      - key: DUFFEL_API_KEY
+        sync: false
+      - key: SERPAPI_API_KEY
+        sync: false
+      - key: LITEAPI_API_KEY
+        sync: false
+      - key: UNSPLASH_ACCESS_KEY
+        sync: false
+      - key: PEXELS_API_KEY
+        sync: false
