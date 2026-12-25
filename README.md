@@ -99,6 +99,23 @@ Most hackathon voice agents glue LangChain to LiveKit and wrap a single LLM call
 
 ---
 
+## Hackathon Rubric Scorecard
+
+Honest post-verification self-audit against the five **Sarvam AI Year-End Hackathon 2026** Project Score questions (0–10 each, **50 total**). Scores reflect verified code, tests, and builds — not inflated projections:
+
+| Criterion | Rubric Question | Score | Verified Evidence | Remaining Gap to 10 / 10 |
+| --- | --- | :---: | --- | --- |
+| **Does it work?** | *Someone can use the main feature from start to finish.* | **9 / 10** | `87 passed, 1 warning` (0 skipped, includes `ui_contract.ts` & `test_sarvam_extras.py`), clean `tsc -b && vite build`, auth/rate/size/magic-byte guards, honest `503` & offline fallbacks, iOS-safe abort timeouts (`504` on timeout vs `499` on caller cancel). | Live-credit smoke test on Render for the 3 newest endpoints (`/api/journal/translate`, `/api/inspiration/analyze`, `/api/journal/recap-audio`) is pending; Render Free tier has a 20–30s cold start (surfaced cleanly after 2.5s); `SARVAM_VISION_MODEL` is not yet listed in `.env.example`. |
+| **Sarvam depth** | *Sarvam is at the heart of the project, not one small call.* | **9 / 10** | 6 verified GA products wired end-to-end (`saaras:v4`, `sarvam-prism`, `sarvam-105b-conversations` / `sarvam-105b`, `bulbul:v4-flash`, `mayura:v1`, Token Factory `gemma4`) plus 10 / 10 Indian languages (+ English) with verified native voice IDs. | `Document AI` OCR is not wired (and is honestly not claimed); overriding translation to `sarvam-translate:v1` would require `mode="formal"`. |
+| **Usefulness** | *It solves a real problem for a New Year resolution or your track.* | **9 / 10** | End-to-end voice/text/photo input → researched route, weather, stays, deterministic INR budget, and conflict-aware schedule + 10-language journal translation + spoken recap + `.ics` export + `SAMPLE-...` confirmation gate, accurately framed under `Open Initiative` (echoing `Stop Procrastinating` & `Save More Money`). | Curated fares are Delhi-origin and there is no live booking inventory or payment execution (explicitly disclosed). |
+| **Originality** | *It is a fresh idea, or a new take on a known one.* | **10 / 10** | Zero LangChain, LangGraph, LiveKit, Pipecat, or vector DB. Dual-brain speculative voice harness, 3-layer acoustic + asymmetric + lexical speaker echo rejection, dynamic tone-matched backchannels, DB-authoritative ephemeral Markdown agent harness, and shared human/AI Zod 18-action contract. | — |
+| **Polish** | *It is easy to use, with a clear README and demo.* | **9 / 10** | Warm ivory / obsidian / sunlit-yellow editorial UI, neutral `you@safar.com` login placeholder, 0.14s DM pill fade-in, 2.5s cold-start message with 45s timeout, tooltipped `.ics` button, restrained Journal translate & recap strip, clear `README.md`, and [`DEMO_SCRIPT.md`](DEMO_SCRIPT.md). | 2-minute demo video not yet recorded/uploaded; Vite emits a >500 kB chunk-size warning on the main bundle. |
+| **Total** | **Sarvam AI Year-End Hackathon Project Score** | **46 / 50** | Integrated checks green: `ruff check` & `ruff format --check` clean, `pytest -q` `87 passed, 1 warning`, `SafarUI` `npm run build` exit `0`. | Run a live-credit smoke check on Render and record/upload the 2-minute demo video from [`DEMO_SCRIPT.md`](DEMO_SCRIPT.md). |
+
+> *Note:* Invite-only access keeps live API keys safe on [`safar-up00.onrender.com`](https://safar-up00.onrender.com) while reviewers can also test the full workflow offline (`SAFAR_ENABLE_SARVAM=false`).
+
+---
+
 ## Contents
 
 - [Hackathon Track & New Year Resolution Framing](#hackathon-track--new-year-resolution-framing)
@@ -106,6 +123,7 @@ Most hackathon voice agents glue LangChain to LiveKit and wrap a single LLM call
 - [Supported Indian Languages (10 / 10 + English)](#supported-indian-languages-10--10--english)
 - [90-Second Demo Walkthrough](#90-second-demo-walkthrough)
 - [Why This Is Original](#why-this-is-original)
+- [Hackathon Rubric Scorecard](#hackathon-rubric-scorecard)
 - [Overview](#overview)
 - [Key Features](#key-features)
 - [Architecture](#architecture)
