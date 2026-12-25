@@ -15,7 +15,7 @@ interface LoginPageProps {
  * hairline compass rings, dashed arc, frosted glass surface, and serif wordmark
  * so logging in flows seamlessly into the ArrivalCanvas.
  */
-export function LoginPage({ ownerName, contactHint, onSuccess }: LoginPageProps) {
+export function LoginPage({ contactHint, onSuccess }: LoginPageProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -153,7 +153,7 @@ export function LoginPage({ ownerName, contactHint, onSuccess }: LoginPageProps)
                   setEmail(e.target.value);
                   if (error) setError(null);
                 }}
-                placeholder={`${ownerName.toLowerCase()}@safar.com`}
+                placeholder="you@safar.com"
                 className="h-11 w-full rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] pl-10 pr-3.5 text-[0.9375rem] text-[var(--color-ink)] placeholder:text-[var(--color-muted)] transition-colors focus:border-[var(--color-ink)] focus:outline-none"
               />
             </div>
@@ -229,9 +229,9 @@ export function LoginPage({ ownerName, contactHint, onSuccess }: LoginPageProps)
 
         {/* Warm DM-the-owner note */}
         <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ duration: 0.4, delay: 0.28 }}
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.24, delay: 0.14, ease: [0.22, 1, 0.36, 1] }}
           className="safar-glass mt-5 flex items-center gap-2.5 rounded-[var(--radius-full)] px-4 py-2 text-[0.8125rem] text-[var(--color-ink-secondary)]"
         >
           <MessageCircle

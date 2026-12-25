@@ -13,20 +13,35 @@ import { SafarLogo } from './SafarLogo';
 export function AuthGate() {
   const [status, setStatus] = useState<AuthStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [slowWake, setSlowWake] = useState(false);
 
   const checkSession = useCallback(async () => {
     try {
       setError(null);
+      setSlowWake(false);
       const data = await fetchAuthStatus();
       setStatus(data);
-    } catch {
-      setError('Cannot reach Safar server. Please retry.');
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message.includes('wake up')
+          ? err.message
+          : 'Cannot reach Safar server. Please retry.',
+      );
     }
   }, []);
 
   useEffect(() => {
     void checkSession();
   }, [checkSession]);
+
+  useEffect(() => {
+    if (status || error) {
+      setSlowWake(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowWake(true), 2500);
+    return () => window.clearTimeout(timer);
+  }, [status, error]);
 
   const handleLogout = useCallback(async () => {
     disposeRealtimeTransport();
@@ -98,7 +113,21 @@ export function AuthGate() {
                 </button>
               </div>
             ) : (
-              <p className="font-eyebrow text-[var(--color-muted)]">Checking access…</p>
+              <div className="flex flex-col items-center gap-1.5 text-center">
+                <p className="font-eyebrow text-[var(--color-muted)]">
+                  {slowWake ? 'Waking up Safar’s server…' : 'Checking access…'}
+                </p>
+                {slowWake && (
+                  <motion.p
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+                    className="max-w-[34ch] text-[0.8125rem] leading-relaxed text-[var(--color-ink-secondary)]"
+                  >
+                    Free tier takes ~20–30s on first visit — hang tight, your workspace is almost ready.
+                  </motion.p>
+                )}
+              </div>
             )}
           </motion.div>
         ) : status.authRequired && !status.authenticated ? (
