@@ -11,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from .compaction import compact_conversation
+from .providers import known_destinations
 from .schemas import AuthoritativeState, MemoryEntry
 
 _INR_RE = re.compile(r"(?:₹|rs\.?|inr)\s*([\d,]+)", re.IGNORECASE)
@@ -101,23 +102,22 @@ class MemoryManager:
             if auth_dest_match:
                 dest = auth_dest_match.group(1)
                 low = text.lower()
-                for rival in (
-                    "rishikesh",
-                    "jaipur",
-                    "udaipur",
-                    "kasol",
-                    "gokarna",
-                    "landour",
-                    "tokyo",
-                    "japan",
-                ):
-                    if (
-                        rival in low
-                        and rival != dest
-                        and not (dest == "japan" and rival == "tokyo")
-                    ):
+                # Check all registered catalog + dynamically resolved destinations.
+                rivals: dict[str, str] = {}
+                for dest_id, info in known_destinations().items():
+                    rivals[dest_id.lower()] = dest_id
+                    name = str(info.get("name") or "").lower().strip()
+                    if name:
+                        rivals[name] = dest_id
+                rivals.setdefault("tokyo", "japan")
+                for token, rival_id in rivals.items():
+                    if len(token) < 3 or rival_id == dest:
+                        continue
+                    if dest == "japan" and token == "tokyo":
+                        continue
+                    if re.search(rf"\b{re.escape(token)}\b", low):
                         conflicts.append(
-                            f"Memory {mem.memoryId} mentions {rival}, overridden by authoritative destination {dest}."
+                            f"Memory {mem.memoryId} mentions {token}, overridden by authoritative destination {dest}."
                         )
                         flagged = True
                         break

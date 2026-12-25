@@ -2,6 +2,7 @@
 
 import json
 import re
+from typing import Any
 
 import httpx
 
@@ -17,6 +18,7 @@ async def generate_backchannel(
     *,
     language_code: str = "en-IN",
     is_hinglish: bool = False,
+    state_context: dict[str, Any] | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(text, tone)`` for a 1-5 word human-like active-listening reaction."""
     clean = utterance_so_far.strip()
@@ -55,6 +57,12 @@ async def generate_backchannel(
                         "(1 to 5 words max) that matches BOTH what they just mentioned AND their "
                         "emotional tone, without interrupting or asking a question or answering yet. "
                         "React specifically to their topic; do NOT copy examples verbatim. "
+                        + (
+                            f"Active trip context: destination={state_context.get('destination') or 'undecided'}, "
+                            f"view={state_context.get('view') or 'explore'}. "
+                            if state_context
+                            else ""
+                        )
                         + response_instruction_for(language_code, is_hinglish=is_hinglish)
                         + ' Output JSON only: {"text": "...", '
                         '"tone": "warm"|"curious"|"empathetic"|"excited"|"thoughtful"|"calm"}'

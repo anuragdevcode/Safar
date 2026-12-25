@@ -9,7 +9,8 @@ import hashlib
 from typing import Any
 
 from ..languages import LANGUAGE_CODES
-from ..models import Preferences, Snapshot, Trip
+from ..models import PLACES, Preferences, Snapshot, Trip
+from .providers import get_destination, pool
 from .schemas import (
     ApprovalRecord,
     AuthoritativeState,
@@ -147,14 +148,26 @@ class StateManager:
         await self._db.save_user_state(owner, state.model_dump(), state.revision)
         return state
 
-    async def load_goal(self, owner: str, trip: Trip) -> GoalState:
+    async def load_goal(
+        self, owner: str, trip: Trip, *, destination_name: str | None = None
+    ) -> GoalState:
         raw = await self._db.load_goal(owner, trip.id)
         if raw:
             return GoalState.model_validate(raw)
+        dest_label = (
+            destination_name
+            or trip.destinationName
+            or (
+                (get_destination(trip.destinationId) or {}).get("name")
+                if trip.destinationId
+                else None
+            )
+            or (trip.destinationId.replace("-", " ").title() if trip.destinationId else None)
+        )
         objective = (
-            f"Plan a {trip.days}-day trip to {trip.destinationId.replace('-', ' ').title()} "
+            f"Plan a {trip.days}-day trip to {dest_label} "
             f"from {trip.origin} for {trip.travellers} traveller(s)"
-            if trip.destinationId
+            if dest_label
             else "Discover and plan a personalized trip"
         )
         return GoalState(
@@ -187,15 +200,26 @@ class StateManager:
         trip: Trip,
         preferences: Preferences | None = None,
         *,
+        destination_name: str | None = None,
         objective_override: str | None = None,
         revision: int | None = None,
     ) -> GoalState:
-        current = await self.load_goal(owner, trip)
+        dest_label = (
+            destination_name
+            or trip.destinationName
+            or (
+                (get_destination(trip.destinationId) or {}).get("name")
+                if trip.destinationId
+                else None
+            )
+            or (trip.destinationId.replace("-", " ").title() if trip.destinationId else None)
+        )
+        current = await self.load_goal(owner, trip, destination_name=dest_label)
         next_rev = max(current.revision + 1, revision or 0)
         objective = objective_override or (
-            f"Plan a {trip.days}-day trip to {trip.destinationId.replace('-', ' ').title()} "
+            f"Plan a {trip.days}-day trip to {dest_label} "
             f"from {trip.origin} for {trip.travellers} traveller(s)"
-            if trip.destinationId
+            if dest_label
             else "Discover and plan a personalized trip"
         )
         hard: list[str] = [f"Budget <= INR {trip.budgetPerPerson:,} per person"]
@@ -318,13 +342,19 @@ class StateManager:
         digest = hashlib.sha256(f"{tool_name}:{source}:{summary}".encode()).hexdigest()[:16]
         evidence_id = f"ev_{trip_id}_{tool_name}_{digest}"
         is_stale = current_revision is not None and revision < current_revision
+        allowed_tiers = (
+            "live_priced",
+            "live_open",
+            "sandbox",
+            "catalog",
+            "estimated",
+            "unavailable",
+        )
         ev = ResearchEvidence(
             evidenceId=evidence_id,
             toolName=tool_name,
             source=source[:160],
-            tier=tier
-            if tier in ("live_priced", "live_open", "catalog", "estimated")
-            else "estimated",  # type: ignore[arg-type]
+            tier=tier if tier in allowed_tiers else "estimated",  # type: ignore[arg-type]
             summary=summary[:500],
             data=data or {},
             contentHash=digest,
@@ -366,6 +396,50 @@ class StateManager:
                 parsed.stale = True
             evidence.append(parsed)
         execs = [ToolExecutionRecord.model_validate(item) for item in raw_execs]
+        dest = get_destination(snapshot.trip.destinationId)
+        dest_name = (
+            snapshot.destinationName
+            or snapshot.trip.destinationName
+            or (dest.get("name") if dest else None)
+        )
+        is_dynamic = bool(
+            snapshot.isDynamicDestination
+            if snapshot.isDynamicDestination is not None
+            else (snapshot.trip.destinationId and snapshot.trip.destinationId not in PLACES)
+        )
+        budget_summary = ""
+        if isinstance(snapshot.budget, dict) and snapshot.budget.get("totalPerPerson") is not None:
+            total = snapshot.budget.get("totalPerPerson")
+            over = snapshot.budget.get("isOverBudget")
+            delta = snapshot.budget.get("deltaFromTarget")
+            budget_summary = (
+                f"INR {total:,}/person (target INR {snapshot.trip.budgetPerPerson:,})"
+                if isinstance(total, (int, float))
+                else ""
+            )
+            if over and isinstance(delta, (int, float)):
+                budget_summary += f" OVER by INR {abs(round(delta)):,}"
+        pricing_src = snapshot.loadedPricingSummary or (
+            dest.get("pricingSummary") if dest else None
+        )
+        pricing_summary = ""
+        if isinstance(pricing_src, dict):
+            parts = []
+            for cap, info in list(pricing_src.items())[:6]:
+                if isinstance(info, dict):
+                    st = info.get("status") or ("sandbox" if info.get("isSandbox") else "estimate")
+                    prov = info.get("provider") or ""
+                    parts.append(f"{cap}:{st}" + (f"({prov})" if prov else ""))
+            pricing_summary = ", ".join(parts)
+        highlights = ""
+        if dest and dest.get("experiences"):
+            exps = [f"{e.get('id')}:{e.get('title')}" for e in dest["experiences"][:10]]
+            highlights = "; ".join(exps)
+        pool_parts = []
+        for cap, info in pool.summary_by_capability().items():
+            best = info.get("best") or "none"
+            tier = info.get("bestTier") or "unavailable"
+            pool_parts.append(f"{cap}={best}({tier})")
         return AuthoritativeState(
             owner=owner,
             sessionId=snapshot.sessionId,
@@ -375,6 +449,19 @@ class StateManager:
             progress=progress,
             evidence=evidence,
             toolExecutions=execs,
+            view=snapshot.view,
+            phase=snapshot.phase,
+            destinationName=dest_name,
+            isDynamicDestination=is_dynamic,
+            pendingConfirmationId=snapshot.pendingConfirmationId,
+            budgetSummary=budget_summary,
+            pricingSummary=pricing_summary,
+            servicePoolSummary=", ".join(pool_parts),
+            activeDestinationHighlights=highlights,
+            availableViews=list(
+                snapshot.availableViews
+                or ["explore", "map", "tickets", "stays", "itinerary", "journal"]
+            ),
         )
 
     @staticmethod

@@ -15,7 +15,7 @@ from ..languages import detect_language, normalize_language_code, response_instr
 from .asr import StreamingAsrAdapter
 from .backchannel import generate_backchannel
 from .chunker import SentenceChunker
-from .fast_llm import FAST_VOICE_SYSTEM_PROMPT, stream_fast_reply
+from .fast_llm import build_fast_voice_system_prompt, stream_fast_reply
 from .job_manager import DeepRunner, JobManager
 from .protocol import split_and_encode_pcm_frames
 from .router import route_utterance
@@ -34,7 +34,8 @@ logger = logging.getLogger("safar.voice_harness.session")
 SendJson = Callable[[dict[str, Any]], Awaitable[None]]
 SendBinary = Callable[[bytes], Awaitable[None]]
 
-_TOKEN_RE = re.compile(r"[^a-z0-9\s\u0900-\u097f]")
+# Preserve Latin, digits, and all 10 Indian language Unicode script blocks (Devanagari..Malayalam).
+_TOKEN_RE = re.compile(r"[^a-z0-9\s\u0900-\u0DFF]")
 
 
 def tokenize_words(text: str) -> list[str]:
@@ -53,6 +54,7 @@ class VoiceHarnessSession:
         ai: Any = None,
         session_id: str | None = None,
         user: str | None = None,
+        active_registry: dict[str, tuple] | None = None,
         http: httpx.AsyncClient | None = None,
         route_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         fast_fn: Callable[..., AsyncIterator[str]] | None = None,
@@ -79,10 +81,15 @@ class VoiceHarnessSession:
             lambda sentence, seq, on_meta: self._tts.stream_sentence(sentence, seq, on_meta)
         )
 
+        self._db = db
+        self._user = user
+        self._snapshot: dict[str, Any] | None = None
         self._jobs = JobManager(
             on_update=self._on_job_update,
             on_complete=self._on_job_complete,
             on_agent_event=self._on_agent_event,
+            on_snapshot_updated=self.update_snapshot,
+            active_registry=active_registry,
             runner=deep_runner,
             db=db,
             ai=ai,
@@ -134,7 +141,50 @@ class VoiceHarnessSession:
         self._last_waterfall: dict[str, Any] | None = None
         self._closed = False
 
+    def update_snapshot(self, snapshot: dict[str, Any] | None) -> None:
+        """Keep the fast voice brain, router, and backchannel synchronized with live UI state."""
+        if isinstance(snapshot, dict):
+            self._snapshot = snapshot
+
+    def _voice_context(self) -> dict[str, Any]:
+        active_jobs, _ = self._jobs.counts()
+        snap = self._snapshot or {}
+        trip = snap.get("trip") if isinstance(snap.get("trip"), dict) else {}
+        budget = snap.get("budget") if isinstance(snap.get("budget"), dict) else {}
+        pricing_src = snap.get("loadedPricingSummary")
+        pricing_status = ""
+        if isinstance(pricing_src, dict):
+            bits = []
+            for cap, info in list(pricing_src.items())[:5]:
+                if isinstance(info, dict):
+                    st = "sandbox" if info.get("isSandbox") else (info.get("status") or "estimate")
+                    bits.append(f"{cap}:{st}")
+            pricing_status = ", ".join(bits)
+        return {
+            "view": snap.get("view") or "explore",
+            "phase": snap.get("phase") or "arrival",
+            "destination": (
+                snap.get("destinationName")
+                or trip.get("destinationName")
+                or trip.get("destinationId")
+            ),
+            "origin": trip.get("origin"),
+            "days": trip.get("days"),
+            "travellers": trip.get("travellers"),
+            "when": trip.get("startDate") or trip.get("month"),
+            "budgetPerPerson": trip.get("budgetPerPerson"),
+            "totalPerPerson": budget.get("totalPerPerson"),
+            "pricingStatus": pricing_status,
+            "pendingConfirmation": bool(snap.get("pendingConfirmationId")),
+            "activeJobCount": active_jobs,
+        }
+
     async def init(self) -> None:
+        if self._db is not None and self.session_id and self._user:
+            with suppress(Exception):
+                initial = await self._db.session(self.session_id, self._user)
+                if isinstance(initial, dict):
+                    self._snapshot = initial
         self._tts.warmup()
         await self._send_json(
             {"type": "ready", "sessionId": self.session_id, "telemetry": self.snapshot()}
@@ -171,6 +221,8 @@ class VoiceHarnessSession:
         elif msg_type == "set_audio_mode":
             self._audio_mode = "headphones" if msg.get("mode") == "headphones" else "speakers"
             await self._emit_telemetry()
+        elif msg_type == "sync_snapshot" and isinstance(msg.get("snapshot"), dict):
+            self.update_snapshot(msg["snapshot"])
         elif msg_type == "set_language":
             code = normalize_language_code(str(msg.get("language") or ""))
             self._language = code
@@ -406,9 +458,18 @@ class VoiceHarnessSession:
                         self._http,
                         language_code=self._language,
                         is_hinglish=self._is_hinglish,
+                        state_context=self._voice_context(),
                     )
                 except TypeError:
-                    result = await self._backchannel_fn(context_text, self._http)
+                    try:
+                        result = await self._backchannel_fn(
+                            context_text,
+                            self._http,
+                            language_code=self._language,
+                            is_hinglish=self._is_hinglish,
+                        )
+                    except TypeError:
+                        result = await self._backchannel_fn(context_text, self._http)
                 if not result or self._closed:
                     return
                 if self._active_turn_task or self._awaiting_playback_turn is not None:
@@ -502,7 +563,10 @@ class VoiceHarnessSession:
     ) -> None:
         lang_hint = response_instruction_for(self._language, is_hinglish=self._is_hinglish)
         messages = [
-            {"role": "system", "content": f"{FAST_VOICE_SYSTEM_PROMPT}\n{lang_hint}"},
+            {
+                "role": "system",
+                "content": build_fast_voice_system_prompt(lang_hint, self._voice_context()),
+            },
             *self._history[-10:],
             {"role": "user", "content": combined},
         ]
@@ -552,9 +616,18 @@ class VoiceHarnessSession:
 
         recent_context = " | ".join(f"{m['role']}: {m['content']}" for m in self._history[-4:])
         try:
-            gate = await self._route_fn(
-                combined, recent_context, self._http, simulate_incomplete=simulate_incomplete
-            )
+            try:
+                gate = await self._route_fn(
+                    combined,
+                    recent_context,
+                    self._http,
+                    simulate_incomplete=simulate_incomplete,
+                    state_context=self._voice_context(),
+                )
+            except TypeError:
+                gate = await self._route_fn(
+                    combined, recent_context, self._http, simulate_incomplete=simulate_incomplete
+                )
         except asyncio.CancelledError:
             self._cancel_task("_spec_task")
             raise
@@ -595,7 +668,9 @@ class VoiceHarnessSession:
 
         if decision == "DELEGATE_DEEP_WORK":
             self._cancel_task("_spec_task")
-            job = self._jobs.enqueue(combined)
+            job = self._jobs.enqueue(
+                combined, language=self._language, is_hinglish=self._is_hinglish
+            )
             cached = self._pick_ack_fn()
             if cached:
                 await self._play_cached_ack(job["jobId"], cached, gate["latencyMs"])
@@ -690,6 +765,7 @@ class VoiceHarnessSession:
         *,
         mode: str,
         job_id: str | None = None,
+        canvas_message_sent: bool = False,
         gate_ms: int | None = None,
         extra_note: str | None = None,
         mock_text_override: str | None = None,
@@ -701,6 +777,7 @@ class VoiceHarnessSession:
             self._run_fast_turn(
                 mode=mode,
                 job_id=job_id,
+                canvas_message_sent=canvas_message_sent,
                 gate_ms=gate_ms,
                 extra_note=extra_note,
                 mock_text_override=mock_text_override,
@@ -714,6 +791,7 @@ class VoiceHarnessSession:
         *,
         mode: str,
         job_id: str | None,
+        canvas_message_sent: bool,
         gate_ms: int | None,
         extra_note: str | None,
         mock_text_override: str | None,
@@ -788,6 +866,8 @@ class VoiceHarnessSession:
             start_msg: dict[str, Any] = {"type": "assistant_start", "turnId": turn_id, "mode": mode}
             if job_id:
                 start_msg["jobId"] = job_id
+            if canvas_message_sent:
+                start_msg["canvasMessageSent"] = True
             await self._send_json(start_msg)
             await self._emit_telemetry()
 
@@ -809,10 +889,8 @@ class VoiceHarnessSession:
                         await _enqueue(sentence)
             else:
                 lang_hint = response_instruction_for(self._language, is_hinglish=self._is_hinglish)
-                system_prompt = (
-                    f"{FAST_VOICE_SYSTEM_PROMPT}\n{lang_hint}\n{extra_note}"
-                    if extra_note
-                    else f"{FAST_VOICE_SYSTEM_PROMPT}\n{lang_hint}"
+                system_prompt = build_fast_voice_system_prompt(
+                    lang_hint, self._voice_context(), extra_note
                 )
                 messages = [{"role": "system", "content": system_prompt}, *self._history[-10:]]
                 async for delta in self._fast_fn(
@@ -929,6 +1007,7 @@ class VoiceHarnessSession:
                 self._start_fast_turn(
                     mode="job_announcement",
                     job_id=job["jobId"],
+                    canvas_message_sent=bool(job.get("canvasMessageSent")),
                     extra_note=(
                         f"Announce the completed background trip update ({job['jobId']}) naturally "
                         f"in 1-2 short spoken sentences: {summary}"

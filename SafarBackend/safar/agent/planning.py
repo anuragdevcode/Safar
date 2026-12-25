@@ -2,10 +2,19 @@
 
 import math
 import re
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from ..models import Trip
 from .providers import get_destination
+
+_PROVENANCE_SEVERITY = {
+    "live": 0,
+    "open": 1,
+    "sandbox": 2,
+    "estimate": 3,
+    "unavailable": 4,
+}
 
 
 def _require_dest(destination_id: str | None) -> dict:
@@ -13,6 +22,137 @@ def _require_dest(destination_id: str | None) -> dict:
     if not dest:
         raise KeyError(f"Unknown destination: {destination_id}")
     return dest
+
+
+def _utc_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _safe_hhmm(value: object, fallback: str = "09:00") -> str:
+    if isinstance(value, str):
+        m = re.match(r"^\s*([01]?[0-9]|2[0-3]):([0-5][0-9])", value)
+        if m:
+            return f"{int(m.group(1)):02d}:{m.group(2)}"
+    return fallback
+
+
+def item_provenance(item: dict | None, *, default_source: str = "Safar estimate") -> dict:
+    """Return normalized provenance dict for any transport/stay/activity/stop option."""
+    if not isinstance(item, dict):
+        return {
+            "status": "unavailable",
+            "provider": "Unavailable",
+            "source": default_source,
+            "isSandbox": False,
+            "retrievedAt": _utc_iso(),
+        }
+    raw = item.get("provenance")
+    if isinstance(raw, dict) and raw.get("status") in _PROVENANCE_SEVERITY:
+        is_sandbox = bool(raw.get("isSandbox")) or raw["status"] == "sandbox"
+        return {
+            **raw,
+            "status": "sandbox" if is_sandbox else raw["status"],
+            "isSandbox": is_sandbox,
+        }
+    if item.get("available") is False:
+        return {
+            "status": "unavailable",
+            "provider": str(item.get("source") or "Unavailable")[:120],
+            "source": str(item.get("unavailableReason") or "Unavailable for this route")[:160],
+            "isSandbox": False,
+            "retrievedAt": str(item.get("retrievedAt") or _utc_iso()),
+        }
+    conf = item.get("confidence", "estimated")
+    src = str(item.get("source") or default_source)[:160]
+    status = "live" if conf == "verified" else "estimate"
+    return {
+        "status": status,
+        "provider": src[:120],
+        "source": src,
+        "isSandbox": False,
+        "retrievedAt": str(item.get("retrievedAt") or _utc_iso()),
+    }
+
+
+def is_truly_live(item: dict | None) -> bool:
+    prov = item_provenance(item)
+    return prov["status"] == "live" and not prov.get("isSandbox")
+
+
+def worst_provenance(items: list[dict], *, default_source: str = "Safar estimate") -> dict:
+    """Aggregate provenance conservatively: never upgrade sandbox/open/estimate to live."""
+    if not items:
+        return {
+            "status": "estimate",
+            "provider": "Safar",
+            "source": default_source,
+            "isSandbox": False,
+            "retrievedAt": _utc_iso(),
+        }
+    provs = [item_provenance(it, default_source=default_source) for it in items]
+    worst = max(provs, key=lambda p: _PROVENANCE_SEVERITY.get(p["status"], 3))
+    any_sandbox = any(p.get("isSandbox") for p in provs)
+    return {
+        "status": "sandbox"
+        if any_sandbox and worst["status"] in ("live", "open")
+        else worst["status"],
+        "provider": worst["provider"],
+        "source": worst["source"],
+        "isSandbox": any_sandbox,
+        "retrievedAt": worst["retrievedAt"],
+        "disclaimer": worst.get("disclaimer"),
+    }
+
+
+def _unavailable_transport(mode: str, origin: str, dest_name: str) -> dict:
+    return {
+        "id": f"unavail-{mode}",
+        "mode": mode,
+        "label": f"{mode.title()} unavailable",
+        "operatorNote": "No scheduled option returned for this route.",
+        "departure": "09:00",
+        "arrival": "09:00",
+        "duration": "0m",
+        "costPerPersonRoundTrip": 0,
+        "oneWayCost": 0,
+        "confidence": "estimated",
+        "available": False,
+        "unavailableReason": f"No {mode} option is available from {origin} to {dest_name}.",
+        "pros": "Select an available mode such as flight.",
+        "routePoints": [],
+        "originHub": origin,
+        "destinationHub": dest_name,
+        "provenance": {
+            "status": "unavailable",
+            "provider": "Safar",
+            "source": "Route unavailable",
+            "isSandbox": False,
+            "retrievedAt": _utc_iso(),
+        },
+    }
+
+
+def _unavailable_stay(style: str, dest: dict) -> dict:
+    return {
+        "id": f"unavail-{style}",
+        "style": style,
+        "name": f"No {style} listed",
+        "area": dest.get("region") or dest.get("name") or "",
+        "summary": "No stay option matched right now. Check booking partners for current rooms.",
+        "costPerPersonPerNight": 0,
+        "confidence": "estimated",
+        "coords": dest["coords"],
+        "image": dest.get("heroImage") or "/images/destination-default.svg",
+        "amenities": [],
+        "comfort": "Balanced",
+        "provenance": {
+            "status": "unavailable",
+            "provider": "Safar",
+            "source": "Stay unavailable",
+            "isSandbox": False,
+            "retrievedAt": _utc_iso(),
+        },
+    }
 
 
 def choices(
@@ -23,22 +163,38 @@ def choices(
     experiences: list[dict] | None = None,
 ):
     dest = _require_dest(t.destinationId)
-    tr_pool = transport_options or dest["transportOptions"]
-    st_pool = stay_options or dest["stayOptions"]
-    exp_pool = experiences or dest["experiences"]
-    transit = next((x for x in tr_pool if x["mode"] == t.transportMode), tr_pool[0])
-    stay = next((x for x in st_pool if x["style"] == t.stayStyle), st_pool[0])
+    tr_pool = (
+        transport_options if transport_options is not None else dest.get("transportOptions", [])
+    )
+    st_pool = stay_options if stay_options is not None else dest.get("stayOptions", [])
+    exp_pool = experiences if experiences is not None else dest.get("experiences", [])
+    avail_tr = [x for x in tr_pool if x.get("available", True) is not False]
+    if tr_pool:
+        transit = next(
+            (x for x in avail_tr if x["mode"] == t.transportMode),
+            avail_tr[0] if avail_tr else tr_pool[0],
+        )
+    else:
+        transit = _unavailable_transport(t.transportMode, t.origin, dest["name"])
+    if st_pool:
+        stay = next((x for x in st_pool if x["style"] == t.stayStyle), st_pool[0])
+    else:
+        stay = _unavailable_stay(t.stayStyle, dest)
     picks = [x for x in exp_pool if x["id"] in t.selectedExperienceIds]
     return transit, stay, picks
 
 
 def nights(t, transport):
-    return max(
-        0,
-        t.days
-        - 1
-        - int(transport["mode"] == "bus" and t.days >= 3 and transport["departure"] >= "20:00"),
+    dep = _safe_hhmm(transport.get("departure"), "09:00")
+    arr = _safe_hhmm(transport.get("arrival"), "09:00")
+    is_overnight = (
+        transport.get("available", True) is not False
+        and transport.get("mode") == "bus"
+        and t.days >= 3
+        and dep >= "20:00"
+        and arr < dep
     )
+    return max(0, t.days - 1 - int(is_overnight))
 
 
 def estimate_budget_with_live(
@@ -56,7 +212,7 @@ def estimate_budget_with_live(
         stay_options=stay_options,
         experiences=experiences,
     )
-    fare = transit["costPerPersonRoundTrip"]
+    fare = transit["costPerPersonRoundTrip"] if transit.get("available", True) is not False else 0
     rooms = stay["costPerPersonPerNight"] * nights(trip, transit)
     activity = sum(a["costPerPerson"] for a in activities)
     daily = dest.get("dailyMeals", 240 if any(a["category"] == "food" for a in activities) else 380)
@@ -78,8 +234,28 @@ def estimate_budget_with_live(
 
 
 def estimate_budget(trip: Trip) -> dict:
-    """Recalculate a trip estimate in INR from the destination's active options."""
+    """Recalculate a trip estimate in INR from the destination's active options.
+
+    Note: Exact 9-key shape is asserted by ``tests/ui_contract.ts`` against ``budget.ts``.
+    """
     return estimate_budget_with_live(trip)
+
+
+def budget_provenance(
+    trip: Trip,
+    *,
+    transport_options: list[dict] | None = None,
+    stay_options: list[dict] | None = None,
+    experiences: list[dict] | None = None,
+) -> dict:
+    """Return conservative worst-case provenance across selected transport, stay, and activities."""
+    transit, stay, activities = choices(
+        trip,
+        transport_options=transport_options,
+        stay_options=stay_options,
+        experiences=experiences,
+    )
+    return worst_provenance([transit, stay, *activities], default_source="Safar estimate")
 
 
 def preview(
@@ -102,18 +278,34 @@ def preview(
         stay_options=stay_options,
         experiences=experiences,
     )
-    all_verified = tr.get("confidence") == "verified" and stay.get("confidence") == "verified"
+    tr_prov = item_provenance(tr)
+    stay_prov = item_provenance(stay)
+    act_prov = (
+        worst_provenance(acts, default_source="Activity estimates")
+        if acts
+        else item_provenance({"confidence": "estimated", "source": "No activities selected"})
+    )
+    buf_prov = item_provenance({"confidence": "estimated", "source": "Meal & 4% buffer estimate"})
+    overall_prov = worst_provenance([tr, stay, *acts], default_source="Safar estimate")
+    all_live = is_truly_live(tr) and is_truly_live(stay)
 
-    def item(kind, label, detail, amount, confidence="estimated"):
+    def item(kind, label, detail, amount, prov):
+        conf = "verified" if prov["status"] == "live" and not prov.get("isSandbox") else "estimated"
         return dict(
             id=kind,
             kind=kind,
             label=label,
             detail=detail,
             amountPerPerson=amount,
-            confidence=confidence,
+            confidence=conf,
+            provenance=prov,
         )
 
+    disclaimer = (
+        "Includes sandbox test quotes (not live bookable fares). Approval saves a sample reference only."
+        if overall_prov.get("isSandbox")
+        else "Sample estimate only. Approval saves a reference. No reservation or payment."
+    )
     return dict(
         id=uuid4().hex,
         destinationName=dest["name"],
@@ -126,44 +318,49 @@ def preview(
                 tr["label"],
                 f"{tr['originHub']} to {tr['destinationHub']} round trip",
                 cost["transportPerPerson"],
-                tr.get("confidence", "estimated"),
+                tr_prov,
             ),
             item(
                 "stay",
                 stay["name"],
                 f"{nights(t, tr)} nights in {stay['area']}",
                 cost["stayPerPerson"],
-                stay.get("confidence", "estimated"),
+                stay_prov,
             ),
             item(
                 "activity",
                 f"{len(acts)} selected experiences",
                 "Guides and entry",
                 cost["activitiesPerPerson"],
-                "estimated",
+                act_prov,
             ),
             item(
                 "taxes_buffer",
                 "Meals and contingency",
                 "Meals plus rounded 4% buffer",
                 cost["foodEstimatePerPerson"] + cost["bufferPerPerson"],
-                "estimated",
+                buf_prov,
             ),
         ],
         currency="INR",
-        confidence="verified" if all_verified else "estimated",
+        confidence="verified" if all_live else "estimated",
+        provenance=overall_prov,
         totalPerPerson=cost["totalPerPerson"],
         groupTotal=cost["groupTotal"],
         cancellationPolicy="Check the operator’s current terms and availability.",
-        disclaimer="Sample estimate only. Approval saves a reference. No reservation or payment.",
+        disclaimer=disclaimer,
     )
 
 
 def minutes(value):
-    if ":" in value:
-        h, m = value.split(":")
-        return int(h) * 60 + int(m)
-    return sum(int(n) * (60 if u == "h" else 1) for n, u in re.findall(r"(\d+)([hm])", value))
+    text = str(value or "").strip()
+    hhmm = re.match(r"^([01]?[0-9]|2[0-3]):([0-5][0-9])", text)
+    if hhmm:
+        return int(hhmm.group(1)) * 60 + int(hhmm.group(2))
+    parts = re.findall(r"(\d+)([hm])", text.lower())
+    if parts:
+        return sum(int(n) * (60 if u == "h" else 1) for n, u in parts)
+    return 9 * 60
 
 
 def transfer(a, b):
@@ -188,54 +385,70 @@ def itinerary(
         stay_options=stay_options,
         experiences=experiences,
     )
-    overnight = transit["arrival"] < transit["departure"]
+    dep = _safe_hhmm(transit.get("departure"), "09:00")
+    arr = _safe_hhmm(transit.get("arrival"), "11:00")
+    overnight = arr < dep and transit.get("available", True) is not False
     end = dest["coords"]
     start = transit["routePoints"][0] if transit.get("routePoints") else end
-    back = "21:30" if t.transportMode == "bus" else "18:00"
+    back = (
+        "21:30" if t.transportMode == "bus" and dest.get("country", "India") == "India" else "18:00"
+    )
+    has_early_slot = any(minutes(a.get("slotHint", "09:00")) < 8 * 60 for a in activities)
+    day_start = 4 * 60 if has_early_slot else 8 * 60
+    tr_prov = item_provenance(transit)
+    stay_prov = item_provenance(stay)
+    tr_conf = "verified" if is_truly_live(transit) else "estimated"
+    stay_conf = "verified" if is_truly_live(stay) else "estimated"
+
     stops = [
         dict(
             id="stop-dep-" + transit["id"],
             day=1,
-            time=transit["departure"],
+            time=dep,
             title=("Previous evening · " if overnight else "")
             + transit["originHub"]
             + " → "
             + transit["destinationHub"],
             area=transit["label"],
-            note=transit["pros"],
-            duration=transit["duration"],
+            note=(transit.get("unavailableReason") or transit["pros"])[:400],
+            duration=transit["duration"] if transit["duration"] != "0m" else "1h",
             costPerPerson=transit["oneWayCost"],
             category="transit",
             coords=start,
-            confidence=transit["confidence"],
+            confidence=tr_conf,
+            bookingUrl=transit.get("bookingUrl"),
+            provenance=tr_prov,
         )
     ]
-    if nights(t, transit):
+    stay_nights = nights(t, transit)
+    if stay_nights:
         stops.append(
             dict(
                 id="stop-stay-" + stay["id"],
                 day=1,
-                time=transit["arrival"],
+                time=arr,
                 title="Drop bags at " + stay["name"],
                 area=stay["area"],
-                note=stay["summary"],
+                note=stay["summary"][:400],
                 duration="45m",
-                costPerPerson=stay["costPerPersonPerNight"] * nights(t, transit),
+                costPerPerson=stay["costPerPersonPerNight"] * stay_nights,
                 category="stay",
                 coords=stay["coords"],
-                confidence=stay["confidence"],
+                confidence=stay_conf,
+                bookingUrl=stay.get("bookingUrl"),
+                provenance=stay_prov,
             )
         )
     # Reserve transfer and boarding time. Never silently overlap two selected stops.
     for day in range(1, t.days + 1):
-        clock = minutes(transit["arrival"]) + 45 if day == 1 else 4 * 60
-        loc = stay["coords"] if nights(t, transit) else end
+        clock = minutes(arr) + 45 if day == 1 else day_start
+        loc = stay["coords"] if stay_nights else end
         limit = minutes(back) - 45 if day == t.days else 21 * 60
         capacity = math.ceil(len(activities) / (t.days - day + 1))
         for _ in range(capacity):
             candidates = []
             for a in activities:
-                target = minutes(a["slotHint"])
+                target = minutes(a.get("slotHint", "09:00"))
                 travel = transfer(loc, a["coords"])
                 begin = max(target, clock + travel)
                 finish = begin + minutes(a["duration"])
@@ -246,7 +459,7 @@ def itinerary(
                     continue
                 candidates.append(
                     (
-                        begin + travel // 2 + max(0, a["dayHint"] - day) * 360,
+                        begin + travel // 2 + max(0, a.get("dayHint", 1) - day) * 360,
                         begin,
                         finish,
                         travel,
@@ -258,20 +471,23 @@ def itinerary(
             _, begin, clock, travel, a = min(candidates, key=lambda c: c[0])
             loc = a["coords"]
             activities.remove(a)
+            act_prov = item_provenance(a)
             stops.append(
                 dict(
                     id="stop-" + a["id"],
                     day=day,
                     time=f"{begin // 60:02d}:{begin % 60:02d}",
                     title=a["title"],
-                    area=(a["tags"] or [dest["region"]])[0],
+                    area=(a.get("tags") or [dest.get("region", "")])[0],
                     note=f"Allow ~{travel} min to get here. {a['summary']}"[:400],
                     duration=a["duration"],
                     costPerPerson=a["costPerPerson"],
                     category=a["category"],
                     experienceId=a["id"],
                     coords=loc,
-                    confidence=a["confidence"],
+                    confidence=a.get("confidence", "estimated"),
+                    bookingUrl=a.get("bookingUrl"),
+                    provenance=act_prov,
                 )
             )
     stops.append(
@@ -282,11 +498,19 @@ def itinerary(
             title="Return to " + t.origin,
             area=transit["destinationHub"],
             note="Proposed departure. Check return schedules before booking.",
-            duration=transit["duration"],
+            duration=transit["duration"] if transit["duration"] != "0m" else "1h",
             costPerPerson=transit["oneWayCost"],
             category="transit",
             coords=end,
             confidence="estimated",
+            bookingUrl=transit.get("bookingUrl"),
+            provenance={
+                "status": "estimate",
+                "provider": tr_prov["provider"],
+                "source": "Return schedule estimate",
+                "isSandbox": tr_prov.get("isSandbox", False),
+                "retrievedAt": tr_prov["retrievedAt"],
+            },
         )
     )
     return stops, [a["title"] for a in activities]

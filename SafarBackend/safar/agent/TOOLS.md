@@ -24,8 +24,8 @@
 | `search_hotels` | Live hotel quotes (SerpApi / LiteAPI) with OSM/catalog fallback | `{destination, start_date?, days, travellers}` | `{hotels[], url, livePriced, source, retrievedAt}` | `read_only` | None | No | Fall back to OSM/catalog stays labeled as estimates |
 | `search_flights` | Live flights (Duffel → SerpApi) with distance estimate fallback | `{origin, destination, start_date?, days, travellers}` | `{options[], livePriced, source, retrievedAt}` | `read_only` | None | No | Return indicative flight estimate |
 | `search_transport` | Live transport fares where configured across modes, else catalog/estimates | `{destination, mode?, origin, start_date?, days, travellers}` | `{options[], links, livePriced, source, retrievedAt}` | `read_only` | None | No | Fall back to catalog/indicative options |
-| `search_trains` | Rail options (pluggable RapidAPI IRCTC or catalog/estimate) | `{destination, origin}` | `{options[], links, livePriced, source, retrievedAt}` | `read_only` | None | No | Fall back to catalog/indicative rail |
-| `search_buses` | Bus options (pluggable B2B bus feed or catalog/estimate) | `{destination, origin}` | `{options[], links, livePriced, source, retrievedAt}` | `read_only` | None | No | Fall back to catalog/indicative bus |
+| `search_trains` | Rail options (live RapidAPI IRCTC if configured, else OSRM-fed slab estimate) | `{destination, origin, start_date?, days?, travellers?}` | `{options[], links, livePriced, source, retrievedAt}` | `read_only` | None | No | Fall back to catalog/indicative rail or explicit unavailable |
+| `search_buses` | Bus options (live B2B bus feed if configured, else OSRM-fed slab estimate) | `{destination, origin, start_date?, days?, travellers?}` | `{options[], links, livePriced, source, retrievedAt}` | `read_only` | None | No | Fall back to catalog/indicative bus or explicit unavailable |
 | `estimate_budget` | Deterministic INR cost calculation | `{trip: Trip}` | `{transportPerPerson, stayPerPerson, activitiesPerPerson, foodEstimatePerPerson, bufferPerPerson, totalPerPerson, groupTotal, deltaFromTarget, isOverBudget}` | `read_only` | None | No | Raise validation error for unknown destination |
 | `get_weather` | Open-Meteo 16-day forecast or prior-year monthly archive average | `{destination, month, today, start_date?, days}` | `{weather, source, retrievedAt}` | `read_only` | None | No | Fall back to seasonal catalog sample |
 | `calculate_route` | OSRM driving geometry for bus/cab; indicative corridor for train/flight | `{destination, mode, origin}` | `{points[], km?, minutes?, source, retrievedAt}` | `read_only` | None | No | Return indicative corridor points |
@@ -37,7 +37,17 @@
 
 | Tool | Description | Input Schema | Expected Output | Permissions | Side Effects | Confirmation | Failure Handling |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `propose_trip_update` | Validate and stage a bounded `Decision` against authoritative trip state | `{decision: Decision}` | `{accepted, changes}` | `state_write` | Updates goal/trip revision | No | Reject invalid fields via Pydantic |
-| `create_booking_preview` | Build an itemized sample estimate and issue a 10-minute confirmation token | `{trip: Trip}` | `{preview, confirmationId}` | `booking_preview` | Writes single-use preview row in DB | No (returns prompt for user) | Reject non-Delhi unverified catalog routes |
-| `confirm_sample_booking` | Resolve a sample booking approval using a single-use server token | `{confirmationId, approved}` | `{reference?, approved}` | `irreversible_booking` | Consumes preview token, records `bookingStatus` | **YES — required** | Deny immediately if `confirmed=False` or token expired/mismatched |
-| `undo_last_change` | Request rollback of the last committed trip change | `{}` | `{undone: true}` | `state_write` | Emits `undoTrip` action | No | Safe no-op if history empty |
+| `propose_trip_update` | Validate a bounded `Decision` update against Pydantic constraints | `{decision: Decision}` | `{accepted, changes, source}` | `state_write` | None (staging validator only) | No | Reject invalid fields via Pydantic |
+| `confirm_sample_booking` | Resolve a sample booking approval using a single-use server token | `{confirmationId, approved}` | `{confirmationId, approved, source}` | `irreversible_booking` | Audited idempotent execution gate (DB token consumed in `orchestrator.booking`/`confirm`) | **YES — required** | Deny immediately if `confirmed=False` or token expired/mismatched |
+| `undo_last_change` | Request rollback of the last committed trip change | `{}` | `{undone: true, source}` | `state_write` | Triggers `undoTrip` action | No | Safe no-op if history empty |
+
+---
+
+## Allowlisted Frontend UI Actions (21 Total — Enforced in Zod `SafarUI/src/schemas/events.ts`)
+
+Existing 18 actions: `undoTrip`, `setDestination`, `updateTripDetails`, `focusMap`, `displayRoute`, `showTransportOptions`, `showHotels`, `highlightLocation`, `updateBudget`, `generateItineraryView`, `updateItineraryItem`, `setAgentStatus`, `showBookingPreview`, `requestUserConfirmation`, `setExperienceResults`, `setResearchProgress`, `setCandidateDestinations`, `setCoverImage`.
+
+Added 3 dynamic UI-driving actions:
+- `navigateView` — `{view, reason?}` switches workspace tabs without rebuilding itinerary
+- `patchDestinationMeta` — `{destinationId, tagline?, heroImage?, gallery?, weather?, sources?, pricingSummary?, distanceFromOriginKm?, countryCode?, photoAttribution?, bestMonths?}` refreshes dynamic metadata & provenance after research
+- `highlightCard` — `{targetId, kind: "transport"|"stay"|"experience", view?, label?}` draws attention to a specific researched flight/train/bus/hotel/experience card

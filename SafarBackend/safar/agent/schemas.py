@@ -103,7 +103,9 @@ class ResearchEvidence(BaseModel):
     evidenceId: str = Field(min_length=1, max_length=128)
     toolName: str = Field(min_length=1, max_length=80)
     source: str = Field(min_length=1, max_length=160)
-    tier: Literal["live_priced", "live_open", "catalog", "estimated"] = "estimated"
+    tier: Literal["live_priced", "live_open", "sandbox", "catalog", "estimated", "unavailable"] = (
+        "estimated"
+    )
     summary: str = Field(min_length=1, max_length=500)
     data: dict[str, Any] = Field(default_factory=dict)
     contentHash: str = Field(default="", max_length=128)
@@ -166,6 +168,19 @@ class AuthoritativeState(BaseModel):
     progress: ProgressState
     evidence: list[ResearchEvidence] = Field(default_factory=list)
     toolExecutions: list[ToolExecutionRecord] = Field(default_factory=list)
+    # Ephemeral UI/workspace awareness hydrated from Snapshot + ServicesPool each turn.
+    view: str = "explore"
+    phase: str = "arrival"
+    destinationName: str | None = None
+    isDynamicDestination: bool = False
+    pendingConfirmationId: str | None = None
+    budgetSummary: str = ""
+    pricingSummary: str = ""
+    servicePoolSummary: str = ""
+    activeDestinationHighlights: str = ""
+    availableViews: list[str] = Field(
+        default_factory=lambda: ["explore", "map", "tickets", "stays", "itinerary", "journal"]
+    )
 
 
 def _bullets(items: list[str], empty: str = "None") -> str:
