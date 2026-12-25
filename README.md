@@ -806,7 +806,7 @@ Safar/
 All automated tests run offline against temporary SQLite databases with Sarvam and external HTTP requests disabled:
 
 ```sh
-# Backend tests (86 passed, 1 skipped) + lint + formatting
+# Backend tests (87 passed) + lint + formatting
 cd SafarBackend
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m pytest -q
@@ -819,7 +819,7 @@ npm run build
 ```
 
 Verified results on the hackathon build:
-- `pytest -q`: **`86 passed, 1 skipped, 1 warning`** (includes `test_sarvam_extras.py`, `test_voice_harness.py`, `test_agent_harness.py`, `test_auth.py`, `test_languages.py`, and `ui_contract.ts` parity against the real frontend `eventDispatcher` and `budget` modules)
+- `pytest -q`: **`87 passed, 1 warning`** (zero skipped — includes `test_sarvam_extras.py`, `test_voice_harness.py`, `test_agent_harness.py`, `test_auth.py`, `test_languages.py`, and `ui_contract.ts` parity against the real frontend `eventDispatcher` and `budget` modules)
 - `ruff check` & `ruff format --check`: **clean** (`All checks passed!`)
 - `SafarUI` `tsc -b && vite build`: **exit `0`** (`2180 modules transformed`)
 
