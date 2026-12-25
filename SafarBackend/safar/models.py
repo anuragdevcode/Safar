@@ -45,7 +45,19 @@ Phase = Literal[
     "itinerary",
     "journal",
 ]
-Language = Literal["en-IN", "hi-IN"]
+Language = Literal[
+    "en-IN",
+    "hi-IN",
+    "bn-IN",
+    "ta-IN",
+    "te-IN",
+    "gu-IN",
+    "kn-IN",
+    "ml-IN",
+    "mr-IN",
+    "pa-IN",
+    "od-IN",
+]
 
 
 class Preferences(BaseModel):

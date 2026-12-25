@@ -1,4 +1,5 @@
-import { Headphones, Mic, MicOff, PhoneOff, ShieldCheck, Volume2 } from 'lucide-react';
+import { Globe, Headphones, Mic, MicOff, PhoneOff, ShieldCheck, Volume2 } from 'lucide-react';
+import { SUPPORTED_LANGUAGES, type LanguageCode } from '../constants/languages';
 import type { VoiceHarnessControls } from '../voice_harness';
 
 export type Controls = VoiceHarnessControls;
@@ -50,6 +51,21 @@ export function VoiceControls({ voice }: { voice: Controls }) {
 
       {voice.phase !== 'connecting' && (
         <>
+          <label className="inline-flex min-h-8 items-center gap-1 rounded-full border border-[var(--color-border)] bg-[var(--color-paper-raised)] px-2 text-[var(--color-ink-secondary)]">
+            <Globe size={12} aria-hidden />
+            <select
+              value={voice.language}
+              onChange={(e) => voice.setLanguage(e.target.value as LanguageCode)}
+              aria-label="Voice language"
+              className="bg-transparent text-[0.72rem] font-medium text-[var(--color-ink)] focus:outline-none"
+            >
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.nativeName} · {lang.name}
+                </option>
+              ))}
+            </select>
+          </label>
           <button
             type="button"
             onClick={() => voice.setAudioMode(usingHeadphones ? 'speakers' : 'headphones')}

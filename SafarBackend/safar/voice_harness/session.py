@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import httpx
 
+from ..languages import detect_language, normalize_language_code, response_instruction_for
 from .asr import StreamingAsrAdapter
 from .backchannel import generate_backchannel
 from .chunker import SentenceChunker
@@ -105,6 +106,8 @@ class VoiceHarnessSession:
         self._spec_task: asyncio.Task | None = None
         self._user_speaking = False
         self._audio_mode = "speakers"
+        self._language = voice_settings.tts_language
+        self._is_hinglish = False
         self._echo_suppressed_count = 0
         self._backchannel_count = 0
         self._backchannel_seq = 0
@@ -167,6 +170,12 @@ class VoiceHarnessSession:
             await self.trigger_barge_in(str(msg.get("reason") or "Manual interrupt requested"))
         elif msg_type == "set_audio_mode":
             self._audio_mode = "headphones" if msg.get("mode") == "headphones" else "speakers"
+            await self._emit_telemetry()
+        elif msg_type == "set_language":
+            code = normalize_language_code(str(msg.get("language") or ""))
+            self._language = code
+            self._is_hinglish = False
+            self._tts.set_language(code, voice_settings.speaker_for(code))
             await self._emit_telemetry()
         elif msg_type == "playback_progress":
             if msg.get("turnId") == self._active_turn_id:
@@ -391,7 +400,15 @@ class VoiceHarnessSession:
 
         async def _run() -> None:
             try:
-                result = await self._backchannel_fn(context_text, self._http)
+                try:
+                    result = await self._backchannel_fn(
+                        context_text,
+                        self._http,
+                        language_code=self._language,
+                        is_hinglish=self._is_hinglish,
+                    )
+                except TypeError:
+                    result = await self._backchannel_fn(context_text, self._http)
                 if not result or self._closed:
                     return
                 if self._active_turn_task or self._awaiting_playback_turn is not None:
@@ -416,7 +433,11 @@ class VoiceHarnessSession:
                 await self._send_json(
                     {"type": "sentence_queued", "turnId": bc_turn, "seq": 0, "sentence": text}
                 )
-                async for frame in self._backchannel_tts_fn(text, tone):
+                if self._backchannel_tts_fn is stream_backchannel_tts:
+                    stream_bc = stream_backchannel_tts(text, tone, language_code=self._language)
+                else:
+                    stream_bc = self._backchannel_tts_fn(text, tone)
+                async for frame in stream_bc:
                     if self._closed:
                         break
                     for pkt in split_and_encode_pcm_frames(
@@ -479,8 +500,9 @@ class VoiceHarnessSession:
     async def _start_speculative_llm(
         self, combined: str, queue: asyncio.Queue[str | Exception | None]
     ) -> None:
+        lang_hint = response_instruction_for(self._language, is_hinglish=self._is_hinglish)
         messages = [
-            {"role": "system", "content": FAST_VOICE_SYSTEM_PROMPT},
+            {"role": "system", "content": f"{FAST_VOICE_SYSTEM_PROMPT}\n{lang_hint}"},
             *self._history[-10:],
             {"role": "user", "content": combined},
         ]
@@ -514,6 +536,10 @@ class VoiceHarnessSession:
 
         self._cancel_task("_spec_task")
         combined = " ".join(x for x in (self._pending_utterance, text) if x).strip()
+        detected_lang, is_hinglish = detect_language(combined, self._language)
+        self._language = detected_lang
+        self._is_hinglish = is_hinglish
+        self._tts.set_language(detected_lang, voice_settings.speaker_for(detected_lang))
         await self._send_json({"type": "transcript", "text": text, "isFinal": True})
         await self._set_state("THINKING", "Evaluating sarvam-prism gate (speculative)")
 
@@ -782,10 +808,11 @@ class VoiceHarnessSession:
                     for sentence in chunker.push(delta):
                         await _enqueue(sentence)
             else:
+                lang_hint = response_instruction_for(self._language, is_hinglish=self._is_hinglish)
                 system_prompt = (
-                    f"{FAST_VOICE_SYSTEM_PROMPT}\n{extra_note}"
+                    f"{FAST_VOICE_SYSTEM_PROMPT}\n{lang_hint}\n{extra_note}"
                     if extra_note
-                    else FAST_VOICE_SYSTEM_PROMPT
+                    else f"{FAST_VOICE_SYSTEM_PROMPT}\n{lang_hint}"
                 )
                 messages = [{"role": "system", "content": system_prompt}, *self._history[-10:]]
                 async for delta in self._fast_fn(
@@ -936,6 +963,8 @@ class VoiceHarnessSession:
             "phraseCacheReady": is_phrase_cache_ready(),
             "speculativeEnabled": voice_settings.speculative_llm,
             "audioMode": self._audio_mode,
+            "language": self._language,
+            "ttsSpeaker": voice_settings.speaker_for(self._language),
             "echoSuppressedCount": self._echo_suppressed_count,
             "backchannelCount": self._backchannel_count,
             "activeJobCount": active_jobs,

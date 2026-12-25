@@ -5,6 +5,7 @@ import re
 
 import httpx
 
+from ..languages import response_instruction_for
 from .settings import VALID_BACKCHANNEL_TONES, voice_settings
 
 _STRIP_RE = re.compile(r'[*_`#"]')
@@ -13,6 +14,9 @@ _STRIP_RE = re.compile(r'[*_`#"]')
 async def generate_backchannel(
     utterance_so_far: str,
     http: httpx.AsyncClient,
+    *,
+    language_code: str = "en-IN",
+    is_hinglish: bool = False,
 ) -> tuple[str, str] | None:
     """Return ``(text, tone)`` for a 1-5 word human-like active-listening reaction."""
     clean = utterance_so_far.strip()
@@ -51,7 +55,8 @@ async def generate_backchannel(
                         "(1 to 5 words max) that matches BOTH what they just mentioned AND their "
                         "emotional tone, without interrupting or asking a question or answering yet. "
                         "React specifically to their topic; do NOT copy examples verbatim. "
-                        'Output JSON only: {"text": "...", '
+                        + response_instruction_for(language_code, is_hinglish=is_hinglish)
+                        + ' Output JSON only: {"text": "...", '
                         '"tone": "warm"|"curious"|"empathetic"|"excited"|"thoughtful"|"calm"}'
                     ),
                 },

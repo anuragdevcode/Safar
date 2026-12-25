@@ -60,8 +60,16 @@ class PersistentTtsSession:
     and recycles the socket on abort/error so stale frames never bleed into the next turn.
     """
 
-    def __init__(self, prosody: dict[str, float] | None = None) -> None:
+    def __init__(
+        self,
+        prosody: dict[str, float] | None = None,
+        *,
+        language_code: str | None = None,
+        speaker: str | None = None,
+    ) -> None:
         self._prosody = prosody or {}
+        self._language = language_code or voice_settings.tts_language
+        self._speaker = speaker or voice_settings.speaker_for(self._language)
         self._ws = None
         self._connect_lock = asyncio.Lock()
         self._warm_task: asyncio.Task | None = None
@@ -71,6 +79,27 @@ class PersistentTtsSession:
         self._odd_byte = b""
         self._disposed = False
         self._busy = False
+
+    def set_language(self, language_code: str, speaker: str | None = None) -> bool:
+        """Switch TTS language/persona; recycles warm socket when the voice changes."""
+        next_speaker = speaker or voice_settings.speaker_for(language_code)
+        if language_code == self._language and next_speaker == self._speaker:
+            return False
+        self._language = language_code
+        self._speaker = next_speaker
+        ws = self._ws
+        if ws is not None and not self._busy:
+            self._ws = None
+            self._odd_byte = b""
+            asyncio.create_task(self._close_quietly(ws))
+            if not self._disposed:
+                self.warmup()
+        return True
+
+    @staticmethod
+    async def _close_quietly(ws) -> None:
+        with suppress(Exception):
+            await ws.close()
 
     def is_warm(self) -> bool:
         return (
@@ -111,11 +140,12 @@ class PersistentTtsSession:
             self._bits_per_sample = 16
             self._odd_byte = b""
             config_data: dict[str, object] = {
-                "target_language_code": voice_settings.tts_language,
-                "speaker": voice_settings.tts_speaker,
+                "target_language_code": self._language,
+                "speaker": self._speaker,
                 "pace": self._prosody.get("pace", 1.05),
                 "speech_sample_rate": voice_settings.tts_sample_rate,
                 "output_audio_codec": "wav",
+                "enable_preprocessing": True,
             }
             for key in ("pitch", "loudness", "temperature"):
                 if key in self._prosody:
@@ -248,10 +278,12 @@ class PersistentTtsSession:
                 await ws.close()
 
 
-async def stream_backchannel_tts(text: str, tone: str) -> AsyncIterator[PcmFrame]:
+async def stream_backchannel_tts(
+    text: str, tone: str, *, language_code: str | None = None
+) -> AsyncIterator[PcmFrame]:
     """Synthesize a short tone-matched backchannel on its own socket so main TTS stays warm."""
     prosody = PROSODY_FOR_TONE.get(tone, PROSODY_FOR_TONE["warm"])
-    session = PersistentTtsSession(prosody=prosody)
+    session = PersistentTtsSession(prosody=prosody, language_code=language_code)
     try:
         async for frame in session.stream_sentence(text, 0):
             yield frame

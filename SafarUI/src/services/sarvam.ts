@@ -1,10 +1,11 @@
+import type { LanguageCode } from '../constants/languages';
 import { configuredBase } from './apiClient';
 
 let remote = false;
 let sessionId = '';
 export function configureSpeech(enabled: boolean, session: string) { remote = enabled; sessionId = session; }
 
-export type Language = 'en-IN' | 'hi-IN';
+export type Language = LanguageCode;
 
 function getSynth(): SpeechSynthesis | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;

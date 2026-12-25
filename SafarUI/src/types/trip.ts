@@ -10,6 +10,8 @@ export type JourneyPhase =
 
 export type WorkspaceView = 'explore' | 'map' | 'itinerary' | 'tickets' | 'stays' | 'journal';
 
+import type { LanguageCode } from '../constants/languages';
+
 export type CompanionState =
   | 'idle'
   | 'listening'
@@ -257,7 +259,7 @@ export interface UserProfile {
   accessibility: string;
   voiceEnabled: boolean;
   ttsEnabled: boolean;
-  preferredLanguage: 'en-IN' | 'hi-IN';
+  preferredLanguage: LanguageCode;
 }
 
 export interface FocusedTarget {

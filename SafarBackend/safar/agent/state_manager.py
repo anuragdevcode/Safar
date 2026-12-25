@@ -8,6 +8,7 @@ per owner/session/trip with zero shared mutable Markdown files on disk.
 import hashlib
 from typing import Any
 
+from ..languages import LANGUAGE_CODES
 from ..models import Preferences, Snapshot, Trip
 from .schemas import (
     ApprovalRecord,
@@ -113,7 +114,7 @@ class StateManager:
             state.preferredName = preferred_name.strip()[:100]
         if communication_style:
             state.communicationStyle = communication_style.strip()[:200]
-        if preferred_language in ("en-IN", "hi-IN"):
+        if preferred_language in LANGUAGE_CODES:
             state.preferredLanguage = preferred_language  # type: ignore[assignment]
         if travel_interests is not None:
             state.travelInterests = list(dict.fromkeys(travel_interests))[:20]

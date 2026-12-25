@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { LanguageCode } from '../constants/languages';
 import { dispatchAgentEvent } from '../services/eventDispatcher';
 import { initRealtimeTransport } from '../services/intentRouter';
 import { useSafarStore } from '../store/useSafarStore';
@@ -33,6 +34,7 @@ export interface VoiceHarnessControls extends VoiceState {
   end: () => void;
   mute: () => void;
   setAudioMode: (mode: AudioOutputMode) => void;
+  setLanguage: (language: LanguageCode) => void;
   interrupt: () => void;
 }
 
@@ -116,6 +118,15 @@ export function useVoiceHarness() {
       micRef.current?.setAudioMode(mode);
       sendJson({ type: 'set_audio_mode', mode });
       setVoice((prev) => (prev ? { ...prev, audioMode: mode } : prev));
+    },
+    [sendJson],
+  );
+
+  const setLanguage = useCallback(
+    (language: LanguageCode) => {
+      getStore().updateProfile({ preferredLanguage: language });
+      sendJson({ type: 'set_language', language });
+      setVoice((prev) => (prev ? { ...prev, language } : prev));
     },
     [sendJson],
   );
@@ -250,6 +261,7 @@ export function useVoiceHarness() {
                   ...prev,
                   activeJobs: msg.telemetry.activeJobCount,
                   audioMode: msg.telemetry.audioMode,
+                  language: msg.telemetry.language ?? prev.language,
                 }
               : prev,
           );
@@ -278,6 +290,7 @@ export function useVoiceHarness() {
       phase: 'connecting',
       muted: false,
       audioMode: audioModeRef.current,
+      language: store.preferences.profile.preferredLanguage,
       backchannelTone: null,
       echoBlocked: false,
       activeJobs: 0,
@@ -343,6 +356,7 @@ export function useVoiceHarness() {
     ws.onopen = async () => {
       if (!activeRef.current || wsRef.current !== ws) return;
       sendJson({ type: 'set_audio_mode', mode: audioModeRef.current });
+      sendJson({ type: 'set_language', language: getStore().preferences.profile.preferredLanguage });
       syncSnapshot();
       const started = await mic.start();
       if (!activeRef.current) {
@@ -384,6 +398,13 @@ export function useVoiceHarness() {
 
     let syncTimer = 0;
     syncUnsubRef.current = useSafarStore.subscribe((next, prev) => {
+      if (next.preferences.profile.preferredLanguage !== prev.preferences.profile.preferredLanguage) {
+        const lang = next.preferences.profile.preferredLanguage;
+        if (activeRef.current) {
+          sendJson({ type: 'set_language', language: lang });
+          setVoice((v) => (v ? { ...v, language: lang } : v));
+        }
+      }
       if (next.trip !== prev.trip) {
         window.clearTimeout(syncTimer);
         syncTimer = window.setTimeout(() => {
@@ -421,6 +442,7 @@ export function useVoiceHarness() {
         end: stop,
         mute,
         setAudioMode,
+        setLanguage,
         interrupt,
         label: canInterrupt ? 'Interrupt Safar' : 'End voice mode',
       }

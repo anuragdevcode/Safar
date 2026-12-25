@@ -1,3 +1,5 @@
+import type { LanguageCode } from '../constants/languages';
+
 export type SessionState = 'IDLE' | 'LISTENING' | 'THINKING' | 'SPEAKING';
 
 export type GateDecision = 'CONTINUE_LISTENING' | 'QUICK_REPLY' | 'DELEGATE_DEEP_WORK';
@@ -25,6 +27,7 @@ export interface VoiceState {
   phase: VoicePhase;
   muted: boolean;
   audioMode: AudioOutputMode;
+  language: LanguageCode;
   backchannelTone: BackchannelTone | null;
   echoBlocked: boolean;
   activeJobs: number;
@@ -97,6 +100,8 @@ export interface TelemetrySnapshot {
   phraseCacheReady: boolean;
   speculativeEnabled: boolean;
   audioMode: AudioOutputMode;
+  language?: LanguageCode;
+  ttsSpeaker?: string;
   echoSuppressedCount: number;
   backchannelCount: number;
   activeJobCount: number;

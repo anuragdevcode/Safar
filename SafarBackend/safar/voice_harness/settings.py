@@ -9,6 +9,7 @@ import os
 from dataclasses import dataclass
 
 from ..config import sarvam_ready, stt_language, stt_mode
+from ..languages import normalize_language_code, speaker_for_language
 
 AUDIO_HEADER_BYTES = 12
 MAX_PCM_CHUNK_BYTES = 60_000  # Sample-aligned ceiling safely below uvicorn's 128 KiB WS frame cap.
@@ -102,6 +103,13 @@ class VoiceHarnessSettings:
     @property
     def tts_speaker(self) -> str:
         return _env_str("VOICE_TTS_SPEAKER", "simran_en_customer")
+
+    def speaker_for(self, language_code: str | None) -> str:
+        norm = normalize_language_code(language_code or self.tts_language)
+        return speaker_for_language(
+            norm,
+            default_en_speaker=self.tts_speaker if norm == "en-IN" else None,
+        )
 
     @property
     def tts_language(self) -> str:

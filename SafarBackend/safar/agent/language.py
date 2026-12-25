@@ -6,6 +6,7 @@ import re
 from datetime import date
 
 from ..config import llm_model
+from ..languages import detect_language, response_instruction_for
 from ..models import PLACES, Decision, Snapshot
 from .providers import known_destinations, pool
 from .providers.geo import KNOWN_CITIES, slugify
@@ -68,6 +69,157 @@ ALIASES = {
     "खाना": "food",
     "पहाड़": "trek",
     "नक्शा": "map",
+    # Marathi (mr-IN)
+    "प्रवास": "trip",
+    "हवामान": "weather",
+    "दिवस": "days",
+    "मित्र": "friends",
+    "तिकिटे": "tickets",
+    "हॉटेल्स": "hotels",
+    "पुणे": "pune",
+    "मुंबई": "mumbai",
+    # Bengali (bn-IN)
+    "ভ্রমণ": "trip",
+    "ঋষিকেশ": "rishikesh",
+    "জয়পুর": "jaipur",
+    "গোয়া": "goa",
+    "মানালি": "manali",
+    "দিল্লি": "delhi",
+    "কলকাতা": "kolkata",
+    "আবহাওয়া": "weather",
+    "হোটেল": "hotels",
+    "টিকিট": "tickets",
+    "মানচিত্র": "map",
+    "বাস": "bus",
+    "ট্রেন": "train",
+    "ফ্লাইট": "flight",
+    "দিন": "days",
+    "বন্ধু": "friends",
+    "টাকা": "inr",
+    # Tamil (ta-IN)
+    "பயணம்": "trip",
+    "ரிஷிகேஷ்": "rishikesh",
+    "ஜெய்ப்பூர்": "jaipur",
+    "கோவா": "goa",
+    "மணாலி": "manali",
+    "டெல்லி": "delhi",
+    "சென்னை": "chennai",
+    "வானிலை": "weather",
+    "ஹோட்டல்": "hotels",
+    "டிக்கெட்": "tickets",
+    "வரைபடம்": "map",
+    "பேருந்து": "bus",
+    "ரயில்": "train",
+    "விமானம்": "flight",
+    "நாட்கள்": "days",
+    "நண்பர்கள்": "friends",
+    "ரூபாய்": "inr",
+    # Telugu (te-IN)
+    "ప్రయాణం": "trip",
+    "రిషికేష్": "rishikesh",
+    "జైపూర్": "jaipur",
+    "గోవా": "goa",
+    "మనాలి": "manali",
+    "ఢిల్లీ": "delhi",
+    "హైదరాబాద్": "hyderabad",
+    "వాతావరణం": "weather",
+    "హోటల్": "hotels",
+    "టికెట్లు": "tickets",
+    "మ్యాప్": "map",
+    "బస్సు": "bus",
+    "రైలు": "train",
+    "విమానం": "flight",
+    "రోజులు": "days",
+    "స్నేహితులు": "friends",
+    "రూపాయలు": "inr",
+    # Gujarati (gu-IN)
+    "પ્રવાસ": "trip",
+    "ઋષિકેશ": "rishikesh",
+    "જયપુર": "jaipur",
+    "ગોવા": "goa",
+    "મનાલી": "manali",
+    "દિલ્હી": "delhi",
+    "હવામાન": "weather",
+    "હોટેલ": "hotels",
+    "ટિકિટ": "tickets",
+    "નકશો": "map",
+    "બસ": "bus",
+    "ટ્રેન": "train",
+    "ફ્લાઇટ": "flight",
+    "દિવસ": "days",
+    "મિત્રો": "friends",
+    "રૂપિયા": "inr",
+    # Kannada (kn-IN)
+    "ಪ್ರವಾಸ": "trip",
+    "ರಿಷಿಕೇಶ್": "rishikesh",
+    "ಜೈಪುರ": "jaipur",
+    "ಗೋವಾ": "goa",
+    "ಮನಾಲಿ": "manali",
+    "ದೆಹಲಿ": "delhi",
+    "ಬೆಂಗಳೂರು": "bengaluru",
+    "ಹವಾಮಾನ": "weather",
+    "ಹೋಟೆಲ್": "hotels",
+    "ಟಿಕೆಟ್": "tickets",
+    "ನಕ್ಷೆ": "map",
+    "ಬಸ್": "bus",
+    "ರೈಲು": "train",
+    "ವಿಮಾನ": "flight",
+    "ದಿನಗಳು": "days",
+    "ಸ್ನೇಹಿತರು": "friends",
+    "ರೂಪಾಯಿ": "inr",
+    # Malayalam (ml-IN)
+    "യാത്ര": "trip",
+    "ഋഷികേശ്": "rishikesh",
+    "ജയ്പൂർ": "jaipur",
+    "ഗോവ": "goa",
+    "മണാലി": "manali",
+    "ഡൽഹി": "delhi",
+    "കൊച്ചി": "kochi",
+    "കാലാവസ്ഥ": "weather",
+    "ഹോട്ടൽ": "hotels",
+    "ടിക്കറ്റ്": "tickets",
+    "മാപ്പ്": "map",
+    "ബസ്": "bus",
+    "ട്രെയിൻ": "train",
+    "വിമാനം": "flight",
+    "ദിവസം": "days",
+    "സുഹൃത്തുക്കൾ": "friends",
+    "രൂപ": "inr",
+    # Punjabi (pa-IN)
+    "ਯਾਤਰਾ": "trip",
+    "ਰਿਸ਼ੀਕੇਸ਼": "rishikesh",
+    "ਜੈਪੁਰ": "jaipur",
+    "ਗੋਆ": "goa",
+    "ਮਨਾਲੀ": "manali",
+    "ਦਿੱਲੀ": "delhi",
+    "ਮੌਸਮ": "weather",
+    "ਹੋਟਲ": "hotels",
+    "ਟਿਕਟ": "tickets",
+    "ਨਕਸ਼ਾ": "map",
+    "ਬੱਸ": "bus",
+    "ਟਰੇਨ": "train",
+    "ਫਲਾਈਟ": "flight",
+    "ਦਿਨ": "days",
+    "ਦੋਸਤ": "friends",
+    "ਰੁਪਏ": "inr",
+    # Odia (od-IN)
+    "ଭ୍ରମଣ": "trip",
+    "ଋଷିକେଶ": "rishikesh",
+    "ଜୟପୁର": "jaipur",
+    "ଗୋଆ": "goa",
+    "ମନାଲି": "manali",
+    "ଦିଲ୍ଲୀ": "delhi",
+    "ପୁରୀ": "puri",
+    "ପାଣିପାଗ": "weather",
+    "ହୋଟେଲ": "hotels",
+    "ଟିକେଟ": "tickets",
+    "ମାନଚିତ୍ର": "map",
+    "ବସ୍": "bus",
+    "ଟ୍ରେନ୍": "train",
+    "ବିମାନ": "flight",
+    "ଦିନ": "days",
+    "ବନ୍ଧୁ": "friends",
+    "ଟଙ୍କା": "inr",
 }
 NUMBERS = [
     "zero",
@@ -325,7 +477,9 @@ async def decide(ai, text, s, history=None, *, system_prefix: str | None = None)
         message=text,
     )
     system = ((system_prefix + "\n\n") if system_prefix else "") + (
-        "Extract changes from the latest Safar trip request in English, Hindi or Hinglish. "
+        "Extract changes from the latest Safar trip request in any of Safar's 11 supported "
+        "languages: English, Hindi, Hinglish, Bengali, Tamil, Telugu, Gujarati, Kannada, "
+        "Malayalam, Marathi, Punjabi, or Odia. "
         "Resolve short answers, references and corrections using recent dialogue, especially the last question. "
         "A final unanswered user fragment may continue into the latest message. Combine them when relevant, "
         "respect the latest correction, and never execute a cancelled request. "
@@ -370,14 +524,8 @@ async def decide(ai, text, s, history=None, *, system_prefix: str | None = None)
 async def narrate(
     ai, text, s, facts, history=None, *, voice=False, system_prefix: str | None = None
 ):
-    if re.search(r"[\u0900-\u097F]", text) or s.preferences.preferredLanguage == "hi-IN":
-        language = "Respond in Hindi using Devanagari. Keep proper place names readable."
-    elif re.search(
-        r"\b(hum|mujhe|chahiye|jaana|jana|batao|kahan|kaise|karna|karo|dost)\b", text, re.I
-    ):
-        language = "Use conversational Hinglish in Latin script."
-    else:
-        language = "Respond only in English. Use Latin script throughout."
+    lang_code, is_hinglish = detect_language(text, s.preferences.preferredLanguage)
+    language = response_instruction_for(lang_code, is_hinglish=is_hinglish)
     messages = [
         dict(
             role="system",
