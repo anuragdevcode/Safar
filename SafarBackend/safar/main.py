@@ -30,7 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from sarvamai import AsyncSarvamAI
 
-from .agent import Agent, event, pool, register_destination
+from .agent import Agent, StateManager, event, pool, register_destination
 from .config import (
     AGENT_MCP_MODULE,
     AGENT_PACKAGE,
@@ -248,6 +248,23 @@ async def remove_trip(key: str, user: Owner):
     return {"deleted": True}
 
 
+@app.get("/api/sessions/{sid}/agent-state")
+async def get_agent_state(sid: str, user: Owner):
+    """Return owner-isolated dynamically rendered USER.md, GOAL.md, and PROGRESS.md."""
+    raw = await check(sid, user)
+    snap = Snapshot.model_validate(raw)
+    mgr = StateManager(app.state.db)
+    state = await mgr.load_authoritative_state(user, snap)
+    return {
+        "sessionId": sid,
+        "tripId": snap.trip.id,
+        "revision": state.progress.stateRevision,
+        "documents": mgr.render_markdown_bundle(state),
+        "toolExecutionCount": len(state.toolExecutions),
+        "evidenceCount": len(state.evidence),
+    }
+
+
 def abort(sid, tid):
     running = app.state.active.get(sid)
     if running and running[0] == tid:
@@ -262,10 +279,10 @@ async def cancel(sid: str, tid: str, user: Owner):
     return {"cancelled": abort(sid, tid)}
 
 
-async def run(frame, send):
+async def run(frame, send, owner=None):
     i = frame.intent
     db = app.state.db
-    agent = Agent(frame, db, app.state.ai, send)
+    agent = Agent(frame, db, app.state.ai, send, owner=owner)
     try:
         older = await db.replay(i)
         if older:
@@ -278,6 +295,8 @@ async def run(frame, send):
             await agent.run()
         await db.finish(i, agent.events, frame.snapshot.trip.id, agent.history)
     except asyncio.CancelledError:
+        with suppress(Exception):
+            await agent.mark_interrupted("Stopped this turn.")
         with suppress(RuntimeError, WebSocketDisconnect):
             await agent.emit("cancelled", reason="Stopped this turn.")
     except Exception as exc:
@@ -287,7 +306,7 @@ async def run(frame, send):
         await agent.error("turn_failed", "I couldn’t complete this change. Retry your request.")
 
 
-async def start(frame, send):
+async def start(frame, send, owner=None):
     i = frame.intent
     running = app.state.active
     sid = i.sessionId
@@ -304,7 +323,7 @@ async def start(frame, send):
                 await send(e)
             return
         prior[2].cancel()
-    task = asyncio.create_task(run(frame, send))
+    task = asyncio.create_task(run(frame, send, owner=owner))
     running[sid] = (i.turnId, i.stateRevision, task, i.intentId)
     try:
         await task
@@ -325,7 +344,7 @@ async def intents(frame: RequestTurn, user: Owner):
     async def collect(e):
         events.append(e)
 
-    await start(frame, collect)
+    await start(frame, collect, owner=user)
     return {"events": events}
 
 
@@ -365,7 +384,7 @@ async def socket(ws: WebSocket, sessionId: str):
                     if frame.intent.sessionId != sessionId:
                         raise ValueError()
                     limit(("turn", user), 120)
-                    task = asyncio.create_task(start(frame, ws.send_json))
+                    task = asyncio.create_task(start(frame, ws.send_json, owner=user))
                     tasks.add(task)
                     task.add_done_callback(tasks.discard)
                 else:
@@ -484,6 +503,7 @@ async def speak(body: Speech, ai=Depends(voice)):
             model=tts_model(),
             speaker=tts_speaker(),
             output_audio_codec="wav",
+            enable_preprocessing=True,
             request_options={"max_retries": 0},
         )
         return Response(base64.b64decode(result.audios[0], validate=True), media_type="audio/wav")

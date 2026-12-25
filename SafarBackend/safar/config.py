@@ -22,9 +22,9 @@ DEFAULTS = {
     # Sarvam 105B conversations (low-latency voice/chat variant).
     # Set to sarvam-105b if you want the full 128K reasoning variant.
     "SARVAM_LLM_MODEL": "sarvam-105b-conversations",
-    # Bulbul v3: natural conversational text-to-speech.
-    "SARVAM_TTS_MODEL": "bulbul:v3",
-    "SARVAM_TTS_SPEAKER": "shubh",
+    # Bulbul v4 Flash: fast, natural conversational text-to-speech.
+    "SARVAM_TTS_MODEL": "bulbul:v4-flash",
+    "SARVAM_TTS_SPEAKER": "simran_en_customer",
     "SARVAM_STT_LANGUAGE": "unknown",
     "SARVAM_STT_MODE": "codemix",
 }
