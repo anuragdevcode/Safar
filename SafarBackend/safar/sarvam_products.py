@@ -29,12 +29,13 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
 from .agent import estimate_budget, get_destination, itinerary
 from .config import llm_model, sarvam_ready, stt_model, tts_model, vision_model
-from .languages import LANGUAGE_CODES, normalize_language_code
+from .languages import LANGUAGE_BY_CODE, LANGUAGE_CODES, normalize_language_code
 from .models import Trip
 
 logger = logging.getLogger("safar.sarvam_products")
@@ -1146,6 +1147,11 @@ async def create_voice_agent_session(
     cfg = _voice_agent_env()
     call_token, expires_at = mint_call_token(session_id, owner, language)
     agent_vars = build_trip_agent_variables(snapshot, language=language, callback_token=call_token)
+    norm_lang = normalize_language_code(language)
+    lang_spec = LANGUAGE_BY_CODE.get(norm_lang)
+    initial_language_name = (
+        "English" if norm_lang == "en-IN" else (lang_spec.name if lang_spec else "English")
+    )
     endpoint = (
         f"/api/app-runtime/orgs/{cfg['org_id']}/workspaces/{cfg['workspace_id']}"
         f"/apps/{cfg['app_id']}/url"
@@ -1156,10 +1162,7 @@ async def create_voice_agent_session(
         resp = await client.get(
             f"{SAMVAAD_BASE_URL}{endpoint}",
             headers={"X-API-Key": cfg["api_key"]},
-            params={
-                "interaction_type": "call",
-                "agent_variables": json.dumps(agent_vars),
-            },
+            params={"interaction_type": "call"},
             timeout=15.0,
         )
     except httpx.TimeoutException:
@@ -1193,12 +1196,33 @@ async def create_voice_agent_session(
         raise SarvamProductError(code, detail, trace=trace)
 
     data = resp.json() if resp.content else {}
+    raw_url = str(data.get("url") or "").strip()
+    if not raw_url.startswith("wss://"):
+        raise SarvamProductError(
+            502,
+            "Samvaad returned an invalid WebSocket session URL.",
+            trace=trace,
+        )
+    parsed = urlsplit(raw_url)
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    query.update(
+        {
+            "user_identifier": hashlib.sha256(call_token.encode("utf-8")).hexdigest()[:16],
+            "user_identifier_type": "custom",
+            "input_sample_rate": "16000",
+            "output_sample_rate": "22050",
+            "interaction_type": "call",
+        }
+    )
+    ws_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
     return {
         "ready": True,
-        "url": data.get("url"),
+        "url": ws_url,
         "reference_id": data.get("reference_id"),
         "call_token": call_token,
         "expires_at": expires_at,
+        "initial_language_name": initial_language_name,
+        "max_duration_seconds": 180,
         "agent_variables": {k: v for k, v in agent_vars.items() if k != "callback_token"},
         "setup_hint": None,
         "sarvamTrace": trace,

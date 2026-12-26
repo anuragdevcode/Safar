@@ -190,6 +190,9 @@ export interface VoiceAgentSession {
   reference_id?: string;
   call_token?: string;
   expires_at?: string;
+  initial_language_name?: string;
+  max_duration_seconds?: number;
+  agent_variables?: Record<string, string>;
   setup_hint?: string;
 }
 

@@ -437,9 +437,7 @@ def test_voice_agent_session_and_trip_tool_use_separate_key_and_hashed_token(mon
         assert request.url.host == "apps.sarvam.ai"
         assert "/orgs/org_1/workspaces/ws_1/apps/app_1/url" in request.url.path
         assert request.url.params["interaction_type"] == "call"
-        vars_json = json.loads(request.url.params["agent_variables"])
-        assert vars_json["destination"] == "Rishikesh"
-        assert vars_json["callback_token"].startswith("sva_")
+        assert "agent_variables" not in request.url.params
         return httpx.Response(
             200,
             json={"url": "wss://apps.sarvam.ai/signed-call", "reference_id": "ref_42"},
@@ -455,8 +453,18 @@ def test_voice_agent_session_and_trip_tool_use_separate_key_and_hashed_token(mon
         assert sess_resp.status_code == 200
         sess = sess_resp.json()
         assert sess["ready"] is True
-        assert sess["url"] == "wss://apps.sarvam.ai/signed-call"
+        assert sess["url"].startswith("wss://apps.sarvam.ai/signed-call?")
+        assert "user_identifier_type=custom" in sess["url"]
+        assert "input_sample_rate=16000" in sess["url"]
+        assert "output_sample_rate=22050" in sess["url"]
+        assert "interaction_type=call" in sess["url"]
+        assert sess["initial_language_name"] == "Odia"
+        assert sess["max_duration_seconds"] == 180
+        assert sess["agent_variables"]["destination"] == "Rishikesh"
+        assert sess["agent_variables"]["language"] == "or-IN"
+        assert "callback_token" not in sess["agent_variables"]
         call_token = sess["call_token"]
+        assert call_token.startswith("sva_")
         assert seen_headers["x-api-key"] == FAKE_VOICE_KEY
         assert "api-subscription-key" not in seen_headers
         # Only SHA-256 hash stored in memory, never plaintext token!
