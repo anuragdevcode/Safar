@@ -143,17 +143,17 @@ All **11 languages** share one parity-checked registry across [`languages.py`](S
 
 | Code | Language | Native | Script | Bulbul Speaker | Script Detect | UI `i18n.ts` | Voice Ack | API Notes |
 | --- | --- | --- | --- | --- | :---: | :---: | :---: | --- |
-| `hi-IN` | Hindi | हिन्दी | Devanagari | `simran_hi_conversation` | Yes | Yes | Yes | Default Devanagari + Hinglish |
-| `bn-IN` | Bengali | বাংলা | Bengali | `arnab_bn_conversation` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
+| `hi-IN` | Hindi | हिन्दी | Devanagari | `roopa_hi_companion` | Yes | Yes | Yes | Default Devanagari + Hinglish (`simran_enhi_companion`) |
+| `bn-IN` | Bengali | বাংলা | Bengali | `roopa_bn_conversational` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
 | `ta-IN` | Tamil | தமிழ் | Tamil | `nila_ta_customer` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
-| `te-IN` | Telugu | తెలుగు | Telugu | `kavitha_te_conversation` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
-| `gu-IN` | Gujarati | ગુજરાતી | Gujarati | `pooja_gu_customer` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
+| `te-IN` | Telugu | తెలుగు | Telugu | `sravani_te_companion` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
+| `gu-IN` | Gujarati | ગુજરાતી | Gujarati | `pooja_gu_conversational` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
 | `kn-IN` | Kannada | ಕನ್ನಡ | Kannada | `chaitra_kn_conversation` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
 | `ml-IN` | Malayalam | മലയാളം | Malayalam | `anagha_ml_companion` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
 | `mr-IN` | Marathi | मराठी | Devanagari | `ishita_mr_conversational` | Yes | Yes | Yes | Marathi markers + preferred fallback |
-| `pa-IN` | Punjabi | ਪੰਜਾਬੀ | Gurmukhi | `anand_pa_conversation` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
-| `od-IN` | Odia | ଓଡ଼ିଆ | Odia | `ipsita_or_customer` | Yes | Yes | Yes | `od-IN` (TTS/Translate/Doc AI) · `or-IN` (WS/Dictate/Dub/Samvaad) |
-| `en-IN` | English (India) | English | Latin | `simran_en_customer` | Yes | Yes | Yes | Latin script default |
+| `pa-IN` | Punjabi | ਪੰਜਾਬੀ | Gurmukhi | `harpreet_pa_narration` | Yes | Yes | Yes | `mayura:v1` + `sarvam-translate:v1` |
+| `od-IN` | Odia | ଓଡ଼ିଆ | Odia | `rashmita_or_companion` | Yes | Yes | Yes | `od-IN` (TTS/Translate/Doc AI) · `or-IN` (WS/Dictate/Dub/Samvaad) |
+| `en-IN` | English (India) | English | Latin | `aparna_en_companion` | Yes | Yes | Yes | Latin script default |
 
 <sub>Note: Localized UI strings (`SafarUI/src/constants/i18n.ts`) and voice delegation acks (`voice_harness/settings.py`) exist for all 11 languages; native-speaker proofreading is still pending for regional strings.</sub>
 

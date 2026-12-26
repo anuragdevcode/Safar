@@ -121,13 +121,19 @@ class VoiceHarnessSettings:
 
     @property
     def tts_speaker(self) -> str:
-        return _env_str("VOICE_TTS_SPEAKER", "simran_en_customer")
+        return _env_str("VOICE_TTS_SPEAKER", "aparna_en_companion")
 
-    def speaker_for(self, language_code: str | None) -> str:
+    def speaker_for(
+        self,
+        language_code: str | None,
+        *,
+        is_hinglish: bool = False,
+    ) -> str:
         norm = normalize_language_code(language_code or self.tts_language)
         return speaker_for_language(
             norm,
             default_en_speaker=self.tts_speaker if norm == "en-IN" else None,
+            is_hinglish=is_hinglish,
         )
 
     @property

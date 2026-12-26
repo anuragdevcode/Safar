@@ -118,7 +118,11 @@ def test_voice_harness_switches_language_and_native_tts_speaker(monkeypatch):
         await session.handle_client_message({"type": "set_language", "language": "od-IN"})
         snap = session.snapshot()
         assert snap["language"] == "od-IN"
-        assert snap["ttsSpeaker"] == "ipsita_or_customer"
+        assert snap["ttsSpeaker"] == "rashmita_or_companion"
+
+        # Hinglish routes to the dedicated female English-Hindi companion persona.
+        assert speaker_for_language("hi-IN", is_hinglish=True) == "simran_enhi_companion"
+        assert speaker_for_language("en-IN", is_hinglish=True) == "simran_enhi_companion"
 
         # Speaking Tamil auto-switches the session & native Bulbul v4 Flash speaker.
         await session.handle_final_utterance("ரிஷிகேஷ் பயணம் பற்றி சொல்லுங்கள்")

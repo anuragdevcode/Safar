@@ -1,6 +1,6 @@
 # Safar Evaluation Report Card
 
-> Generated deterministically by `evals/run_offline_evals.py` on commit `4c52d86` (2026-12-26T10:49:53+00:00).
+> Generated deterministically by `evals/run_offline_evals.py` on commit `3c89c96` (2026-12-26T16:27:10+00:00).
 > **Honesty rule:** Every offline check runs with zero API keys. Live Sarvam measurements stay labeled **Not yet live-measured** until `evals/probe_live.py` produces `evals/results/live.json`.
 
 ## Offline Suite Summary
@@ -19,17 +19,17 @@
 
 | Code | Language | Script | Bulbul Speaker | Script Detection | Reply Instruction | `uses_own_script` | `same_numbers` |
 | --- | --- | --- | --- | :---: | :---: | :---: | :---: |
-| `en-IN` | English (India) | Latin | `simran_en_customer` | Pass | Pass | Pass | Pass |
-| `hi-IN` | Hindi | Devanagari | `simran_hi_conversation` | Pass | Pass | Pass | Pass |
-| `bn-IN` | Bengali | Bengali | `arnab_bn_conversation` | Pass | Pass | Pass | Pass |
+| `en-IN` | English (India) | Latin | `aparna_en_companion` | Pass | Pass | Pass | Pass |
+| `hi-IN` | Hindi | Devanagari | `roopa_hi_companion` | Pass | Pass | Pass | Pass |
+| `bn-IN` | Bengali | Bengali | `roopa_bn_conversational` | Pass | Pass | Pass | Pass |
 | `ta-IN` | Tamil | Tamil | `nila_ta_customer` | Pass | Pass | Pass | Pass |
-| `te-IN` | Telugu | Telugu | `kavitha_te_conversation` | Pass | Pass | Pass | Pass |
-| `gu-IN` | Gujarati | Gujarati | `pooja_gu_customer` | Pass | Pass | Pass | Pass |
+| `te-IN` | Telugu | Telugu | `sravani_te_companion` | Pass | Pass | Pass | Pass |
+| `gu-IN` | Gujarati | Gujarati | `pooja_gu_conversational` | Pass | Pass | Pass | Pass |
 | `kn-IN` | Kannada | Kannada | `chaitra_kn_conversation` | Pass | Pass | Pass | Pass |
 | `ml-IN` | Malayalam | Malayalam | `anagha_ml_companion` | Pass | Pass | Pass | Pass |
 | `mr-IN` | Marathi | Devanagari | `ishita_mr_conversational` | Pass | Pass | Pass | Pass |
-| `pa-IN` | Punjabi | Gurmukhi | `anand_pa_conversation` | Pass | Pass | Pass | Pass |
-| `od-IN` | Odia | Odia | `ipsita_or_customer` | Pass | Pass | Pass | Pass |
+| `pa-IN` | Punjabi | Gurmukhi | `harpreet_pa_narration` | Pass | Pass | Pass | Pass |
+| `od-IN` | Odia | Odia | `rashmita_or_companion` | Pass | Pass | Pass | Pass |
 
 ## Overnight-Bus Night-Savings Verification
 

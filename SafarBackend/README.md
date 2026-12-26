@@ -27,7 +27,7 @@ Configure the Sarvam stack in `SafarBackend/.env`:
 | `SAFAR_ENABLE_SARVAM` | `true` | Explicit opt-in for paid Sarvam requests; set `false` for local planner + browser speech |
 | `SARVAM_STT_MODEL` | `saaras:v4` | Speech-to-text for Hindi, English and Hinglish (`SARVAM_STT_MODE=codemix`) |
 | `SARVAM_LLM_MODEL` | `sarvam-105b-conversations` | Sarvam 105B decisions, reasoning, narration and tool orchestration (set `sarvam-105b` for the full 128K reasoning variant) |
-| `SARVAM_TTS_MODEL` | `bulbul:v4-flash` | Conversational text-to-speech (`SARVAM_TTS_SPEAKER=simran_en_customer`) |
+| `SARVAM_TTS_MODEL` | `bulbul:v4-flash` | Conversational text-to-speech (`SARVAM_TTS_SPEAKER=aparna_en_companion`) |
 
 Restart after changing the file. Never put the key in the frontend environment. The standalone `chat.py` runs a single paid model check only when invoked with a configured key and Sarvam enabled.
 

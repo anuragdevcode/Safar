@@ -26,7 +26,7 @@ DEFAULTS = {
     "SARVAM_LLM_MODEL": "sarvam-105b-conversations",
     # Bulbul v4 Flash: fast, natural conversational text-to-speech.
     "SARVAM_TTS_MODEL": "bulbul:v4-flash",
-    "SARVAM_TTS_SPEAKER": "simran_en_customer",
+    "SARVAM_TTS_SPEAKER": "aparna_en_companion",
     "SARVAM_STT_LANGUAGE": "unknown",
     "SARVAM_STT_MODE": "codemix",
     # Token Factory multimodal model for inspiration photo analysis.

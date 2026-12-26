@@ -542,7 +542,7 @@ def test_recap_audio_live_odia_bulbul_v4_flash_and_cors_expose(tmp_path, monkeyp
         assert res.content == FAKE_WAV_BYTES
         assert unquote(res.headers["x-safar-recap-script"]) == odia_script
         assert res.headers["x-safar-recap-language"] == "od-IN"
-        assert res.headers["x-safar-recap-speaker"] == "ipsita_or_customer"
+        assert res.headers["x-safar-recap-speaker"] == "rashmita_or_companion"
         assert res.headers["x-safar-recap-model"] == "bulbul:v4-flash"
         assert (
             "x-safar-recap-script" in res.headers.get("access-control-expose-headers", "").lower()
@@ -551,7 +551,7 @@ def test_recap_audio_live_odia_bulbul_v4_flash_and_cors_expose(tmp_path, monkeyp
         assert len(chat_stub.calls) == 1
         assert len(tts_stub.calls) == 1
         assert tts_stub.calls[0]["model"] == "bulbul:v4-flash"
-        assert tts_stub.calls[0]["speaker"] == "ipsita_or_customer"
+        assert tts_stub.calls[0]["speaker"] == "rashmita_or_companion"
         assert tts_stub.calls[0]["enable_preprocessing"] is True
         assert tts_stub.calls[0]["language_code"] == "od-IN"
 

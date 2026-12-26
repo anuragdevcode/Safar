@@ -357,7 +357,7 @@ def test_sarvam_model_stack_configuration(monkeypatch):
     }
     assert config.stt_mode() == "codemix"
     assert config.stt_language() == "unknown"
-    assert config.tts_speaker() == "simran_en_customer"
+    assert config.tts_speaker() == "aparna_en_companion"
     monkeypatch.setenv("SARVAM_LLM_MODEL", "sarvam-105b")
     assert config.llm_model() == "sarvam-105b"
 

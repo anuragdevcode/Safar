@@ -609,7 +609,10 @@ class VoiceHarnessSession:
         detected_lang, is_hinglish = detect_language(combined, self._language)
         self._language = detected_lang
         self._is_hinglish = is_hinglish
-        self._tts.set_language(detected_lang, voice_settings.speaker_for(detected_lang))
+        self._tts.set_language(
+            detected_lang,
+            voice_settings.speaker_for(detected_lang, is_hinglish=is_hinglish),
+        )
         await self._send_json({"type": "transcript", "text": text, "isFinal": True})
         await self._set_state("THINKING", "Evaluating sarvam-prism gate (speculative)")
 
@@ -1139,7 +1142,10 @@ class VoiceHarnessSession:
             "language": self._language,
             "asrLanguage": self._asr.effective_language,
             "activeAsrLanguage": self._asr.active_language,
-            "ttsSpeaker": voice_settings.speaker_for(self._language),
+            "ttsSpeaker": voice_settings.speaker_for(
+                self._language,
+                is_hinglish=self._is_hinglish,
+            ),
             "echoSuppressedCount": self._echo_suppressed_count,
             "backchannelCount": self._backchannel_count,
             "activeJobCount": active_jobs,

@@ -338,7 +338,7 @@ def run_probes(max_budget_inr: float) -> dict[str, Any]:
                         "text": "Namaste Safar",
                         "target_language_code": "en-IN",
                         "model": plan.model,
-                        "speaker": "simran_en_customer",
+                        "speaker": "aparna_en_companion",
                         "output_audio_codec": "wav",
                     },
                 )

@@ -40,7 +40,7 @@ services:
       - key: SARVAM_TTS_MODEL
         value: "bulbul:v4-flash"
       - key: SARVAM_TTS_SPEAKER
-        value: "simran_en_customer"
+        value: "aparna_en_companion"
       - key: SARVAM_VISION_MODEL
         value: "gemma4"
       - key: SARVAM_DICTATE_MODEL
@@ -54,7 +54,7 @@ services:
       - key: VOICE_TTS_MODEL
         value: "bulbul:v4-flash"
       - key: VOICE_TTS_SPEAKER
-        value: "simran_en_customer"
+        value: "aparna_en_companion"
       # Optional Samvaad Voice Agents workspace credentials (leave blank if unused):
       - key: SARVAM_VOICE_AGENT_API_KEY
         sync: false

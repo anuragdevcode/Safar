@@ -25,18 +25,19 @@ class LanguageSpec:
 
 
 SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
-    LanguageSpec("hi-IN", "Hindi", "हिन्दी", "simran_hi_conversation", "Devanagari"),
-    LanguageSpec("bn-IN", "Bengali", "বাংলা", "arnab_bn_conversation", "Bengali"),
+    LanguageSpec("hi-IN", "Hindi", "हिन्दी", "roopa_hi_companion", "Devanagari"),
+    LanguageSpec("bn-IN", "Bengali", "বাংলা", "roopa_bn_conversational", "Bengali"),
     LanguageSpec("ta-IN", "Tamil", "தமிழ்", "nila_ta_customer", "Tamil"),
-    LanguageSpec("te-IN", "Telugu", "తెలుగు", "kavitha_te_conversation", "Telugu"),
-    LanguageSpec("gu-IN", "Gujarati", "ગુજરાતી", "pooja_gu_customer", "Gujarati"),
+    LanguageSpec("te-IN", "Telugu", "తెలుగు", "sravani_te_companion", "Telugu"),
+    LanguageSpec("gu-IN", "Gujarati", "ગુજરાતી", "pooja_gu_conversational", "Gujarati"),
     LanguageSpec("kn-IN", "Kannada", "ಕನ್ನಡ", "chaitra_kn_conversation", "Kannada"),
     LanguageSpec("ml-IN", "Malayalam", "മലയാളം", "anagha_ml_companion", "Malayalam"),
     LanguageSpec("mr-IN", "Marathi", "मराठी", "ishita_mr_conversational", "Devanagari"),
-    LanguageSpec("pa-IN", "Punjabi", "ਪੰਜਾਬੀ", "anand_pa_conversation", "Gurmukhi"),
-    LanguageSpec("od-IN", "Odia", "ଓଡ଼ିଆ", "ipsita_or_customer", "Odia"),
-    LanguageSpec("en-IN", "English (India)", "English", "simran_en_customer", "Latin", False),
+    LanguageSpec("pa-IN", "Punjabi", "ਪੰਜਾਬੀ", "harpreet_pa_narration", "Gurmukhi"),
+    LanguageSpec("od-IN", "Odia", "ଓଡ଼ିଆ", "rashmita_or_companion", "Odia"),
+    LanguageSpec("en-IN", "English (India)", "English", "aparna_en_companion", "Latin", False),
 )
+HINGLISH_SPEAKER = "simran_enhi_companion"
 
 INDIAN_LANGUAGES: tuple[LanguageSpec, ...] = tuple(
     lang for lang in SUPPORTED_LANGUAGES if lang.is_indian
@@ -179,9 +180,16 @@ def same_numbers(source: str, translated: str) -> bool:
     return _extract_normalized_numbers(source) == _extract_normalized_numbers(translated)
 
 
-def speaker_for_language(code: str | None, *, default_en_speaker: str | None = None) -> str:
-    """Return the verified native ``bulbul:v4-flash`` persona ID for ``code``."""
+def speaker_for_language(
+    code: str | None,
+    *,
+    default_en_speaker: str | None = None,
+    is_hinglish: bool = False,
+) -> str:
+    """Return the verified native female ``bulbul:v4-flash`` persona ID for ``code``."""
     norm = normalize_language_code(code)
+    if is_hinglish and norm in ("hi-IN", "en-IN"):
+        return HINGLISH_SPEAKER
     if norm == "en-IN" and default_en_speaker:
         return default_en_speaker
     return LANGUAGE_BY_CODE[norm].tts_speaker
