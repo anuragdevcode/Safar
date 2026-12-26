@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T10:30:57+00:00",
-  "gitSha": "d70ff81",
+  "generatedAt": "2026-12-26T10:49:53+00:00",
+  "gitSha": "4c52d86",
   "overallStatus": "pass",
   "hardFailures": [],
   "summary": {
     "totalChecks": 7,
-    "passed": 6,
-    "skipped": 1,
+    "passed": 7,
+    "skipped": 0,
     "failed": 0,
-    "sarvamProductsWired": 6,
+    "sarvamProductsWired": 11,
     "sarvamProductsTotal": 11
   },
   "checks": [
@@ -24,8 +24,8 @@
       "name": "script_detection_and_marathi",
       "status": "pass",
       "languagesChecked": 11,
-      "usesOwnScriptHelper": false,
-      "sameNumbersHelper": false,
+      "usesOwnScriptHelper": true,
+      "sameNumbersHelper": true,
       "marathiPreferredFallback": true,
       "hindiDefaultFallback": true,
       "hinglishDetection": true,
@@ -39,8 +39,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "hi-IN",
@@ -51,8 +51,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "bn-IN",
@@ -63,8 +63,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "ta-IN",
@@ -75,8 +75,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "te-IN",
@@ -87,8 +87,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "gu-IN",
@@ -99,8 +99,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "kn-IN",
@@ -111,8 +111,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "ml-IN",
@@ -123,8 +123,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "mr-IN",
@@ -135,8 +135,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "pa-IN",
@@ -147,8 +147,8 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         },
         {
           "code": "od-IN",
@@ -159,16 +159,23 @@
           "isHinglish": false,
           "detectPassed": true,
           "instructionPassed": true,
-          "usesOwnScript": null,
-          "sameNumbers": null
+          "usesOwnScript": true,
+          "sameNumbers": true
         }
       ],
       "errors": []
     },
     {
       "name": "odia_code_split",
-      "status": "skipped",
-      "note": "Endpoint-aware Odia mappers not yet present in languages.py (missing: tts_lang_code, translate_lang_code, doc_ai_lang_code, stt_realtime_lang_code, dictate_lang_code, dubbing_lang_code). Re-run after backend-core merges.",
+      "status": "pass",
+      "results": {
+        "tts_lang_code": "od-IN",
+        "translate_lang_code": "od-IN",
+        "doc_ai_lang_code": "od-IN",
+        "stt_realtime_lang_code": "or-IN",
+        "dictate_lang_code": "or-IN",
+        "dubbing_lang_code": "or-IN"
+      },
       "errors": []
     },
     {
@@ -283,7 +290,7 @@
     {
       "name": "sarvam_11_product_endpoints",
       "status": "pass",
-      "wiredCount": 6,
+      "wiredCount": 11,
       "totalProducts": 11,
       "products": [
         {
@@ -293,6 +300,7 @@
           "status": "wired",
           "expectedEndpoint": "POST https://api.sarvam.ai/v2/chat/completions",
           "matchedFiles": [
+            "SafarBackend/safar/sarvam_products.py",
             "SafarBackend/safar/voice_harness/fast_llm.py"
           ]
         },
@@ -343,48 +351,61 @@
           "status": "wired",
           "expectedEndpoint": "POST https://api.sarvam.ai/translate",
           "matchedFiles": [
-            "SafarBackend/safar/sarvam_extras.py"
+            "SafarBackend/safar/mcp_server.py",
+            "SafarBackend/safar/sarvam_extras.py",
+            "SafarBackend/safar/sarvam_products.py"
           ]
         },
         {
           "id": "dictate",
           "label": "Dictate",
           "tier": "extension",
-          "status": "pending_merge",
+          "status": "wired",
           "expectedEndpoint": "POST https://api.sarvam.ai/v2/dictate",
-          "matchedFiles": []
+          "matchedFiles": [
+            "SafarBackend/safar/sarvam_products.py"
+          ]
         },
         {
           "id": "document-ai",
           "label": "Document AI",
           "tier": "extension",
-          "status": "pending_merge",
+          "status": "wired",
           "expectedEndpoint": "POST https://api.sarvam.ai/doc-ai/v1/job/{extract,parse}",
-          "matchedFiles": []
+          "matchedFiles": [
+            "SafarBackend/safar/sarvam_products.py"
+          ]
         },
         {
           "id": "voice-agents",
           "label": "Voice Agents (Samvaad)",
           "tier": "extension",
-          "status": "pending_merge",
+          "status": "wired",
           "expectedEndpoint": "GET https://apps.sarvam.ai/api/app-runtime/.../url",
-          "matchedFiles": []
+          "matchedFiles": [
+            "SafarBackend/safar/sarvam_products.py"
+          ]
         },
         {
           "id": "content-studio",
           "label": "Content Studio",
           "tier": "extension",
-          "status": "pending_merge",
+          "status": "wired",
           "expectedEndpoint": "POST https://api.sarvam.ai/voices/{create,clone} & /dubbing/jobs",
-          "matchedFiles": []
+          "matchedFiles": [
+            "SafarBackend/safar/sarvam_products.py"
+          ]
         },
         {
           "id": "cowork",
           "label": "Cowork (Managed Agents + MCP)",
           "tier": "extension",
-          "status": "pending_merge",
+          "status": "wired",
           "expectedEndpoint": "https://chat.sarvamclaw.sarvam.ai + POST /api/mcp",
-          "matchedFiles": []
+          "matchedFiles": [
+            "SafarBackend/safar/config.py",
+            "SafarBackend/safar/sarvam_products.py"
+          ]
         }
       ],
       "forbiddenLlmHits": [],

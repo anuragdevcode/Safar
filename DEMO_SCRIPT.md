@@ -1,47 +1,46 @@
 # SAFɅR — 2-Minute Demo Video Script
 
 **Target length:** `2:00` (120 seconds, tight pacing — record at 1080p, 30 fps)
-**Live URL:** `https://safar-up00.onrender.com` (invite-only; warm up `/health` before hitting Record)
-**Hackathon:** [Sarvam AI Year-End Hackathon 2026](https://www.sarvam.ai/year-end-hackathon) · Primary Track: **`Open Initiative`** (natural ties to **`Stop Procrastinating`** & **`Save More Money`**)
+**Live URL:** `https://safar-up00.onrender.com` (zero login — click **Try Live Demo (No Login)**)
+**Repo:** `https://github.com/anuragdevcode/Safar` · **License:** MIT
+**Framing:** *Stop procrastinating on the trips you save — voice-plan, budget, and organize them in 10 Indian languages (+ English).*
 
 ---
 
-## Shot-by-Shot Script
+## Shot-by-Shot Storyboard (120 Seconds)
 
 | Time | Beat | Screen Action | Spoken Line (natural, confident pace) | On-Screen Callout / Proof |
 | :---: | --- | --- | --- | --- |
-| **0:00–0:15** | **1. Hook & Problem** | Start on the warm ivory invite-only **Login** screen (`you@safar.com`, fast DM pill visible), sign in smoothly, land on **Explore** canvas. | *"Everyone saves travel reels that die in bookmarks — and group plans stall in chat. This is **Safar**: an AI-native, voice-first travel workspace built on **six Sarvam AI products** and **all ten Indian languages**, turning rough speech or a single photo into a budgeted, scheduled trip."* | `Open Initiative` · `6 Sarvam Products` · `10/10 Indian Languages + English` |
-| **0:15–0:45** | **2. Live Voice + Barge-In + Speaker Echo Test** | Keep laptop **speakers ON** (show **Speakers** toggle in `VoiceControls`). Tap the **compass/mic** button. Say: *"Plan a 3-day Rishikesh trip from Delhi for four friends under six thousand rupees each. Take the overnight bus."* Pause briefly as the cached delegation ack plays, then **interrupt mid-sentence**: *"Actually, add rafting too."* Keep speakers audible with zero self-echo abort. | *(User speaks live to Safar — let Safar's voice be heard clearly!)* Quick voiceover after ack: *"Zero LiveKit or Pipecat. `saaras:v4` streams raw PCM while `sarvam-prism` races speculative `sarvam-105b-conversations`. Notice I'm on laptop speakers — three-layer echo rejection stops Safar from interrupting itself, while my barge-in soft-ducks, hard-cancels, and truncates memory to what I actually heard."* | `saaras:v4` · `sarvam-prism` · `bulbul:v4-flash` · `3-Layer Echo Guard` |
-| **0:45–1:05** | **3. Live Map, Deterministic Budget & Safety Gate** | Click through **Map** (Leaflet route + OSRM corridor + Open-Meteo weather), **Tickets**, **Stays**, and **Itinerary** (conflict-aware day slots + INR breakdown showing overnight-bus night savings). Click a **Sample Estimate** preview button — show the single-use `SAMPLE-...` confirmation gate (do NOT claim real booking). Briefly switch tab to `/api/sessions/{sid}/agent-state` JSON (optional 2s flash). | *"The LLM never touches UI state or invents fares. A twelve-step, DB-authoritative agent runs thirteen FastMCP tools concurrently, computes every rupee deterministically in Python — including overnight-bus night savings — and pushes Zod-validated events to the exact same 18-action contract manual clicks use. Approving a preview only issues a single-use `SAMPLE` token."* | `13 FastMCP Tools` · `Deterministic INR Math` · `No LangChain / LangGraph` |
-| **1:05–1:30** | **4. Regional Language Switch + Journal Translate + Audio Recap** | Open `VoiceControls` language switcher briefly to show **10 Indian languages (+ English)** — switch to **Hindi (`hi-IN`)**, **Tamil (`ta-IN`)**, or **Odia (`od-IN`)**. Open **Journal**. Select the same language in **Translate plan** (`mayura:v1`) — watch the keepsake title, stops, and packing list flip to native script; click **Show English** once and back. Click **Audio recap** — let **4–5 seconds** of the native `bulbul:v4-flash` voice play while the spoken script caption shows underneath. | *"Every Indian language works end-to-end — including Odia (`od-IN`). Inside the Journal, `mayura:v1` translates the entire itinerary and packing list into native script, and `bulbul:v4-flash` reads a crisp `sarvam-105b` trip recap in that language's native persona."* *(pause 4–5s to let the recap audio breathe)* | `mayura:v1` · `bulbul:v4-flash` · `10 Indian Languages` |
-| **1:30–1:45** | **5. Photo Inspiration Analysis** | Return to **Explore** and drag/upload a clear travel photo (JPEG/PNG/WebP, e.g., Rishikesh river rafting or Jaipur Hawa Mahal). Show the non-blocking analyzing pill resolve via `POST /api/inspiration/analyze` (`gemma4`), extracting destination clues and updating the trip canvas. | *"Still got screenshots rotting in your camera roll? Drop a travel photo and Sarvam Token Factory's `gemma4` vision extracts destination clues in-memory — never written to disk — and pivots the trip straight onto the canvas."* | `Token Factory · gemma4` · `In-Memory · Never Persisted` |
-| **1:45–2:00** | **6. Security, Tech Stack & Close** | End on the populated **Explore / Map** view (or split with `README.md` hero + Sarvam Product Depth Matrix). Show `https://safar-up00.onrender.com` and the GitHub repo URL as clean end-card text. | *"Zero frameworks — just FastAPI, FastMCP, React 19, and six Sarvam products running behind invite-only `scrypt` auth so keys stay protected. All 87 backend checks and the frontend build pass cleanly. Live at `safar-up00.onrender.com` — DM me for judge credentials, or clone and run offline in two minutes."* | `safar-up00.onrender.com` · `DM Anurag for Credentials` |
+| **0:00–0:15** | **1. Hook & Zero-Login Arrival** | Start on `https://safar-up00.onrender.com` (**"Stop saving reels. Go."**). Click **Try Live Demo (No Login)** — land straight inside the isolated guest sandbox. Briefly flash a mobile viewport switched to Hindi (`हिन्दी`: *"सिर्फ़ रील सेव न करें। निकल पड़ें।"*). | *"Everyone saves travel reels and never books the trip. This is **Safar** — a voice-first travel workspace wired to **all 11 Sarvam AI products** and **10 Indian languages plus English**, with zero OpenAI, Anthropic, or Gemini fallbacks. And there's no login wall — hit Try Live Demo on phone or laptop."* | `Zero Login` · `11/11 Sarvam Wired` · `Mobile + Desktop` |
+| **0:15–0:40** | **2. Live Voice + Echo Guard + Dictate** | Keep laptop **speakers ON**. Tap the **compass mic** and say: *"Plan a 3-day Rishikesh trip from Delhi for 4 friends under ₹6,000 each by overnight bus."* Interrupt mid-reply: *"Add rafting too."* Then tap the **Dictate** mic button and speak a quick self-correcting packing note. | *(Let Safar's native `bulbul:v4-flash` voice be heard!)* *"The Dual-Brain Voice Waterfall streams `saaras:v4` PCM, gates turns with `sarvam-prism`, races speculative `sarvam-105b-conversations`, and plays warm `bulbul:v4-flash` audio with 3-layer speaker echo rejection and instant barge-in. For crisp notes, `dictate-v1` cleans speech using live trip vocabulary."* | `saaras:v4` · `sarvam-prism` · `105B` · `bulbul:v4-flash` · `dictate-v1` |
+| **0:40–1:00** | **3. Spatial Workspace & Live Transparency** | Click through **Map** (Leaflet + OSRM corridor + Open-Meteo weather), **Itinerary** (overnight-bus night savings: 1 night charged instead of 2 on Rishikesh 3-day bus), and a `SAMPLE-...` confirmation preview. Open **"Who checked this"** drawer to show `10/11` live badges and the 4-step waterfall. | *"Every click and AI turn flows through the exact same **21-action** Zod-validated contract and **12** read-only FastMCP tools. Python computes every rupee deterministically — including overnight-bus night savings. And **Who checked this** shows honest live status: 10 of 11 products active, with Samvaad honestly awaiting dashboard keys."* | `21-Action Contract` · `12 FastMCP Tools` · `Who checked this (10/11)` |
+| **1:00–1:20** | **4. Document AI & Photo Inspiration** | Drop a sample train/hotel PDF into **Import Ticket** (`POST /api/documents/import` via `sarvam-vision-v1`) — highlight the PII-scrubbed fields landing cleanly. Then drop a travel photo (`POST /api/inspiration/analyze` via Token Factory `gemma4`). | *"Drop a ticket PDF and **Document AI** parses it with Aadhaar, PAN, passport, card, and OTP values scrubbed before any LLM sees them. Got an old screenshot instead? **Token Factory `gemma4`** extracts destination clues in-memory — never written to disk."* | `Document AI` · `PII Scrubbed` · `Token Factory gemma4` |
+| **1:20–1:45** | **5. 10+1 Languages, Story Studio & Cowork Brief** | Switch language (e.g., **Odia `od-IN`** or **Hindi `hi-IN`**). Open **Journal**: click **Translate** (`mayura:v1` with `sarvam-translate:v1` fallback + `same_numbers()`), play 3–4 s of **Audio Recap**, flash **Story Studio** (Saaras + Prism consent gate for voice cloning & ≤30 s dubbing), then click **Cowork Brief** showing `get_trip_state`, `compute_split_bill`, `check_packing_and_conflicts`, formatted Markdown (`BriefMarkdown.tsx`, zero `dangerouslySetInnerHTML`), green numeric verification (`15/15 passed`), and the INR split table (`₹4,610` / `₹9,220` for 2 travellers). | *"All 11 languages work end-to-end — including the Odia `od-IN` / `or-IN` API split. **Mayura** preserves every rupee amount when translating. **Story Studio** gates instant voice cloning with spoken Saaras + Prism consent and caps dubbing at 30 seconds. And **Cowork** runs a live-verified Managed Agents tool loop on `sarvam-105b` (`used_fallback: false`) — also exposed at `/api/mcp` for Indus Cowork."* | `od-IN / or-IN Split` · `Content Studio` · `Cowork Live + /api/mcp` |
+| **1:45–2:00** | **6. Verified Proof & Close** | Flash `docs/report-card.md` (`7/7 PASS`, live probe `₹0.630`) and CI badge, ending on `safar-up00.onrender.com` + `github.com/anuragdevcode/Safar` (MIT License). | *"126 backend tests, 15 frontend tests, 7/7 offline evals, zero >500 kB warnings, and 9/9 callable live Sarvam probes passing for **₹0.630** total. Try it now with zero login at `safar-up00.onrender.com`, or run offline in 4 commands from GitHub."* | `126 Pytest · 15 UI · 7/7 Evals` · `₹0.630 Live Probe` · `MIT` |
 
 ---
 
 ## Pre-Recording Checklist
 
-### Environment & Warm-Up (do 5 min before recording)
-- [ ] Hit `https://safar-up00.onrender.com/health` once to wake Render Free tier and confirm `"sarvam": true` (avoids the 20–30s cold start mid-take).
-- [ ] Confirm enough Sarvam credits for one live voice loop, one `mayura:v1` translate, one `bulbul:v4-flash` recap audio, and one `gemma4` image analysis.
-- [ ] Sign into a clean demo account (avoid exposing personal email/passwords; note login input uses `you@safar.com`).
-- [ ] Have a crisp **≤ 2 MB JPEG/PNG** travel photo ready on Desktop for Shot 5 (e.g., Rishikesh/Jaipur/Udaipur landmark).
-- [ ] Keep **Speakers** audio mode selected in `VoiceControls` if recording live echo rejection; test room volume once so your mic captures speaker playback without clipping.
-- [ ] Close noisy tabs, Slack/Discord notifications, and set browser zoom to **100%–110%** at `1920×1080` (hide bookmarks bar).
+### Warm-Up & Setup (5 min before recording)
+- [ ] Hit `https://safar-up00.onrender.com/api/health` once to wake Render Free tier (avoids the 20–30 s cold start mid-take).
+- [ ] Confirm `SARVAM_DAILY_BUDGET_INR` has room for one voice turn, one `dictate-v1` clip, one `sarvam-vision-v1` PDF import, one `gemma4` photo, one `mayura:v1` translate, one `bulbul:v4-flash` recap, and one Cowork Brief.
+- [ ] Prepare a synthetic/redacted sample **ticket PDF** (no real Aadhaar/PAN/PNR!) and a **≤ 2 MB JPEG/PNG** landmark photo on Desktop.
+- [ ] Record at `1920×1080`, `30 fps`, zoom `100–110%`, hide bookmarks bar and desktop notifications.
+- [ ] Keep **Speakers** selected in voice controls if capturing live echo rejection; test levels so Safar's voice is clear without clipping.
 
-### Recording Quality & Honesty Check
-- [ ] Capture system audio + microphone on separate tracks (or clean room audio) so both your voice **and** Safar's `bulbul:v4-flash` voice + barge-in soft-duck are crystal clear.
-- [ ] Let at least 3–5 seconds of **native-language Audio Recap** play uninterrupted without talking over it.
-- [ ] Do **not** cut away from the `SAMPLE-...` disclaimer — keep it obvious no real ticket booking or payment occurs.
-- [ ] Only mention the **6 verified Sarvam products** (`Saaras v4`, `Sarvam Prism`, `Sarvam 105B`, `Bulbul v4 Flash`, `Mayura / Sarvam Translate`, `Token Factory gemma4`). Do not claim `Document AI`, `Dictate`, `Voice Agents`, `Content Studio`, or `Cowork`.
-- [ ] Trim strictly to **`≤ 2:00`**.
+### Honesty Guardrails During Recording
+- [ ] Keep the `SAMPLE-...` disclaimer visible — never imply a real payment or confirmed booking took place.
+- [ ] State honestly that **10 / 11** Sarvam products are live out of the box with `SARVAM_API_KEY`, and **Samvaad Voice Agents** needs 4 separate dashboard env vars ([`docs/voice-agents.md`](docs/voice-agents.md)).
+- [ ] Note that Content Studio Dubbing bills **₹40/min per target language** (capped ≤30 s with explicit confirmation) — do not silently skip the cost warning.
+- [ ] If Managed Agents falls back to `sarvam-105b`, mention `used_fallback: true` openly rather than hiding it.
+- [ ] Trim final cut strictly to **`≤ 2:00`**.
 
-### Backup Plan (if Wi-Fi / API rate-limits during a live take)
-- **Translate / Recap returns `503` or `429`:** Do not fake it — show the honest inline error / `Recap script preview (audio offline)` caption, wait 10s, retry once, or record locally against `http://127.0.0.1:8000` with your `SARVAM_API_KEY`.
-- **Vision returns `filename_fallback`:** Note honestly on-screen that Safar never fabricates vision output and gracefully falls back to filename matching when credits/network are unavailable.
+### Backup Plan (if Wi-Fi or rate-limits hit during a take)
+- **Translate / Recap returns `503` or `429`:** Show the honest inline status notice, wait 10 s and retry once, or record locally against `http://127.0.0.1:8000`.
+- **Cowork Brief slow or unavailable:** Let the transparent `sarvam-105b` fallback complete and note the trace in `/api/sarvam/trace`.
 
-### Post-Recording Submission Steps
-- [ ] Upload video (YouTube unlisted / Loom / Drive public view) and test the link in an incognito window.
-- [ ] Verify GitHub repo is public and [`README.md`](README.md) renders cleanly with Mermaid diagrams.
-- [ ] Submit final form before **Dec 30, 12 AM IST, 2026** (leaderboard update + final Discord submission link).
-- [ ] Optional social bonus points: post demo clip tagging `@SarvamAI`, `@SarvamForDevs`, `#SarvamYearEndHackathon`.
+### Post-Recording Steps
+- [ ] Upload the finished video (YouTube unlisted / Loom / Drive public view) and verify playback in an incognito window.
+- [ ] Replace the `Demo video link:` placeholder in [`README.md`](README.md) with the real URL.
+- [ ] Confirm GitHub CI badge is green on `main` (`pytest`, `ruff`, `evals --check`, `tsc`, `npm test`, `vite build`, secret hygiene).

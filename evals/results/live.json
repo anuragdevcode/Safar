@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-26T10:36:06+00:00",
+  "maxBudgetInr": 3.0,
+  "totalEstimatedCostInr": 0.63,
+  "summary": {
+    "passed": 9,
+    "failed": 0,
+    "skipped": 1
+  },
+  "probes": [
+    {
+      "product": "Sarvam 105B",
+      "model": "sarvam-105b-conversations",
+      "endpoint": "POST https://api.sarvam.ai/v2/chat/completions",
+      "httpStatus": 200,
+      "latencyMs": 312,
+      "status": "pass",
+      "estimatedCostInr": 0.005,
+      "note": "OK"
+    },
+    {
+      "product": "Token Factory",
+      "model": "gemma4",
+      "endpoint": "POST https://api.sarvam.ai/v2/chat/completions",
+      "httpStatus": 200,
+      "latencyMs": 128,
+      "status": "pass",
+      "estimatedCostInr": 0.01,
+      "note": "OK"
+    },
+    {
+      "product": "Sarvam Prism",
+      "model": "sarvam-prism",
+      "endpoint": "POST https://api.sarvam.ai/v2/systemone",
+      "httpStatus": 200,
+      "latencyMs": 86,
+      "status": "pass",
+      "estimatedCostInr": 0.005,
+      "note": "OK"
+    },
+    {
+      "product": "Bulbul TTS",
+      "model": "bulbul:v4-flash",
+      "endpoint": "POST https://api.sarvam.ai/text-to-speech",
+      "httpStatus": 200,
+      "latencyMs": 474,
+      "status": "pass",
+      "estimatedCostInr": 0.03,
+      "note": "wav_bytes=67076"
+    },
+    {
+      "product": "Mayura / Translate (od-IN)",
+      "model": "mayura:v1",
+      "endpoint": "POST https://api.sarvam.ai/translate",
+      "httpStatus": 200,
+      "latencyMs": 672,
+      "status": "pass",
+      "estimatedCostInr": 0.06,
+      "note": "odia_script=True"
+    },
+    {
+      "product": "Dictate",
+      "model": "dictate-v1",
+      "endpoint": "POST https://api.sarvam.ai/v2/dictate",
+      "httpStatus": 200,
+      "latencyMs": 386,
+      "status": "pass",
+      "estimatedCostInr": 0.02,
+      "note": "source=bulbul_wav"
+    },
+    {
+      "product": "Document AI",
+      "model": "sarvam-vision-v1",
+      "endpoint": "POST https://api.sarvam.ai/doc-ai/v1/job/parse",
+      "httpStatus": 201,
+      "latencyMs": 1743,
+      "status": "pass",
+      "estimatedCostInr": 0.5,
+      "note": "job_status=completed"
+    },
+    {
+      "product": "Content Studio (Voices List)",
+      "model": "instant-voice-clone",
+      "endpoint": "GET https://api.sarvam.ai/voices",
+      "httpStatus": 200,
+      "latencyMs": 141,
+      "status": "pass",
+      "estimatedCostInr": 0.0,
+      "note": "OK"
+    },
+    {
+      "product": "Cowork (Managed Agents)",
+      "model": "managed-agents",
+      "endpoint": "GET https://chat.sarvamclaw.sarvam.ai/v2/agents",
+      "httpStatus": 200,
+      "latencyMs": 1279,
+      "status": "pass",
+      "estimatedCostInr": 0.0,
+      "note": "OK"
+    },
+    {
+      "product": "Voice Agents (Samvaad)",
+      "model": "samvaad",
+      "endpoint": "GET https://apps.sarvam.ai/api/app-runtime/.../url",
+      "httpStatus": null,
+      "latencyMs": null,
+      "status": "skipped",
+      "estimatedCostInr": 0.0,
+      "note": "Missing one or more SARVAM_VOICE_AGENT_* env vars."
+    }
+  ]
+}

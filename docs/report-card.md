@@ -1,6 +1,6 @@
 # Safar Evaluation Report Card
 
-> Generated deterministically by `evals/run_offline_evals.py` on commit `d70ff81` (2026-12-26T10:30:57+00:00).
+> Generated deterministically by `evals/run_offline_evals.py` on commit `4c52d86` (2026-12-26T10:49:53+00:00).
 > **Honesty rule:** Every offline check runs with zero API keys. Live Sarvam measurements stay labeled **Not yet live-measured** until `evals/probe_live.py` produces `evals/results/live.json`.
 
 ## Offline Suite Summary
@@ -9,27 +9,27 @@
 | --- | --- | --- |
 | Language Registry Parity | `PASS` | 11 languages (10 Indian + `en-IN`) across `languages.py`, `models.py`, `languages.ts` |
 | Script Detection & Hindi/Marathi | `PASS` | 11/11 native-script samples, Devanagari `mr-IN` preferred fallback=`True`, Hinglish=`True` |
-| Odia `od-IN` / `or-IN` Split | `SKIPPED` | Endpoint-aware Odia mappers not yet present in languages.py (missing: tts_lang_code, translate_lang_code, doc_ai_lang_code, stt_realtime_lang_code, dictate_lang_code, dubbing_lang_code). Re-run after backend-core merges. |
+| Odia `od-IN` / `or-IN` Split | `PASS` | All 6 endpoint mappers verified (od-IN vs or-IN) |
 | INR Math & Overnight Savings | `PASS` | 25 destination×mode×stay combinations verified; 6/6 overnight-bus cases passed |
 | Curated Destinations Sanity | `PASS` | 7 places, 13 transport options, 11 stays, 21 experiences |
 | UI Action Registry Parity | `PASS` | 21 registered handlers ↔ 21 Zod schemas in `events.ts` |
-| Sarvam Endpoint Static Check | `PASS` | **6/11** products wired in this checkout; 0 forbidden external LLM hits |
+| Sarvam Endpoint Static Check | `PASS` | **11/11** products wired in this checkout; 0 forbidden external LLM hits |
 
 ## 11-Language Offline Matrix
 
 | Code | Language | Script | Bulbul Speaker | Script Detection | Reply Instruction | `uses_own_script` | `same_numbers` |
 | --- | --- | --- | --- | :---: | :---: | :---: | :---: |
-| `en-IN` | English (India) | Latin | `simran_en_customer` | Pass | Pass | Skipped | Skipped |
-| `hi-IN` | Hindi | Devanagari | `simran_hi_conversation` | Pass | Pass | Skipped | Skipped |
-| `bn-IN` | Bengali | Bengali | `arnab_bn_conversation` | Pass | Pass | Skipped | Skipped |
-| `ta-IN` | Tamil | Tamil | `nila_ta_customer` | Pass | Pass | Skipped | Skipped |
-| `te-IN` | Telugu | Telugu | `kavitha_te_conversation` | Pass | Pass | Skipped | Skipped |
-| `gu-IN` | Gujarati | Gujarati | `pooja_gu_customer` | Pass | Pass | Skipped | Skipped |
-| `kn-IN` | Kannada | Kannada | `chaitra_kn_conversation` | Pass | Pass | Skipped | Skipped |
-| `ml-IN` | Malayalam | Malayalam | `anagha_ml_companion` | Pass | Pass | Skipped | Skipped |
-| `mr-IN` | Marathi | Devanagari | `ishita_mr_conversational` | Pass | Pass | Skipped | Skipped |
-| `pa-IN` | Punjabi | Gurmukhi | `anand_pa_conversation` | Pass | Pass | Skipped | Skipped |
-| `od-IN` | Odia | Odia | `ipsita_or_customer` | Pass | Pass | Skipped | Skipped |
+| `en-IN` | English (India) | Latin | `simran_en_customer` | Pass | Pass | Pass | Pass |
+| `hi-IN` | Hindi | Devanagari | `simran_hi_conversation` | Pass | Pass | Pass | Pass |
+| `bn-IN` | Bengali | Bengali | `arnab_bn_conversation` | Pass | Pass | Pass | Pass |
+| `ta-IN` | Tamil | Tamil | `nila_ta_customer` | Pass | Pass | Pass | Pass |
+| `te-IN` | Telugu | Telugu | `kavitha_te_conversation` | Pass | Pass | Pass | Pass |
+| `gu-IN` | Gujarati | Gujarati | `pooja_gu_customer` | Pass | Pass | Pass | Pass |
+| `kn-IN` | Kannada | Kannada | `chaitra_kn_conversation` | Pass | Pass | Pass | Pass |
+| `ml-IN` | Malayalam | Malayalam | `anagha_ml_companion` | Pass | Pass | Pass | Pass |
+| `mr-IN` | Marathi | Devanagari | `ishita_mr_conversational` | Pass | Pass | Pass | Pass |
+| `pa-IN` | Punjabi | Gurmukhi | `anand_pa_conversation` | Pass | Pass | Pass | Pass |
+| `od-IN` | Odia | Odia | `ipsita_or_customer` | Pass | Pass | Pass | Pass |
 
 ## Overnight-Bus Night-Savings Verification
 
@@ -46,28 +46,34 @@
 
 | Product | Tier | Status | Expected Endpoint | Matched Files |
 | --- | :---: | :---: | --- | --- |
-| Sarvam 105B | core | `WIRED` | `POST https://api.sarvam.ai/v2/chat/completions` | `SafarBackend/safar/voice_harness/fast_llm.py` |
+| Sarvam 105B | core | `WIRED` | `POST https://api.sarvam.ai/v2/chat/completions` | `SafarBackend/safar/sarvam_products.py`, `SafarBackend/safar/voice_harness/fast_llm.py` |
 | Token Factory | core | `WIRED` | `POST https://api.sarvam.ai/v2/chat/completions` | `SafarBackend/safar/sarvam_extras.py` |
 | Sarvam Prism | core | `WIRED` | `POST https://api.sarvam.ai/v2/systemone` | `SafarBackend/safar/voice_harness/router.py` |
 | Saaras STT | core | `WIRED` | `WSS https://api.sarvam.ai/speech-to-text/ws` | `SafarBackend/safar/voice_harness/asr.py` |
 | Bulbul TTS | core | `WIRED` | `WSS/POST https://api.sarvam.ai/text-to-speech` | `SafarBackend/safar/voice_harness/tts.py` |
-| Mayura / Sarvam Translate | core | `WIRED` | `POST https://api.sarvam.ai/translate` | `SafarBackend/safar/sarvam_extras.py` |
-| Dictate | extension | `PENDING MERGE` | `POST https://api.sarvam.ai/v2/dictate` | *(not in this branch)* |
-| Document AI | extension | `PENDING MERGE` | `POST https://api.sarvam.ai/doc-ai/v1/job/{extract,parse}` | *(not in this branch)* |
-| Voice Agents (Samvaad) | extension | `PENDING MERGE` | `GET https://apps.sarvam.ai/api/app-runtime/.../url` | *(not in this branch)* |
-| Content Studio | extension | `PENDING MERGE` | `POST https://api.sarvam.ai/voices/{create,clone} & /dubbing/jobs` | *(not in this branch)* |
-| Cowork (Managed Agents + MCP) | extension | `PENDING MERGE` | `https://chat.sarvamclaw.sarvam.ai + POST /api/mcp` | *(not in this branch)* |
+| Mayura / Sarvam Translate | core | `WIRED` | `POST https://api.sarvam.ai/translate` | `SafarBackend/safar/mcp_server.py`, `SafarBackend/safar/sarvam_extras.py`, `SafarBackend/safar/sarvam_products.py` |
+| Dictate | extension | `WIRED` | `POST https://api.sarvam.ai/v2/dictate` | `SafarBackend/safar/sarvam_products.py` |
+| Document AI | extension | `WIRED` | `POST https://api.sarvam.ai/doc-ai/v1/job/{extract,parse}` | `SafarBackend/safar/sarvam_products.py` |
+| Voice Agents (Samvaad) | extension | `WIRED` | `GET https://apps.sarvam.ai/api/app-runtime/.../url` | `SafarBackend/safar/sarvam_products.py` |
+| Content Studio | extension | `WIRED` | `POST https://api.sarvam.ai/voices/{create,clone} & /dubbing/jobs` | `SafarBackend/safar/sarvam_products.py` |
+| Cowork (Managed Agents + MCP) | extension | `WIRED` | `https://chat.sarvamclaw.sarvam.ai + POST /api/mcp` | `SafarBackend/safar/config.py`, `SafarBackend/safar/sarvam_products.py` |
 
 ## Live Sarvam Endpoint Probe
 
-**Status:** Not yet live-measured.
+Measured at `2026-12-26T10:36:06+00:00` (estimated cost: `₹0.630` / ceiling `₹3.00`).
 
-Run the low-cost live probe (strict ceiling `< ₹3.00`, never prints keys) when `SARVAM_API_KEY` is configured:
-
-```bash
-python evals/probe_live.py --dry-run
-python evals/probe_live.py --max-budget-inr 3.0
-```
+| Product | Model | HTTP | Latency (ms) | Status | Est. Cost (INR) | Note |
+| --- | --- | :---: | :---: | :---: | :---: | --- |
+| Sarvam 105B | `sarvam-105b-conversations` | 200 | 312 | `PASS` | ₹0.005 | OK |
+| Token Factory | `gemma4` | 200 | 128 | `PASS` | ₹0.010 | OK |
+| Sarvam Prism | `sarvam-prism` | 200 | 86 | `PASS` | ₹0.005 | OK |
+| Bulbul TTS | `bulbul:v4-flash` | 200 | 474 | `PASS` | ₹0.030 | wav_bytes=67076 |
+| Mayura / Translate (od-IN) | `mayura:v1` | 200 | 672 | `PASS` | ₹0.060 | odia_script=True |
+| Dictate | `dictate-v1` | 200 | 386 | `PASS` | ₹0.020 | source=bulbul_wav |
+| Document AI | `sarvam-vision-v1` | 201 | 1743 | `PASS` | ₹0.500 | job_status=completed |
+| Content Studio (Voices List) | `instant-voice-clone` | 200 | 141 | `PASS` | ₹0.000 | OK |
+| Cowork (Managed Agents) | `managed-agents` | 200 | 1279 | `PASS` | ₹0.000 | OK |
+| Voice Agents (Samvaad) | `samvaad` | — | — | `SKIPPED` | ₹0.000 | Missing one or more SARVAM_VOICE_AGENT_* env vars. |
 
 ## Reproducing Locally
 
