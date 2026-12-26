@@ -15,6 +15,7 @@ from .store import AuthStore
 logger = logging.getLogger("safar.auth")
 
 _LOGIN_ATTEMPTS: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+_GUEST_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
 
 
 class LoginRequest(BaseModel):
@@ -37,8 +38,26 @@ def _check_login_rate_limit(key: tuple[str, str], max_attempts: int) -> None:
     bucket.append(now)
 
 
+def _check_guest_rate_limit(ip: str, max_attempts: int = 20) -> None:
+    now = monotonic()
+    bucket = _GUEST_ATTEMPTS[ip]
+    while bucket and bucket[0] < now - 60:
+        bucket.popleft()
+    if len(bucket) >= max_attempts:
+        raise HTTPException(
+            429, "Too many guest demo sessions created from this IP. Please wait a minute."
+        )
+    bucket.append(now)
+
+
 def reset_rate_limits() -> None:
     _LOGIN_ATTEMPTS.clear()
+    _GUEST_ATTEMPTS.clear()
+
+
+def is_admin(user: dict | None) -> bool:
+    """Return True only for active non-guest owner accounts."""
+    return bool(user and user.get("role") == "owner" and not user.get("isGuest"))
 
 
 def seed_admin_user(auth_store: AuthStore) -> None:
@@ -70,7 +89,13 @@ async def get_authenticated_user(request: Request) -> dict | None:
 
 async def is_authenticated_ws(ws: WebSocket) -> dict | None:
     if not auth_settings.required:
-        return {"id": "local", "email": "local@safar.local", "name": "Local", "role": "owner"}
+        return {
+            "id": "local",
+            "email": "local@safar.local",
+            "name": "Local",
+            "role": "owner",
+            "isGuest": False,
+        }
     auth_store: AuthStore | None = getattr(ws.app.state, "auth", None)
     if auth_store is None:
         return None
@@ -80,27 +105,90 @@ async def is_authenticated_ws(ws: WebSocket) -> dict | None:
 
 async def require_auth_user(request: Request) -> dict:
     if not auth_settings.required:
-        return {"id": "local", "email": "local@safar.local", "name": "Local", "role": "owner"}
+        return {
+            "id": "local",
+            "email": "local@safar.local",
+            "name": "Local",
+            "role": "owner",
+            "isGuest": False,
+        }
     user = await get_authenticated_user(request)
     if not user:
         raise HTTPException(401, "Sign in required.")
     return user
 
 
+async def require_admin_user(request: Request) -> dict:
+    """Reject unauthenticated callers with 401 and guest/non-owner callers with 403."""
+    user = await require_auth_user(request)
+    if user.get("role") == "guest" or not is_admin(user):
+        raise HTTPException(403, "Admin access required.")
+    return user
+
+
+def _set_auth_cookie(response: Response, request: Request, token: str, ttl_hours: int) -> None:
+    response.set_cookie(
+        auth_settings.cookie_name,
+        token,
+        max_age=ttl_hours * 3600,
+        httponly=True,
+        samesite="strict",
+        secure=_is_https(request),
+        path="/",
+    )
+
+
+async def _auth_status_payload(request: Request) -> dict:
+    user = await get_authenticated_user(request) if auth_settings.required else None
+    authenticated = (not auth_settings.required) or (user is not None)
+    return {
+        "authenticated": authenticated,
+        "authRequired": auth_settings.required,
+        "signupEnabled": auth_settings.signup_enabled,
+        "demoGuestEnabled": auth_settings.demo_guest_enabled,
+        "ownerName": auth_settings.owner_name,
+        "contactHint": auth_settings.contact_hint,
+        "user": user,
+    }
+
+
 def create_auth_router() -> APIRouter:
     router = APIRouter(prefix="/api/auth", tags=["auth"])
 
     @router.get("/me")
+    @router.get("/status")
     async def auth_me(request: Request):
-        user = await get_authenticated_user(request) if auth_settings.required else None
-        authenticated = (not auth_settings.required) or (user is not None)
+        return await _auth_status_payload(request)
+
+    @router.post("/guest")
+    async def guest_login(request: Request, response: Response):
+        if not auth_settings.demo_guest_enabled:
+            raise HTTPException(403, "Demo guest access is disabled.")
+        ip = request.client.host if request.client else "local"
+        _check_guest_rate_limit(ip, 20)
+
+        auth_store: AuthStore = request.app.state.auth
+        existing = await get_authenticated_user(request)
+        if existing:
+            return {
+                "authenticated": True,
+                "user": existing,
+                "isGuest": bool(existing.get("isGuest") or existing.get("role") == "guest"),
+                "demoGuestEnabled": True,
+                "ownerName": auth_settings.owner_name,
+            }
+
+        user = await asyncio.to_thread(auth_store.create_guest_user)
+        token = generate_session_token()
+        ttl_hours = min(auth_settings.session_ttl_hours, 24)
+        await asyncio.to_thread(auth_store.create_session, user["id"], token, ttl_hours)
+        _set_auth_cookie(response, request, token, ttl_hours)
         return {
-            "authenticated": authenticated,
-            "authRequired": auth_settings.required,
-            "signupEnabled": auth_settings.signup_enabled,
-            "ownerName": auth_settings.owner_name,
-            "contactHint": auth_settings.contact_hint,
+            "authenticated": True,
             "user": user,
+            "isGuest": True,
+            "demoGuestEnabled": True,
+            "ownerName": auth_settings.owner_name,
         }
 
     @router.post("/login")
@@ -118,20 +206,19 @@ def create_auth_router() -> APIRouter:
         token = generate_session_token()
         ttl_hours = auth_settings.session_ttl_hours
         await asyncio.to_thread(auth_store.create_session, user["id"], token, ttl_hours)
-        response.set_cookie(
-            auth_settings.cookie_name,
-            token,
-            max_age=ttl_hours * 3600,
-            httponly=True,
-            samesite="strict",
-            secure=_is_https(request),
-            path="/",
-        )
+        _set_auth_cookie(response, request, token, ttl_hours)
         return {
             "authenticated": True,
             "user": user,
+            "isGuest": bool(user.get("isGuest") or user.get("role") == "guest"),
             "ownerName": auth_settings.owner_name,
         }
+
+    @router.get("/admin/users")
+    async def admin_list_users(request: Request):
+        await require_admin_user(request)
+        auth_store: AuthStore = request.app.state.auth
+        return {"users": await asyncio.to_thread(auth_store.list_users)}
 
     @router.post("/logout")
     async def logout(request: Request, response: Response):

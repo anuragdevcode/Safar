@@ -1,6 +1,7 @@
 import { Globe, Headphones, Mic, MicOff, PhoneOff, ShieldCheck, Volume2 } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, type LanguageCode } from '../constants/languages';
 import type { VoiceHarnessControls } from '../voice_harness';
+import { VoiceConciergeButton } from './VoiceConciergeButton';
 
 export type Controls = VoiceHarnessControls;
 
@@ -12,7 +13,13 @@ const labels: Record<Controls['phase'], string> = {
   speaking: 'Speaking · interrupt anytime',
 };
 
-export function VoiceControls({ voice }: { voice: Controls }) {
+export function VoiceControls({
+  voice,
+  sessionId,
+}: {
+  voice: Controls;
+  sessionId?: string;
+}) {
   const Icon = voice.muted ? MicOff : Mic;
   const usingHeadphones = voice.audioMode === 'headphones';
 
@@ -89,6 +96,14 @@ export function VoiceControls({ voice }: { voice: Controls }) {
             <Icon size={15} aria-hidden /> {voice.muted ? 'Unmute' : 'Mute'}
           </button>
         </>
+      )}
+
+      {sessionId && (
+        <VoiceConciergeButton
+          sessionId={sessionId}
+          language={voice.language}
+          compact
+        />
       )}
 
       <button

@@ -10,12 +10,17 @@ import {
   Compass,
   Map as MapIcon,
   Plus,
+  Sparkles,
   Ticket,
   User,
   X,
 } from 'lucide-react';
+import type { LanguageCode } from '../constants/languages';
+import { getStrings } from '../constants/i18n';
+import type { SarvamHealthPayload } from '../services/sarvamProducts';
 import type { DestinationProfile, TripState, WorkspaceView } from '../types/trip';
 import { SafarLogo } from './SafarLogo';
+import { SarvamStackPill } from './SarvamStackDrawer';
 
 interface SidebarNavProps {
   activeView: WorkspaceView | null;
@@ -26,8 +31,13 @@ interface SidebarNavProps {
   savedCount: number;
   bookingConfirmed: boolean;
   mobileOpen: boolean;
+  language: LanguageCode;
+  isGuestUser?: boolean;
+  health: SarvamHealthPayload | null;
   onCloseMobile: () => void;
   onSelectView: (view: WorkspaceView) => void;
+  onOpenCoworkBrief: () => void;
+  onOpenSarvamDrawer: () => void;
   onLoadTrip: (trip: TripState) => void;
   onNewTrip: () => void;
   onOpenTripsDrawer: () => void;
@@ -45,27 +55,8 @@ interface NavGroup {
   }[];
 }
 
-const NAV_GROUPS: NavGroup[] = [
-  {
-    heading: 'Plan',
-    items: [
-      { id: 'explore', label: 'Explore', icon: Compass },
-      { id: 'map', label: 'Map', icon: MapIcon },
-      { id: 'itinerary', label: 'Itinerary', icon: CalendarDays },
-    ],
-  },
-  {
-    heading: 'Reservations',
-    items: [
-      { id: 'tickets', label: 'Tickets', icon: Ticket, showConfirmedDot: true },
-      { id: 'stays', label: 'Stays', icon: BedDouble, showConfirmedDot: true },
-    ],
-  },
-  {
-    heading: 'Reflect',
-    items: [{ id: 'journal', label: 'Journal', icon: BookOpen }],
-  },
-];
+const _LEGACY_HEADING_REMOVED = 0;
+void _LEGACY_HEADING_REMOVED;
 
 function SidebarContent({
   activeView,
@@ -75,8 +66,13 @@ function SidebarContent({
   destinationsById,
   savedCount,
   bookingConfirmed,
+  language,
+  isGuestUser = false,
+  health,
   onCloseMobile,
   onSelectView,
+  onOpenCoworkBrief,
+  onOpenSarvamDrawer,
   onLoadTrip,
   onNewTrip,
   onOpenTripsDrawer,
@@ -84,8 +80,31 @@ function SidebarContent({
   onOpenProfileDrawer,
   isMobileDrawer = false,
 }: Omit<SidebarNavProps, 'mobileOpen'> & { isMobileDrawer?: boolean }) {
+  const t = getStrings(language);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
+
+  const navGroups: NavGroup[] = [
+    {
+      heading: t.navPlan,
+      items: [
+        { id: 'explore', label: t.explore, icon: Compass },
+        { id: 'map', label: t.map, icon: MapIcon },
+        { id: 'itinerary', label: t.itinerary, icon: CalendarDays },
+      ],
+    },
+    {
+      heading: t.navReservations,
+      items: [
+        { id: 'tickets', label: t.tickets, icon: Ticket, showConfirmedDot: true },
+        { id: 'stays', label: t.stays, icon: BedDouble, showConfirmedDot: true },
+      ],
+    },
+    {
+      heading: t.navReflect,
+      items: [{ id: 'journal', label: t.journal, icon: BookOpen }],
+    },
+  ];
 
   useEffect(() => {
     if (!switcherOpen) return;
@@ -108,7 +127,7 @@ function SidebarContent({
   const currentTripLabel = activeDestination
     ? activeDestination.name
     : activeTrip.phase === 'arrival'
-      ? 'New trip'
+      ? t.newTrip
       : activeTrip.title !== 'Untitled journey'
         ? activeTrip.title
         : 'Open search';
@@ -128,7 +147,7 @@ function SidebarContent({
         >
           <SafarLogo size="md" />
           <span className="font-eyebrow mt-1.5 text-[0.58rem] tracking-[0.14em] text-[var(--color-ink-secondary)]">
-            Travel that plans itself
+            {t.tagline}
           </span>
         </button>
 
@@ -144,8 +163,16 @@ function SidebarContent({
         )}
       </div>
 
+      {isGuestUser && (
+        <div className="mt-3 px-1">
+          <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-accent)]/60 bg-[var(--color-accent-soft)] px-2.5 py-0.5 font-eyebrow text-[0.56rem] text-[var(--color-accent-text)]">
+            {t.guestBadge}
+          </span>
+        </div>
+      )}
+
       {/* Trip Switcher Dropdown Card */}
-      <div ref={switcherRef} className="relative mt-5">
+      <div ref={switcherRef} className="relative mt-4">
         <button
           type="button"
           onClick={() => setSwitcherOpen((v) => !v)}
@@ -155,7 +182,7 @@ function SidebarContent({
         >
           <div className="min-w-0">
             <p className="font-eyebrow text-[0.6rem] text-[var(--color-muted)]">
-              My Trips
+              {t.myTrips}
             </p>
             <p className="mt-0.5 truncate text-[0.9375rem] font-semibold leading-tight text-[var(--color-ink)]">
               {currentTripLabel}
@@ -239,7 +266,7 @@ function SidebarContent({
                   className="flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-[0.78rem] font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  Start new trip
+                  {t.startNewTrip}
                 </button>
                 <button
                   type="button"
@@ -250,7 +277,7 @@ function SidebarContent({
                   }}
                   className="flex w-full items-center justify-between rounded-[var(--radius-sm)] px-2.5 py-1.5 text-[0.75rem] text-[var(--color-ink-secondary)] hover:bg-[var(--color-surface)] hover:text-[var(--color-ink)]"
                 >
-                  <span>Manage all trips</span>
+                  <span>{t.manageTrips}</span>
                   <span className="font-meta text-[0.6875rem]">{savedTrips.length}</span>
                 </button>
               </div>
@@ -261,7 +288,7 @@ function SidebarContent({
 
       {/* Primary Grouped Navigation */}
       <nav aria-label="Workspace navigation" className="mt-6 flex-1 space-y-5 overflow-y-auto safar-scroll">
-        {NAV_GROUPS.map((group) => (
+        {navGroups.map((group) => (
           <div key={group.heading} className="space-y-1">
             <p className="font-eyebrow px-3 pb-1 text-[0.625rem] text-[var(--color-muted)]">
               {group.heading}
@@ -324,10 +351,35 @@ function SidebarContent({
             </div>
           </div>
         ))}
+        <div className="space-y-1 pt-1">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenCoworkBrief();
+              onCloseMobile();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-border-strong)]/70 bg-[var(--color-paper-raised)] px-3 py-2 text-[0.8125rem] font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-ink)]"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-[var(--color-accent-text)]" aria-hidden="true" />
+            <span>{t.coworkBrief}</span>
+          </button>
+        </div>
       </nav>
 
-      {/* Clean Bottom Utility Row (Saved & Profile — NO Ask Safar card) */}
-      <div className="mt-4 flex items-center justify-between gap-1 border-t border-[var(--color-border-strong)]/80 pt-3">
+      {/* Sarvam Transparency Pill */}
+      <div className="mt-3 pt-2">
+        <SarvamStackPill
+          health={health}
+          onClick={() => {
+            onOpenSarvamDrawer();
+            onCloseMobile();
+          }}
+          className="w-full justify-center"
+        />
+      </div>
+
+      {/* Clean Bottom Utility Row (Saved & Profile) */}
+      <div className="mt-2.5 flex items-center justify-between gap-1 border-t border-[var(--color-border-strong)]/80 pt-3">
         <button
           type="button"
           onClick={() => {
@@ -337,7 +389,7 @@ function SidebarContent({
           className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-sm)] px-2 text-[0.8125rem] text-[var(--color-ink-secondary)] transition-colors hover:bg-[var(--color-sand)]/70 hover:text-[var(--color-ink)]"
         >
           <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Saved</span>
+          <span>{t.saved}</span>
           {savedCount > 0 && (
             <span className="font-meta rounded-full bg-[var(--color-paper-raised)] px-1.5 py-0.2 text-[0.6875rem] font-medium text-[var(--color-ink)]">
               {savedCount}
@@ -353,7 +405,7 @@ function SidebarContent({
           className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-sm)] px-2 text-[0.8125rem] text-[var(--color-ink-secondary)] transition-colors hover:bg-[var(--color-sand)]/70 hover:text-[var(--color-ink)]"
         >
           <User className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Profile</span>
+          <span>{t.profile}</span>
         </button>
       </div>
     </div>

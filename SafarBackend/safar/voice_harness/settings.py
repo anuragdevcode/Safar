@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 
 from ..config import sarvam_ready, stt_language, stt_mode
-from ..languages import normalize_language_code, speaker_for_language
+from ..languages import normalize_language_code, speaker_for_language, stt_realtime_lang_code
 
 AUDIO_HEADER_BYTES = 12
 MAX_PCM_CHUNK_BYTES = 60_000  # Sample-aligned ceiling safely below uvicorn's 128 KiB WS frame cap.
@@ -19,6 +19,24 @@ DELEGATION_ACK_PHRASES: tuple[str, ...] = (
     "Got it, I'm putting that together in the background. Feel free to keep chatting while it runs.",
     "On it. I'll update your trip in the background and let you know the moment it's ready.",
     "Sure thing, working on that now. Ask me anything else in the meantime.",
+)
+
+DELEGATION_ACK_BY_LANG: dict[str, str] = {
+    "en-IN": "Got it, I'm putting that together in the background. Feel free to keep chatting while it runs.",
+    "hi-IN": "समझ गया, मैं इसे बैकग्राउंड में तैयार कर रहा हूँ। तब तक आप बात जारी रख सकते हैं।",
+    "bn-IN": "বুঝেছি, আমি এটা ব্যাকগ্রাউন্ডে তৈরি করছি। ততক্ষণ আপনি কথা চালিয়ে যেতে পারেন।",
+    "ta-IN": "புரிந்தது, இதை பின்னணியில் தயாரிக்கிறேன். அதுவரை நீங்கள் தொடர்ந்து பேசலாம்.",
+    "te-IN": "అర్థమైంది, నేను దీన్ని బ్యాక్‌గ్రౌండ్‌లో సిద్ధం చేస్తున్నాను. ఈలోపు మీరు మాట్లాడవచ్చు.",
+    "gu-IN": "સમજાઈ ગયું, હું આ બેકગ્રાઉન્ડમાં તૈયાર કરી રહ્યો છું. ત્યાં સુધી તમે વાત ચાલુ રાખી શકો છો.",
+    "kn-IN": "ಅರ್ಥವಾಯಿತು, ಇದನ್ನು ಹಿನ್ನೆಲೆಯಲ್ಲಿ ಸಿದ್ಧಪಡಿಸುತ್ತಿದ್ದೇನೆ. ಅಷ್ಟರಲ್ಲಿ ನೀವು ಮಾತನಾಡಬಹುದು.",
+    "ml-IN": "മനസ്സിലായി, ഞാൻ ഇത് പശ്ചാത്തലത്തിൽ തയ്യാറാക്കുകയാണ്. അതുവരെ നിങ്ങൾക്ക് സംസാരിക്കാം.",
+    "mr-IN": "समजलं, मी हे बॅकग्राउंडमध्ये तयार करत आहे. तोपर्यंत तुम्ही बोलू शकता.",
+    "pa-IN": "ਸਮਝ ਗਿਆ, ਮੈਂ ਇਹ ਬੈਕਗ੍ਰਾਊਂਡ ਵਿੱਚ ਤਿਆਰ ਕਰ ਰਿਹਾ ਹਾਂ। ਉਦੋਂ ਤੱਕ ਤੁਸੀਂ ਗੱਲ ਜਾਰੀ ਰੱਖ ਸਕਦੇ ਹੋ।",
+    "od-IN": "ବୁଝିଗଲି, ମୁଁ ଏହାକୁ ବ୍ୟାକଗ୍ରାଉଣ୍ଡରେ ପ୍ରସ୍ତୁତ କରୁଛି। ସେପର୍ଯ୍ୟନ୍ତ ଆପଣ କଥାବାର୍ତ୍ତା ଜାରି ରଖିପାରିବେ।",
+}
+
+HINGLISH_DELEGATION_ACK = (
+    "Samajh gaya, main ise background mein ready kar raha hoon. Tab tak aap pooch sakte hain."
 )
 
 PROSODY_FOR_TONE: dict[str, dict[str, float]] = {
@@ -74,7 +92,8 @@ class VoiceHarnessSettings:
 
     @property
     def asr_language(self) -> str:
-        return _env_str("VOICE_ASR_LANGUAGE", stt_language())
+        raw = _env_str("VOICE_ASR_LANGUAGE", stt_language())
+        return stt_realtime_lang_code(raw)
 
     @property
     def asr_mode(self) -> str:

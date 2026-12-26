@@ -4,15 +4,21 @@ services:
     name: safar
     runtime: docker
     plan: free
-    healthCheckPath: /health
+    healthCheckPath: /api/health
     autoDeploy: true
     envVars:
       - key: AUTH_REQUIRED
         value: "true"
+      - key: DEMO_GUEST_ENABLED
+        value: "true"
+      - key: GUEST_DAILY_LIMIT
+        value: "30"
+      - key: SARVAM_DAILY_BUDGET_INR
+        value: "40"
       - key: AUTH_OWNER_NAME
         value: "Anurag"
       - key: AUTH_CONTACT_HINT
-        value: "Want to try Safar? DM Anurag to request access."
+        value: "Click Try Live Demo to explore immediately, or sign in with an invited account."
       - key: AUTH_ADMIN_EMAIL
         sync: false
       - key: AUTH_ADMIN_PASSWORD
@@ -35,10 +41,29 @@ services:
         value: "bulbul:v4-flash"
       - key: SARVAM_TTS_SPEAKER
         value: "simran_en_customer"
+      - key: SARVAM_VISION_MODEL
+        value: "gemma4"
+      - key: SARVAM_DICTATE_MODEL
+        value: "dictate-v1"
+      - key: SARVAM_DOC_AI_MODEL
+        value: "sarvam-vision-v1"
+      - key: SARVAM_MANAGED_AGENTS_URL
+        value: "https://chat.sarvamclaw.sarvam.ai"
+      - key: SARVAM_COWORK_AGENT_ID
+        sync: false
       - key: VOICE_TTS_MODEL
         value: "bulbul:v4-flash"
       - key: VOICE_TTS_SPEAKER
         value: "simran_en_customer"
+      # Optional Samvaad Voice Agents workspace credentials (leave blank if unused):
+      - key: SARVAM_VOICE_AGENT_API_KEY
+        sync: false
+      - key: SARVAM_VOICE_AGENT_ORG_ID
+        sync: false
+      - key: SARVAM_VOICE_AGENT_WORKSPACE_ID
+        sync: false
+      - key: SARVAM_VOICE_AGENT_APP_ID
+        sync: false
       - key: SAFAR_LIVE_RESEARCH
         value: "true"
       - key: SAFAR_ORIGINS

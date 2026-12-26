@@ -1,0 +1,394 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-26T10:30:57+00:00",
+  "gitSha": "d70ff81",
+  "overallStatus": "pass",
+  "hardFailures": [],
+  "summary": {
+    "totalChecks": 7,
+    "passed": 6,
+    "skipped": 1,
+    "failed": 0,
+    "sarvamProductsWired": 6,
+    "sarvamProductsTotal": 11
+  },
+  "checks": [
+    {
+      "name": "language_registry_parity",
+      "status": "pass",
+      "count": 11,
+      "indianCount": 10,
+      "errors": []
+    },
+    {
+      "name": "script_detection_and_marathi",
+      "status": "pass",
+      "languagesChecked": 11,
+      "usesOwnScriptHelper": false,
+      "sameNumbersHelper": false,
+      "marathiPreferredFallback": true,
+      "hindiDefaultFallback": true,
+      "hinglishDetection": true,
+      "perLanguage": [
+        {
+          "code": "en-IN",
+          "name": "English (India)",
+          "script": "Latin",
+          "ttsSpeaker": "simran_en_customer",
+          "detected": "en-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "hi-IN",
+          "name": "Hindi",
+          "script": "Devanagari",
+          "ttsSpeaker": "simran_hi_conversation",
+          "detected": "hi-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "bn-IN",
+          "name": "Bengali",
+          "script": "Bengali",
+          "ttsSpeaker": "arnab_bn_conversation",
+          "detected": "bn-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "ta-IN",
+          "name": "Tamil",
+          "script": "Tamil",
+          "ttsSpeaker": "nila_ta_customer",
+          "detected": "ta-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "te-IN",
+          "name": "Telugu",
+          "script": "Telugu",
+          "ttsSpeaker": "kavitha_te_conversation",
+          "detected": "te-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "gu-IN",
+          "name": "Gujarati",
+          "script": "Gujarati",
+          "ttsSpeaker": "pooja_gu_customer",
+          "detected": "gu-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "kn-IN",
+          "name": "Kannada",
+          "script": "Kannada",
+          "ttsSpeaker": "chaitra_kn_conversation",
+          "detected": "kn-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "ml-IN",
+          "name": "Malayalam",
+          "script": "Malayalam",
+          "ttsSpeaker": "anagha_ml_companion",
+          "detected": "ml-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "mr-IN",
+          "name": "Marathi",
+          "script": "Devanagari",
+          "ttsSpeaker": "ishita_mr_conversational",
+          "detected": "mr-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "pa-IN",
+          "name": "Punjabi",
+          "script": "Gurmukhi",
+          "ttsSpeaker": "anand_pa_conversation",
+          "detected": "pa-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        },
+        {
+          "code": "od-IN",
+          "name": "Odia",
+          "script": "Odia",
+          "ttsSpeaker": "ipsita_or_customer",
+          "detected": "od-IN",
+          "isHinglish": false,
+          "detectPassed": true,
+          "instructionPassed": true,
+          "usesOwnScript": null,
+          "sameNumbers": null
+        }
+      ],
+      "errors": []
+    },
+    {
+      "name": "odia_code_split",
+      "status": "skipped",
+      "note": "Endpoint-aware Odia mappers not yet present in languages.py (missing: tts_lang_code, translate_lang_code, doc_ai_lang_code, stt_realtime_lang_code, dictate_lang_code, dubbing_lang_code). Re-run after backend-core merges.",
+      "errors": []
+    },
+    {
+      "name": "inr_math_and_overnight_savings",
+      "status": "pass",
+      "combosChecked": 25,
+      "overnightCases": [
+        {
+          "destination": "rishikesh",
+          "days": 3,
+          "mode": "bus",
+          "departure": "22:30",
+          "arrival": "04:45",
+          "nights": 1,
+          "expected": 1,
+          "passed": true
+        },
+        {
+          "destination": "rishikesh",
+          "days": 3,
+          "mode": "train",
+          "departure": "06:50",
+          "arrival": "12:15",
+          "nights": 2,
+          "expected": 2,
+          "passed": true
+        },
+        {
+          "destination": "rishikesh",
+          "days": 2,
+          "mode": "bus",
+          "departure": "22:30",
+          "arrival": "04:45",
+          "nights": 1,
+          "expected": 1,
+          "passed": true
+        },
+        {
+          "destination": "landour",
+          "days": 3,
+          "mode": "bus",
+          "departure": "22:00",
+          "arrival": "05:30",
+          "nights": 1,
+          "expected": 1,
+          "passed": true
+        },
+        {
+          "destination": "landour",
+          "days": 3,
+          "mode": "train",
+          "departure": "06:45",
+          "arrival": "12:50",
+          "nights": 2,
+          "expected": 2,
+          "passed": true
+        },
+        {
+          "destination": "jaipur",
+          "days": 3,
+          "mode": "bus",
+          "departure": "06:30",
+          "arrival": "11:45",
+          "nights": 2,
+          "expected": 2,
+          "passed": true
+        }
+      ],
+      "errors": []
+    },
+    {
+      "name": "curated_destinations_sanity",
+      "status": "pass",
+      "counts": {
+        "destinations": 7,
+        "transports": 13,
+        "stays": 11,
+        "experiences": 21
+      },
+      "errors": []
+    },
+    {
+      "name": "ui_action_registry_parity",
+      "status": "pass",
+      "registeredCount": 21,
+      "schemaCount": 21,
+      "actions": [
+        "undoTrip",
+        "setDestination",
+        "updateTripDetails",
+        "focusMap",
+        "displayRoute",
+        "showTransportOptions",
+        "showHotels",
+        "highlightLocation",
+        "updateBudget",
+        "generateItineraryView",
+        "updateItineraryItem",
+        "setAgentStatus",
+        "showBookingPreview",
+        "requestUserConfirmation",
+        "setExperienceResults",
+        "setResearchProgress",
+        "setCandidateDestinations",
+        "setCoverImage",
+        "navigateView",
+        "patchDestinationMeta",
+        "highlightCard"
+      ],
+      "errors": []
+    },
+    {
+      "name": "sarvam_11_product_endpoints",
+      "status": "pass",
+      "wiredCount": 6,
+      "totalProducts": 11,
+      "products": [
+        {
+          "id": "sarvam-105b",
+          "label": "Sarvam 105B",
+          "tier": "core",
+          "status": "wired",
+          "expectedEndpoint": "POST https://api.sarvam.ai/v2/chat/completions",
+          "matchedFiles": [
+            "SafarBackend/safar/voice_harness/fast_llm.py"
+          ]
+        },
+        {
+          "id": "token-factory",
+          "label": "Token Factory",
+          "tier": "core",
+          "status": "wired",
+          "expectedEndpoint": "POST https://api.sarvam.ai/v2/chat/completions",
+          "matchedFiles": [
+            "SafarBackend/safar/sarvam_extras.py"
+          ]
+        },
+        {
+          "id": "sarvam-prism",
+          "label": "Sarvam Prism",
+          "tier": "core",
+          "status": "wired",
+          "expectedEndpoint": "POST https://api.sarvam.ai/v2/systemone",
+          "matchedFiles": [
+            "SafarBackend/safar/voice_harness/router.py"
+          ]
+        },
+        {
+          "id": "saaras",
+          "label": "Saaras STT",
+          "tier": "core",
+          "status": "wired",
+          "expectedEndpoint": "WSS https://api.sarvam.ai/speech-to-text/ws",
+          "matchedFiles": [
+            "SafarBackend/safar/voice_harness/asr.py"
+          ]
+        },
+        {
+          "id": "bulbul",
+          "label": "Bulbul TTS",
+          "tier": "core",
+          "status": "wired",
+          "expectedEndpoint": "WSS/POST https://api.sarvam.ai/text-to-speech",
+          "matchedFiles": [
+            "SafarBackend/safar/voice_harness/tts.py"
+          ]
+        },
+        {
+          "id": "mayura-translate",
+          "label": "Mayura / Sarvam Translate",
+          "tier": "core",
+          "status": "wired",
+          "expectedEndpoint": "POST https://api.sarvam.ai/translate",
+          "matchedFiles": [
+            "SafarBackend/safar/sarvam_extras.py"
+          ]
+        },
+        {
+          "id": "dictate",
+          "label": "Dictate",
+          "tier": "extension",
+          "status": "pending_merge",
+          "expectedEndpoint": "POST https://api.sarvam.ai/v2/dictate",
+          "matchedFiles": []
+        },
+        {
+          "id": "document-ai",
+          "label": "Document AI",
+          "tier": "extension",
+          "status": "pending_merge",
+          "expectedEndpoint": "POST https://api.sarvam.ai/doc-ai/v1/job/{extract,parse}",
+          "matchedFiles": []
+        },
+        {
+          "id": "voice-agents",
+          "label": "Voice Agents (Samvaad)",
+          "tier": "extension",
+          "status": "pending_merge",
+          "expectedEndpoint": "GET https://apps.sarvam.ai/api/app-runtime/.../url",
+          "matchedFiles": []
+        },
+        {
+          "id": "content-studio",
+          "label": "Content Studio",
+          "tier": "extension",
+          "status": "pending_merge",
+          "expectedEndpoint": "POST https://api.sarvam.ai/voices/{create,clone} & /dubbing/jobs",
+          "matchedFiles": []
+        },
+        {
+          "id": "cowork",
+          "label": "Cowork (Managed Agents + MCP)",
+          "tier": "extension",
+          "status": "pending_merge",
+          "expectedEndpoint": "https://chat.sarvamclaw.sarvam.ai + POST /api/mcp",
+          "matchedFiles": []
+        }
+      ],
+      "forbiddenLlmHits": [],
+      "errors": []
+    }
+  ]
+}

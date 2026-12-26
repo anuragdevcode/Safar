@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Check, CheckCircle2, Clock3, Compass, CreditCard, MapPin, Sparkles } from 'lucide-react';
+import { Check, CheckCircle2, Clock3, Compass, CreditCard, FileUp, MapPin, Sparkles } from 'lucide-react';
 import type {
   DestinationProfile,
   StayOption,
@@ -29,6 +29,7 @@ interface StaysViewProps {
   onFocusMap: (stayId: string) => void;
   onRequestBookingPreview: () => void;
   onGoExplore: () => void;
+  onOpenDocumentImport?: () => void;
 }
 
 /**
@@ -49,6 +50,7 @@ export function StaysView({
   onFocusMap,
   onRequestBookingPreview,
   onGoExplore,
+  onOpenDocumentImport,
 }: StaysViewProps) {
   const isConfirmed = bookingStatus === 'confirmed';
   const cardRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -100,25 +102,37 @@ export function StaysView({
           </p>
         </div>
 
-        <span
-          className={`inline-flex items-center gap-1.5 rounded-[var(--radius-full)] border px-3 py-1 font-eyebrow text-[0.625rem] ${
-            isConfirmed
-              ? 'border-[var(--color-forest)]/45 bg-[var(--color-forest-soft)] text-[var(--color-forest-text)]'
-              : 'border-[var(--color-border-strong)] bg-[var(--color-surface)] text-[var(--color-ink-secondary)]'
-          }`}
-        >
-          {isConfirmed ? (
-            <>
-              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Sample approved · {bookingRef}
-            </>
-          ) : (
-            <>
-              <Clock3 className="h-3.5 w-3.5" aria-hidden="true" />
-              Suggested · Estimated
-            </>
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenDocumentImport && (
+            <button
+              type="button"
+              onClick={onOpenDocumentImport}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-3 text-[0.75rem] font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-ink)]"
+            >
+              <FileUp className="h-3.5 w-3.5" aria-hidden="true" />
+              Import voucher / PDF
+            </button>
           )}
-        </span>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-[var(--radius-full)] border px-3 py-1 font-eyebrow text-[0.625rem] ${
+              isConfirmed
+                ? 'border-[var(--color-forest)]/45 bg-[var(--color-forest-soft)] text-[var(--color-forest-text)]'
+                : 'border-[var(--color-border-strong)] bg-[var(--color-surface)] text-[var(--color-ink-secondary)]'
+            }`}
+          >
+            {isConfirmed ? (
+              <>
+                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Sample approved · {bookingRef}
+              </>
+            ) : (
+              <>
+                <Clock3 className="h-3.5 w-3.5" aria-hidden="true" />
+                Suggested · Estimated
+              </>
+            )}
+          </span>
+        </div>
       </div>
 
       {/* Overnight transit savings callout */}

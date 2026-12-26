@@ -16,19 +16,22 @@ import logging
 import os
 import re
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .config import llm_model, tts_model, tts_speaker
 from .languages import (
     LANGUAGE_BY_CODE,
     response_instruction_for,
+    same_numbers,
     speaker_for_language,
+    translate_lang_code,
 )
 from .models import PLACES, Id, Language
 
@@ -61,6 +64,33 @@ _DESTINATION_SYNONYMS: dict[str, tuple[str, ...]] = {
 
 def translate_model() -> str:
     return os.getenv("SARVAM_TRANSLATE_MODEL", "mayura:v1").strip() or "mayura:v1"
+
+
+FALLBACK_TRANSLATE_MODEL = "sarvam-translate:v1"
+_NON_RETRYABLE_STATUSES = frozenset({401, 402, 403, 429})
+
+
+async def detect_text_language_lid(client: httpx.AsyncClient, text: str) -> str | None:
+    """Optional Sarvam ``/text-lid`` helper for Devanagari Hindi vs Marathi disambiguation."""
+    sample = text.strip()[:500]
+    if not sample or not os.getenv("SARVAM_API_KEY", "").strip():
+        return None
+    try:
+        resp = await client.post(
+            f"{SARVAM_BASE_URL}/text-lid",
+            headers=_sarvam_headers(),
+            json={"input": sample},
+            timeout=6.0,
+        )
+        if resp.status_code >= 400:
+            return None
+        data = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    code = data.get("language_code") if isinstance(data, dict) else None
+    if isinstance(code, str) and code in LANGUAGE_BY_CODE:
+        return code
+    return None
 
 
 def vision_model() -> str:
@@ -161,13 +191,20 @@ class TranslatePackingInput(BaseModel):
 class JournalTranslateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     targetLanguage: Language
-    sourceLanguage: Language | Literal["auto"] = "en-IN"
+    sourceLanguage: Language | Literal["auto"] = "auto"
     mode: Literal["modern-colloquial", "formal", "classic-colloquial", "code-mixed"] = (
         "modern-colloquial"
     )
     title: str = Field(default="", max_length=160)
     stops: list[TranslateStopInput] = Field(default_factory=list, max_length=30)
     packing: list[TranslatePackingInput] = Field(default_factory=list, max_length=40)
+
+    @field_validator("sourceLanguage", mode="before")
+    @classmethod
+    def default_empty_source(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "auto"
+        return value
 
     @model_validator(mode="after")
     def validate_total_size(self) -> JournalTranslateRequest:
@@ -192,38 +229,57 @@ async def _call_sarvam_translate(
     target_language: str,
     mode: str,
     model: str,
-) -> tuple[str, str | None]:
-    payload: dict[str, Any] = {
-        "input": text,
-        "source_language_code": source_language,
-        "target_language_code": target_language,
-        "model": model,
-        "mode": mode,
-        "numerals_format": "international",
-    }
-    resp = await client.post(
-        f"{SARVAM_BASE_URL}/translate",
-        headers=_sarvam_headers(),
-        json=payload,
-        timeout=20.0,
-    )
-    if resp.status_code >= 400:
-        raise _map_sarvam_error(resp.status_code, "translation")
-    try:
-        data = resp.json()
-    except ValueError:
-        raise HTTPException(502, "Translation returned malformed JSON.") from None
-    translated = data.get("translated_text") if isinstance(data, dict) else None
-    if not isinstance(translated, str):
-        raise HTTPException(502, "Translation response missing translated_text.")
-    detected = data.get("source_language_code") if isinstance(data, dict) else None
-    return translated, detected if isinstance(detected, str) else None
+) -> tuple[str, str | None, str, bool]:
+    target_code = translate_lang_code(target_language)
+    candidates = [model]
+    if model != FALLBACK_TRANSLATE_MODEL:
+        candidates.append(FALLBACK_TRANSLATE_MODEL)
+
+    last_status = 502
+    for idx, candidate in enumerate(candidates):
+        payload: dict[str, Any] = {
+            "input": text,
+            "source_language_code": source_language or "auto",
+            "target_language_code": target_code,
+            "model": candidate,
+            "mode": mode,
+            "numerals_format": "international",
+        }
+        resp = await client.post(
+            f"{SARVAM_BASE_URL}/translate",
+            headers=_sarvam_headers(),
+            json=payload,
+            timeout=20.0,
+        )
+        if resp.status_code >= 400:
+            last_status = resp.status_code
+            if resp.status_code in _NON_RETRYABLE_STATUSES or idx == len(candidates) - 1:
+                raise _map_sarvam_error(resp.status_code, "translation")
+            logger.warning(
+                "Translate model %s returned HTTP %s; falling back to %s",
+                candidate,
+                resp.status_code,
+                candidates[idx + 1],
+            )
+            continue
+        try:
+            data = resp.json()
+        except ValueError:
+            raise HTTPException(502, "Translation returned malformed JSON.") from None
+        translated = data.get("translated_text") if isinstance(data, dict) else None
+        if not isinstance(translated, str):
+            raise HTTPException(502, "Translation response missing translated_text.")
+        detected = data.get("source_language_code") if isinstance(data, dict) else None
+        return translated, detected if isinstance(detected, str) else None, candidate, idx > 0
+
+    raise _map_sarvam_error(last_status, "translation")
 
 
 async def translate_journal_payload(
     request: Request,
     body: JournalTranslateRequest,
 ) -> dict[str, Any]:
+    started = perf_counter()
     # Instant honest passthrough when source and target languages match.
     if body.sourceLanguage != "auto" and body.targetLanguage == body.sourceLanguage:
         return {
@@ -237,6 +293,13 @@ async def translate_journal_payload(
             "packing": [{"id": p.id, "label": p.label} for p in body.packing],
             "apiCalls": 0,
             "provider": "passthrough",
+            "numberCheckPassed": True,
+            "sarvamTrace": {
+                "product": "mayura-translate",
+                "model": "passthrough",
+                "latencyMs": 0,
+                "fallback": False,
+            },
         }
 
     if not _has_sarvam(request):
@@ -250,6 +313,7 @@ async def translate_journal_payload(
         raise HTTPException(503, "HTTP client unavailable for translation.")
 
     model = translate_model()
+    effective_source = body.sourceLanguage or "auto"
     entries: list[tuple[str, str]] = []
     if body.title.strip():
         entries.append(("title", _clean_single_line(body.title)))
@@ -263,23 +327,27 @@ async def translate_journal_payload(
     translated_map: dict[str, str] = {}
     api_calls = 0
     detected_source: str | None = None
+    used_model = model
+    used_fallback = False
     sem = asyncio.Semaphore(4)
 
     async def translate_single(text: str) -> str:
-        nonlocal api_calls, detected_source
+        nonlocal api_calls, detected_source, used_model, used_fallback
         chunks = _split_long_text(text, MAX_TRANSLATE_CHUNK_CHARS)
         out_parts: list[str] = []
         for chunk in chunks:
             async with sem:
-                result, detected = await _call_sarvam_translate(
+                result, detected, model_used, fell_back = await _call_sarvam_translate(
                     client,
                     chunk,
-                    source_language=body.sourceLanguage,
+                    source_language=effective_source,
                     target_language=body.targetLanguage,
                     mode=body.mode,
                     model=model,
                 )
             api_calls += 1
+            used_model = model_used
+            used_fallback = used_fallback or fell_back
             if detected and not detected_source:
                 detected_source = detected
             out_parts.append(result.strip())
@@ -292,15 +360,17 @@ async def translate_journal_payload(
                 translated_map[key] = await translate_single(text)
                 continue
             joined = "\n".join(text for _, text in batch)
-            raw_out, detected = await _call_sarvam_translate(
+            raw_out, detected, model_used, fell_back = await _call_sarvam_translate(
                 client,
                 joined,
-                source_language=body.sourceLanguage,
+                source_language=effective_source,
                 target_language=body.targetLanguage,
                 mode=body.mode,
                 model=model,
             )
             api_calls += 1
+            used_model = model_used
+            used_fallback = used_fallback or fell_back
             if detected and not detected_source:
                 detected_source = detected
             lines = [line.strip() for line in raw_out.splitlines() if line.strip()]
@@ -319,11 +389,16 @@ async def translate_journal_payload(
     except httpx.HTTPError:
         raise HTTPException(502, "Translation service unreachable.") from None
 
+    latency_ms = round((perf_counter() - started) * 1000)
+    source_joined = " ".join(text for _, text in entries)
+    translated_joined = " ".join(translated_map.get(key, "") for key, _ in entries)
+    number_check_passed = same_numbers(source_joined, translated_joined)
+
     return {
         "targetLanguage": body.targetLanguage,
-        "sourceLanguage": body.sourceLanguage,
-        "detectedSourceLanguage": detected_source or body.sourceLanguage,
-        "model": model,
+        "sourceLanguage": effective_source,
+        "detectedSourceLanguage": detected_source or effective_source,
+        "model": used_model,
         "mode": body.mode,
         "title": translated_map.get("title", body.title),
         "stops": [
@@ -345,6 +420,13 @@ async def translate_journal_payload(
         ],
         "apiCalls": api_calls,
         "provider": "sarvam",
+        "numberCheckPassed": number_check_passed,
+        "sarvamTrace": {
+            "product": "mayura-translate",
+            "model": used_model,
+            "latencyMs": latency_ms,
+            "fallback": used_fallback,
+        },
     }
 
 

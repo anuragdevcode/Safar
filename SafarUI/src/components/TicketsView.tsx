@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock3, CreditCard, Compass } from 'lucide-react';
+import { CheckCircle2, Clock3, CreditCard, Compass, FileUp } from 'lucide-react';
 import type {
   BookingPreview,
   ConfirmationRequest,
@@ -34,6 +34,7 @@ interface TicketsViewProps {
   onRejectConfirmation: () => void;
   onDismissBooking: () => void;
   onGoExplore: () => void;
+  onOpenDocumentImport?: () => void;
 }
 
 /**
@@ -58,6 +59,7 @@ export function TicketsView({
   onRejectConfirmation,
   onDismissBooking,
   onGoExplore,
+  onOpenDocumentImport,
 }: TicketsViewProps) {
   const isConfirmed = bookingStatus === 'confirmed';
 
@@ -112,6 +114,16 @@ export function TicketsView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onOpenDocumentImport && (
+            <button
+              type="button"
+              onClick={onOpenDocumentImport}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-3 text-[0.75rem] font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-ink)]"
+            >
+              <FileUp className="h-3.5 w-3.5" aria-hidden="true" />
+              Import ticket / PDF
+            </button>
+          )}
           <PriceSourceBadge
             provenance={activeTransport.provenance}
             confidence={activeTransport.confidence}

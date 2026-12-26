@@ -1,12 +1,16 @@
 """Single source of truth for Safar's 10 Indian languages (+ English = 11 Sarvam languages).
 
 Every code maps to:
-- ``saaras:v4`` streaming ASR (auto-detected with ``language-code=unknown`` or explicit code)
+- ``saaras:v4`` streaming ASR (auto-detected with ``language-code=unknown`` or explicit code;
+  realtime WS / Dictate / Dubbing use ``or-IN`` for Odia)
 - ``sarvam-105b-conversations`` / ``sarvam-105b`` LLM understanding & native-script responses
-- Verified ``bulbul:v4-flash`` persona voice IDs (note: Odia uses ``od-IN`` with ``_or_`` voice IDs)
+- Verified ``bulbul:v4-flash`` persona voice IDs (Odia uses ``od-IN`` with ``_or_`` voice IDs)
+- ``mayura:v1`` / ``sarvam-translate:v1`` and Document AI (Odia uses ``od-IN``)
 """
 
 import re
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 
 
@@ -61,9 +65,118 @@ _HINGLISH_RE = re.compile(
 
 
 def normalize_language_code(code: str | None) -> str:
+    if code == "or-IN":
+        return "od-IN"
     if code and code in LANGUAGE_BY_CODE:
         return code
     return "en-IN"
+
+
+def _to_or_in(code: str | None) -> str:
+    norm = normalize_language_code(code)
+    return "or-IN" if norm == "od-IN" else norm
+
+
+def tts_lang_code(code: str | None) -> str:
+    """BCP-47 code for Bulbul TTS (keeps ``od-IN`` for Odia)."""
+    return normalize_language_code(code)
+
+
+def translate_lang_code(code: str | None) -> str:
+    """BCP-47 code for Mayura / Sarvam Translate (keeps ``od-IN`` for Odia)."""
+    return normalize_language_code(code)
+
+
+def doc_ai_lang_code(code: str | None) -> str:
+    """BCP-47 code for Document AI (keeps ``od-IN`` for Odia)."""
+    return normalize_language_code(code)
+
+
+def stt_realtime_lang_code(code: str | None) -> str:
+    """BCP-47 code for Saaras realtime STT WS (maps ``od-IN`` -> ``or-IN``, preserves ``unknown``)."""
+    clean = (code or "").strip()
+    if not clean or clean.lower() == "unknown":
+        return "unknown"
+    return _to_or_in(clean)
+
+
+def dictate_lang_code(code: str | None) -> str:
+    """BCP-47 code for Dictate v1 (maps ``od-IN`` -> ``or-IN``, preserves ``auto``)."""
+    clean = (code or "").strip()
+    if not clean or clean.lower() == "auto":
+        return "auto"
+    return _to_or_in(clean)
+
+
+def dubbing_lang_code(code: str | None) -> str:
+    """BCP-47 code for Content Studio Dubbing (maps ``od-IN`` -> ``or-IN``)."""
+    return _to_or_in(code)
+
+
+_SCRIPT_RANGES: dict[str, tuple[tuple[int, int], ...]] = {
+    "hi-IN": ((0x0900, 0x097F),),
+    "mr-IN": ((0x0900, 0x097F),),
+    "bn-IN": ((0x0980, 0x09FF),),
+    "pa-IN": ((0x0A00, 0x0A7F),),
+    "gu-IN": ((0x0A80, 0x0AFF),),
+    "od-IN": ((0x0B00, 0x0B7F),),
+    "ta-IN": ((0x0B80, 0x0BFF),),
+    "te-IN": ((0x0C00, 0x0C7F),),
+    "kn-IN": ((0x0C80, 0x0CFF),),
+    "ml-IN": ((0x0D00, 0x0D7F),),
+    "en-IN": ((0x0041, 0x005A), (0x0061, 0x007A), (0x00C0, 0x024F)),
+}
+
+_INDIC_DIGIT_TABLE = str.maketrans(
+    "०१२३४५६७८९"  # Devanagari
+    "০১২৩৪৫৬৭৮৯"  # Bengali
+    "੦੧੨੩੪੫੬੭੮੯"  # Gurmukhi
+    "૦૧૨૩૪૫૬૭૮૯"  # Gujarati
+    "୦୧୨୩୪୫୬୭୮୯"  # Odia
+    "௦௧௨௩௪௫௬௭௮௯"  # Tamil
+    "౦౧౨౩౪౫౬౭౮౯"  # Telugu
+    "೦೧೨೩೪೫೬೭೮೯"  # Kannada
+    "൦൧൨൩൪൫൬൭൮൯",  # Malayalam
+    "0123456789" * 9,
+)
+_NUMBER_TOKEN_RE = re.compile(r"\d+(?:,\d+)*(?:\.\d+)?")
+
+
+def uses_own_script(text: str, lang_code: str, min_ratio: float = 0.5) -> bool:
+    """Verify at least ``min_ratio`` of letters/combining marks belong to ``lang_code``'s script."""
+    norm = normalize_language_code(lang_code)
+    ranges = _SCRIPT_RANGES[norm]
+    total = 0
+    matched = 0
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if not cat or cat[0] not in ("L", "M"):
+            continue
+        total += 1
+        cp = ord(ch)
+        if any(lo <= cp <= hi for lo, hi in ranges):
+            matched += 1
+    if total == 0:
+        return False
+    return (matched / total) >= min_ratio
+
+
+def _extract_normalized_numbers(text: str) -> Counter[str]:
+    normalized = unicodedata.normalize("NFKC", text).translate(_INDIC_DIGIT_TABLE)
+    tokens: list[str] = []
+    for raw in _NUMBER_TOKEN_RE.findall(normalized):
+        compact = raw.replace(",", "")
+        if "." in compact:
+            int_part, frac_part = compact.split(".", 1)
+            tokens.append(f"{int_part.lstrip('0') or '0'}.{frac_part}")
+        else:
+            tokens.append(compact.lstrip("0") or "0")
+    return Counter(tokens)
+
+
+def same_numbers(source: str, translated: str) -> bool:
+    """Check that numeric tokens survive translation (normalizing Indic & fullwidth digits)."""
+    return _extract_normalized_numbers(source) == _extract_normalized_numbers(translated)
 
 
 def speaker_for_language(code: str | None, *, default_en_speaker: str | None = None) -> str:

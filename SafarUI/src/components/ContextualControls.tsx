@@ -12,6 +12,8 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { DESTINATION_LIST } from '../data/destinations';
+import type { LanguageCode } from '../constants/languages';
+import { getStrings } from '../constants/i18n';
 import type {
   BudgetBreakdown,
   BudgetConflict,
@@ -27,6 +29,7 @@ interface ContextualControlsProps {
   budget: BudgetBreakdown;
   conflict: BudgetConflict | null;
   canUndo: boolean;
+  language?: LanguageCode;
   destinationsById?: Record<string, DestinationProfile>;
   onUpdate: (patch: Partial<TripState>, label: string) => void;
   onApplyConflictAlternative: (alt: BudgetConflict['alternatives'][number]) => void;
@@ -55,6 +58,7 @@ export function ContextualControls({
   budget,
   conflict,
   canUndo,
+  language = 'en-IN',
   destinationsById,
   onUpdate,
   onApplyConflictAlternative,
@@ -62,6 +66,7 @@ export function ContextualControls({
   onToggleInterest,
   onChangeDestination,
 }: ContextualControlsProps) {
+  const t = getStrings(language);
   const [openPopover, setOpenPopover] = useState<'route' | 'travellers' | 'date' | 'budget' | 'prefs' | null>(null);
   const destinationList = destinationsById
     ? Object.values(destinationsById)
@@ -95,7 +100,7 @@ export function ContextualControls({
         >
           <MapPin className="h-3.5 w-3.5 opacity-75" aria-hidden="true" />
           <span className="font-medium">
-            {trip.origin} to {currentDest ? currentDest.name : 'Anywhere'}
+            {trip.origin} → {currentDest ? currentDest.name : t.anywhere}
           </span>
         </button>
 
@@ -110,7 +115,7 @@ export function ContextualControls({
         >
           <Users className="h-3.5 w-3.5 opacity-75" aria-hidden="true" />
           <span className="tabular-nums">
-            {trip.travellers} {trip.travellers === 1 ? 'traveller' : 'travellers'}
+            {trip.travellers} {trip.travellers === 1 ? t.traveller : t.travellers}
           </span>
         </button>
 
@@ -142,7 +147,7 @@ export function ContextualControls({
         >
           <Wallet className="h-3.5 w-3.5 opacity-75" aria-hidden="true" />
           <span className="font-meta">{formatINR(trip.budgetPerPerson)}</span>
-          <span className="opacity-70">/person</span>
+          <span className="opacity-70">{t.perPerson}</span>
         </button>
 
         <button
@@ -155,7 +160,7 @@ export function ContextualControls({
           }`}
         >
           <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Preferences</span>
+          <span>{t.preferences}</span>
         </button>
 
         {canUndo && (
@@ -165,7 +170,7 @@ export function ContextualControls({
             className="inline-flex h-9 items-center gap-1.5 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-canvas)] px-2.5 text-[0.8125rem] text-[var(--color-ink-secondary)] transition-colors hover:border-[var(--color-ink)] hover:text-[var(--color-ink)]"
           >
             <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Undo</span>
+            <span>{t.undo}</span>
           </button>
         )}
       </div>

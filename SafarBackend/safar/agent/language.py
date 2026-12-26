@@ -2,6 +2,7 @@
 
 import calendar
 import json
+import os
 import re
 from datetime import date
 
@@ -11,7 +12,13 @@ from ..models import PLACES, Decision, Snapshot
 from .providers import get_destination, known_destinations, pool
 from .providers.geo import KNOWN_CITIES, slugify
 
-MODEL = llm_model()
+
+def deep_llm_model() -> str:
+    """Honor VOICE_DEEP_LLM_MODEL for deep planning/narration turns, falling back to SARVAM_LLM_MODEL."""
+    return os.getenv("VOICE_DEEP_LLM_MODEL", "").strip() or llm_model()
+
+
+MODEL = deep_llm_model()
 ALIASES = {
     "ऋषिकेश": "rishikesh",
     "रिशिकेश": "rishikesh",
@@ -581,9 +588,10 @@ async def decide(
         "- Use add/remove only with IDs from activeDestinationExperiences. "
         "Schema: " + json.dumps(Decision.model_json_schema())
     )
+    model_name = deep_llm_model()
     try:
         res = await ai.chat.completions(
-            model=MODEL,
+            model=model_name,
             temperature=0.1,
             max_tokens=500,
             messages=[
@@ -612,7 +620,7 @@ async def decide(
             decision.refreshLivePrices = True
         if local.sortBy and not decision.sortBy:
             decision.sortBy = local.sortBy
-        return decision, MODEL
+        return decision, model_name
     except Exception:
         return local, "Catalog planner · Sarvam unavailable"
 
@@ -672,7 +680,7 @@ async def narrate(
         ),
     ]
     response = await ai.chat.completions(
-        model=MODEL,
+        model=deep_llm_model(),
         messages=messages,
         stream=True,
         temperature=0.2,

@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { X, ArrowRight, Bookmark, LogOut, Trash2, Mic, Volume2 } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, type LanguageCode } from '../constants/languages';
+import { getStrings } from '../constants/i18n';
 import { DESTINATIONS } from '../data/destinations';
 import type { ConversationTurn, DestinationProfile, TripState, UserProfile } from '../types/trip';
 import { formatINR } from '../services/budget';
@@ -17,6 +18,7 @@ interface DrawerSheetProps {
   savedExperienceIds: string[];
   profile: UserProfile;
   conversation: ConversationTurn[];
+  isGuestUser?: boolean;
   onLoadTrip: (trip: TripState) => void;
   onDeleteTrip: (id: string) => void;
   onAddSavedToTrip: (expId: string, destId: string) => void;
@@ -32,11 +34,13 @@ export function DrawerSheet({
   savedExperienceIds,
   profile,
   conversation,
+  isGuestUser = false,
   onLoadTrip,
   onDeleteTrip,
   onAddSavedToTrip,
   onUpdateProfile,
 }: DrawerSheetProps) {
+  const t = getStrings(profile.preferredLanguage);
   const allSavedExps = Object.values(destinationsById).flatMap((d) =>
     d.experiences
       .filter((e) => savedExperienceIds.includes(e.id))
@@ -296,7 +300,7 @@ export function DrawerSheet({
                       className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] text-[0.8125rem] font-medium text-[var(--color-danger-text)] transition-colors hover:border-[var(--color-danger)] hover:bg-[var(--color-danger-soft)]"
                     >
                       <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                      Sign out
+                      {isGuestUser ? `${t.signOut} (${t.guestBadge})` : t.signOut}
                     </button>
                   </div>
                 </div>
