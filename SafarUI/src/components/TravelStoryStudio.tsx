@@ -35,6 +35,8 @@ interface TravelStoryStudioProps {
   journalSummaryText: string;
 }
 
+const MAX_NARRATION_CHARS = 1000;
+
 const CONSENT_PHRASE =
   'I agree to let Safar clone my own voice for my personal travel recaps.';
 
@@ -179,13 +181,16 @@ export function TravelStoryStudio({
     await refreshVoices();
   };
 
+  const narrationText = journalSummaryText.slice(0, MAX_NARRATION_CHARS);
+  const isNarrationTruncated = journalSummaryText.length > MAX_NARRATION_CHARS;
+
   const handleNarrate = async () => {
     if (!selectedVoiceId) return;
     setNarrating(true);
     setCloneError(null);
     const res = await narrateWithStudioVoice({
       voice_id: selectedVoiceId,
-      text: journalSummaryText.slice(0, 1200),
+      text: narrationText,
       language: narrationLang,
       session_id: sessionId,
     });
@@ -461,15 +466,27 @@ export function TravelStoryStudio({
                   );
                 })}
 
-                <button
-                  type="button"
-                  disabled={!selectedVoiceId || narrating}
-                  onClick={() => void handleNarrate()}
-                  className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] bg-[var(--color-forest)] px-3.5 text-[0.76rem] font-medium text-[var(--color-forest-ink)] hover:opacity-90 disabled:opacity-45"
-                >
-                  {narrating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
-                  Narrate journal
-                </button>
+                <div className="ml-auto flex flex-wrap items-center gap-2">
+                  <span
+                    className={`font-meta text-[0.68rem] ${
+                      isNarrationTruncated
+                        ? 'text-[var(--color-warning)]'
+                        : 'text-[var(--color-muted)]'
+                    }`}
+                  >
+                    {narrationText.length}/{MAX_NARRATION_CHARS} chars
+                    {isNarrationTruncated ? ' (truncated)' : ''}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!selectedVoiceId || narrating}
+                    onClick={() => void handleNarrate()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] bg-[var(--color-forest)] px-3.5 text-[0.76rem] font-medium text-[var(--color-forest-ink)] hover:opacity-90 disabled:opacity-45"
+                  >
+                    {narrating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
+                    Narrate journal
+                  </button>
+                </div>
               </div>
             )}
 

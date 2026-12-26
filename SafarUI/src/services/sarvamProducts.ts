@@ -113,7 +113,7 @@ export const SARVAM_PRODUCT_CATALOG: readonly SarvamProductCatalogItem[] = [
     label: 'Content Studio',
     role: 'Consented voice cloning & cost-guarded dubbing',
     model: 'voices/clone + dubbing',
-    endpoint: '/voices/create · /dubbing/jobs',
+    endpoint: '/voices/create, /voices/clone, /dubbing/jobs',
     coreGroup: 'Studio',
   },
   {
@@ -122,7 +122,7 @@ export const SARVAM_PRODUCT_CATALOG: readonly SarvamProductCatalogItem[] = [
     label: 'Cowork Agents',
     role: 'Group-trip brief agent w/ tool loop & MCP server',
     model: 'managed_agents',
-    endpoint: '/api/cowork/brief · /api/mcp',
+    endpoint: '/v2/agents + /v1/responses + /api/mcp',
     coreGroup: 'Agents',
   },
 ] as const;
@@ -257,10 +257,54 @@ export interface CoworkSplitRow {
   [key: string]: unknown;
 }
 
+export interface CoworkSplitBreakdown {
+  transport?: number;
+  stay?: number;
+  activities?: number;
+  food?: number;
+  buffer?: number;
+  [key: string]: unknown;
+}
+
+export interface CoworkSplitPayload {
+  travellers?: number;
+  group_total_inr?: number;
+  per_person_inr?: number;
+  remainder_inr?: number;
+  breakdown_per_person_inr?: CoworkSplitBreakdown;
+  target_per_person_inr?: number;
+  is_over_budget?: boolean;
+  items?: CoworkSplitRow[];
+  rows?: CoworkSplitRow[];
+  categories?: CoworkSplitRow[];
+  [key: string]: unknown;
+}
+
+export interface NormalizedSplitBillRow {
+  label: string;
+  perPersonInr: number;
+  totalInr: number;
+}
+
+export interface NormalizedSplitBill {
+  travellers: number;
+  groupTotalInr: number | null;
+  perPersonInr: number | null;
+  remainderInr: number;
+  rows: NormalizedSplitBillRow[];
+}
+
+export interface CoworkConflictItem {
+  type?: string;
+  severity?: string;
+  message?: string;
+  day?: number;
+}
+
 export interface CoworkBriefResult {
   brief_markdown: string;
-  split_bill: CoworkSplitRow[] | Record<string, unknown>;
-  conflicts: string[];
+  split_bill: CoworkSplitRow[] | CoworkSplitPayload | Record<string, unknown>;
+  conflicts: Array<string | CoworkConflictItem>;
   whatsapp_draft: string;
   tool_calls: Array<{ name?: string; tool?: string; status?: string; latency_ms?: number } | string>;
   numeric_check?: boolean | { passed?: boolean; mismatches?: string[]; flagged?: string[] };
@@ -368,6 +412,152 @@ export function computeReadinessSummary(health: SarvamHealthPayload | null): {
     readyCount,
     total,
     label: `Sarvam ${readyCount}/${total} · ${suffix}`,
+  };
+}
+
+const CANONICAL_SPLIT_ORDER: ReadonlyArray<{ key: string; label: string }> = [
+  { key: 'transport', label: 'Transport' },
+  { key: 'stay', label: 'Stay' },
+  { key: 'activities', label: 'Activities' },
+  { key: 'food', label: 'Food' },
+  { key: 'buffer', label: 'Buffer' },
+];
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function humanizeSplitKey(key: string): string {
+  const cleaned = key.replace(/_inr$/i, '').replace(/[_-]+/g, ' ').trim();
+  if (!cleaned) return 'Item';
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+export function normalizeSplitBill(
+  split: CoworkBriefResult['split_bill'] | null | undefined,
+  fallbackTravellers = 1,
+): NormalizedSplitBill {
+  const baseTravellers = Math.max(
+    1,
+    Math.round(isFiniteNumber(fallbackTravellers) && fallbackTravellers > 0 ? fallbackTravellers : 1),
+  );
+
+  if (!split) {
+    return {
+      travellers: baseTravellers,
+      groupTotalInr: null,
+      perPersonInr: null,
+      remainderInr: 0,
+      rows: [],
+    };
+  }
+
+  const normalizeRowArray = (
+    items: CoworkSplitRow[],
+    travellers: number,
+  ): NormalizedSplitBillRow[] =>
+    items.map((row, idx) => {
+      const label = row.label || row.category || `Item ${idx + 1}`;
+      const explicitTotal = isFiniteNumber(row.total_inr)
+        ? row.total_inr
+        : isFiniteNumber(row.amount_inr)
+          ? row.amount_inr
+          : null;
+      const explicitPerPerson = isFiniteNumber(row.per_person_inr)
+        ? row.per_person_inr
+        : isFiniteNumber(row.share_inr)
+          ? row.share_inr
+          : null;
+      const perPersonInr =
+        explicitPerPerson ??
+        (explicitTotal !== null ? Math.round(explicitTotal / travellers) : 0);
+      const totalInr = explicitTotal ?? perPersonInr * travellers;
+      return { label, perPersonInr, totalInr };
+    });
+
+  if (Array.isArray(split)) {
+    const rows = normalizeRowArray(split, baseTravellers);
+    const groupTotalInr = rows.reduce((sum, row) => sum + row.totalInr, 0);
+    const perPersonInr =
+      rows.length > 0 ? rows.reduce((sum, row) => sum + row.perPersonInr, 0) : null;
+    return {
+      travellers: baseTravellers,
+      groupTotalInr: rows.length > 0 ? groupTotalInr : null,
+      perPersonInr,
+      remainderInr: 0,
+      rows,
+    };
+  }
+
+  if (typeof split === 'object') {
+    const obj = split as CoworkSplitPayload;
+    const travellers =
+      isFiniteNumber(obj.travellers) && obj.travellers > 0
+        ? Math.round(obj.travellers)
+        : baseTravellers;
+
+    let rows: NormalizedSplitBillRow[] = [];
+    const breakdown = obj.breakdown_per_person_inr;
+    if (breakdown && typeof breakdown === 'object' && !Array.isArray(breakdown)) {
+      const seen = new Set<string>();
+      for (const { key, label } of CANONICAL_SPLIT_ORDER) {
+        const val = breakdown[key];
+        if (isFiniteNumber(val)) {
+          rows.push({ label, perPersonInr: val, totalInr: val * travellers });
+          seen.add(key);
+        }
+      }
+      for (const [key, val] of Object.entries(breakdown)) {
+        if (!seen.has(key) && isFiniteNumber(val)) {
+          rows.push({
+            label: humanizeSplitKey(key),
+            perPersonInr: val,
+            totalInr: val * travellers,
+          });
+        }
+      }
+    } else if (Array.isArray(obj.items)) {
+      rows = normalizeRowArray(obj.items, travellers);
+    } else if (Array.isArray(obj.rows)) {
+      rows = normalizeRowArray(obj.rows, travellers);
+    } else if (Array.isArray(obj.categories)) {
+      rows = normalizeRowArray(obj.categories, travellers);
+    }
+
+    const rowTotalSum = rows.reduce((sum, row) => sum + row.totalInr, 0);
+    const rowPerPersonSum = rows.reduce((sum, row) => sum + row.perPersonInr, 0);
+
+    const groupTotalInr = isFiniteNumber(obj.group_total_inr)
+      ? obj.group_total_inr
+      : rows.length > 0
+        ? rowTotalSum
+        : null;
+
+    const perPersonInr = isFiniteNumber(obj.per_person_inr)
+      ? obj.per_person_inr
+      : rows.length > 0
+        ? rowPerPersonSum
+        : groupTotalInr !== null
+          ? Math.floor(groupTotalInr / travellers)
+          : null;
+
+    const remainderInr = isFiniteNumber(obj.remainder_inr) ? obj.remainder_inr : 0;
+
+    return {
+      travellers,
+      groupTotalInr,
+      perPersonInr,
+      remainderInr,
+      rows,
+    };
+  }
+
+  return {
+    travellers: baseTravellers,
+    groupTotalInr: null,
+    perPersonInr: null,
+    remainderInr: 0,
+    rows: [],
   };
 }
 

@@ -28,6 +28,8 @@ interface DocumentImportModalProps {
   onAddBooking: (booking: ExtractedBooking) => void;
 }
 
+const MAX_DOC_BYTES = 20_000_000;
+
 const ACCEPTED_DOCS =
   '.pdf,.jpg,.jpeg,.png,.webp,.docx,application/pdf,image/jpeg,image/png,image/webp,application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
@@ -60,8 +62,8 @@ export function DocumentImportModal({
     setError(null);
     setResult(null);
     setAddedKeys({});
-    if (file.size > 10 * 1024 * 1024) {
-      setError('File exceeds the 10 MB Document AI upload limit.');
+    if (file.size > MAX_DOC_BYTES) {
+      setError('File exceeds the 20 MB Document AI upload limit.');
       return;
     }
     setSelectedFile(file);
@@ -245,7 +247,7 @@ export function DocumentImportModal({
                       Drop a flight PDF, IRCTC ticket, hotel voucher, or receipt
                     </p>
                     <p className="mt-1 text-[0.75rem] text-[var(--color-muted)]">
-                      PDF, JPG, PNG, WebP, or DOCX (max 10 MB). Aadhaar, PAN &amp; card digits are masked before preview.
+                      PDF, JPG, PNG, WebP, or DOCX (max 20 MB). Aadhaar, PAN &amp; card digits are masked before preview.
                     </p>
                     <button
                       type="button"
