@@ -4,6 +4,7 @@ Shares the application's SQLAlchemy engine (PostgreSQL/Supabase or SQLite) while
 keeping all auth tables and queries isolated inside ``safar/auth/``.
 """
 
+import secrets
 import time
 from uuid import uuid4
 
@@ -52,6 +53,43 @@ class AuthStore:
         with self.engine.begin() as db:
             db.execute(delete(auth_sessions).where(auth_sessions.c.expires_at < now))
 
+    @staticmethod
+    def _user_dict(
+        user_id: str, email: str, name: str, role: str, *, is_active: bool | None = None
+    ) -> dict:
+        payload: dict = {
+            "id": user_id,
+            "email": email,
+            "name": name,
+            "role": role,
+            "isGuest": role == "guest",
+        }
+        if is_active is not None:
+            payload["isActive"] = bool(is_active)
+        return payload
+
+    def create_guest_user(self, name: str = "Demo Guest") -> dict:
+        """Create an isolated one-click demo guest account that cannot collide with owner/admin."""
+        now = int(time.time())
+        user_id = f"gst_{uuid4().hex[:16]}"
+        guest_email = f"guest-{uuid4().hex[:12]}@demo.safar.local"
+        pw_hash = hash_password(secrets.token_urlsafe(24))
+        clean_name = name.strip() or "Demo Guest"
+        with self.engine.begin() as db:
+            db.execute(
+                self.upsert(auth_users).values(
+                    id=user_id,
+                    email=guest_email,
+                    name=clean_name,
+                    role="guest",
+                    password_hash=pw_hash,
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        return self._user_dict(user_id, guest_email, clean_name, "guest")
+
     def upsert_user(
         self, email: str, password: str, *, name: str = "Traveller", role: str = "guest"
     ) -> dict:
@@ -81,7 +119,7 @@ class AuthStore:
                 .values(**values)
                 .on_conflict_do_update(index_elements=["email"], set_=update_values)
             )
-        return {"id": user_id, "email": norm_email, "name": values["name"], "role": role}
+        return self._user_dict(user_id, norm_email, values["name"], role)
 
     def list_users(self) -> list[dict]:
         with self.engine.connect() as db:
@@ -95,13 +133,7 @@ class AuthStore:
                 ).order_by(auth_users.c.created_at.asc())
             ).all()
         return [
-            {
-                "id": r.id,
-                "email": r.email,
-                "name": r.name,
-                "role": r.role,
-                "isActive": bool(r.is_active),
-            }
+            self._user_dict(r.id, r.email, r.name, r.role, is_active=bool(r.is_active))
             for r in rows
         ]
 
@@ -127,7 +159,7 @@ class AuthStore:
             return None
         if not verify_password(password, row.password_hash):
             return None
-        return {"id": row.id, "email": row.email, "name": row.name, "role": row.role}
+        return self._user_dict(row.id, row.email, row.name, row.role)
 
     def create_session(self, user_id: str, token: str, ttl_hours: int) -> int:
         now = int(time.time())
@@ -163,7 +195,7 @@ class AuthStore:
             ).first()
         if not row or not row.is_active or row.expires_at < now:
             return None
-        return {"id": row.id, "email": row.email, "name": row.name, "role": row.role}
+        return self._user_dict(row.id, row.email, row.name, row.role)
 
     def revoke_session(self, token: str | None) -> None:
         if not token:

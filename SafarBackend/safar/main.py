@@ -44,11 +44,14 @@ from .config import (
     AGENT_PACKAGE,
     AUTH_PACKAGE,
     VOICE_HARNESS_PACKAGE,
+    demo_guest_enabled,
     llm_model,
     sarvam_models,
     sarvam_ready,
+    service_config_status,
     tts_model,
     tts_speaker,
+    voice_agents_ready,
 )
 from .languages import SUPPORTED_LANGUAGES, serialize_languages, speaker_for_language
 from .models import ROOT, Profile, RequestTurn, SavedTrip, Snapshot, Speech
@@ -122,12 +125,19 @@ async def lifespan(app):
 
 app = FastAPI(title="Safar", lifespan=lifespan)
 app.include_router(create_auth_router())
+try:
+    from . import mcp_server, sarvam_products_router
+
+    app.include_router(sarvam_products_router.router)
+    app.include_router(mcp_server.router)
+except ImportError:
+    pass
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Content-Type", "X-Safar-Session"],
+    allow_headers=["Content-Type", "X-Safar-Session", "X-Safar-Call-Token"],
     expose_headers=[
         "X-Safar-Recap-Script",
         "X-Safar-Recap-Source",
@@ -153,15 +163,100 @@ def limit(key, count):
                 del calls[k]
 
 
+_UPLOAD_SIZE_CAPS: dict[str, int] = {
+    "/api/inspiration/analyze": 6 * 1024 * 1024,
+    "/api/dictate": 12 * 1024 * 1024,
+    "/api/documents/import": 25 * 1024 * 1024,
+    "/api/content-studio/voices": 25 * 1024 * 1024,
+    "/api/content-studio/dub": 25 * 1024 * 1024,
+}
+_AUTH_EXEMPT_API_PATHS = frozenset(
+    {
+        "/api/languages",
+        "/api/health",
+        "/api/mcp",
+        "/api/voice-agent/trip-tool",
+    }
+)
+
+
+def _base_product_readiness() -> dict[str, dict[str, object]]:
+    ready = sarvam_ready()
+    return {
+        "sarvam-105b": {
+            "ready": ready,
+            "label": "Sarvam 105B",
+            "endpoint": "/v2/chat/completions",
+        },
+        "token-factory": {
+            "ready": ready,
+            "label": "Token Factory",
+            "endpoint": "/v2/chat/completions",
+        },
+        "sarvam-prism": {
+            "ready": ready,
+            "label": "Sarvam Prism",
+            "endpoint": "/v2/systemone",
+        },
+        "saaras": {
+            "ready": ready,
+            "label": "Saaras v4",
+            "endpoint": "/speech-to-text/ws",
+        },
+        "bulbul": {
+            "ready": ready,
+            "label": "Bulbul v4 Flash",
+            "endpoint": "/text-to-speech/ws",
+        },
+        "mayura-translate": {
+            "ready": ready,
+            "label": "Mayura / Sarvam Translate",
+            "endpoint": "/translate",
+        },
+        "dictate": {"ready": False, "label": "Dictate v1", "endpoint": "/v2/dictate"},
+        "document-ai": {
+            "ready": False,
+            "label": "Document AI",
+            "endpoint": "/doc-ai/v1/job/extract",
+        },
+        "voice-agents": {
+            "ready": False,
+            "label": "Voice Agents (Samvaad)",
+            "endpoint": "/api/voice-agent/session",
+        },
+        "content-studio": {
+            "ready": False,
+            "label": "Content Studio",
+            "endpoint": "/voices/clone",
+        },
+        "cowork": {
+            "ready": False,
+            "label": "Cowork (Managed Agents + MCP)",
+            "endpoint": "/api/mcp",
+        },
+    }
+
+
+def _product_readiness() -> dict[str, dict[str, object]]:
+    try:
+        from . import sarvam_products
+
+        return sarvam_products.get_product_readiness()
+    except (ImportError, AttributeError):
+        return _base_product_readiness()
+
+
 @app.middleware("http")
 async def bounds(request, call_next):
     path = request.url.path
     if path.startswith("/api/"):
         if request.headers.get("origin") and request.headers["origin"] not in origins:
             return JSONResponse({"detail": "Origin denied"}, 403)
-        if request.method in ("POST", "PUT") and not path.endswith(("/cancel", "/logout")):
+        if request.method in ("POST", "PUT") and not path.endswith(
+            ("/cancel", "/logout", "/api/auth/guest")
+        ):
             size = request.headers.get("content-length", "")
-            cap = 6 * 1024 * 1024 if path == "/api/inspiration/analyze" else 512 * 1024
+            cap = _UPLOAD_SIZE_CAPS.get(path, 512 * 1024)
             if not size.isdecimal() or len(size) > 9 or int(size) > cap:
                 return JSONResponse({"detail": "Unsupported request size"}, 413)
         try:
@@ -171,10 +266,12 @@ async def bounds(request, call_next):
         if (
             auth_settings.required
             and not path.startswith("/api/auth/")
-            and path != "/api/languages"
+            and path not in _AUTH_EXEMPT_API_PATHS
         ):
             try:
-                await require_auth_user(request)
+                user = await require_auth_user(request)
+                request.state.auth_user = user
+                request.state.user_id = user["id"]
             except HTTPException as exc:
                 return JSONResponse({"detail": exc.detail}, exc.status_code)
     result = await call_next(request)
@@ -219,6 +316,9 @@ async def health():
         "status": "ok",
         "model": llm_model() if app.state.ai else "catalog",
         "sarvam": bool(app.state.ai),
+        "sarvamReady": sarvam_ready(),
+        "voiceAgentsReady": voice_agents_ready(),
+        "demoGuestEnabled": demo_guest_enabled(),
         "models": sarvam_models(),
         "agent": {"package": AGENT_PACKAGE, "mcpModule": AGENT_MCP_MODULE},
         "voiceHarness": {"package": VOICE_HARNESS_PACKAGE, "models": voice_settings.models},
@@ -226,8 +326,21 @@ async def health():
             "package": AUTH_PACKAGE,
             "required": auth_settings.required,
             "signupEnabled": False,
+            "demoGuestEnabled": demo_guest_enabled(),
         },
         "languages": [lang.code for lang in SUPPORTED_LANGUAGES],
+    }
+
+
+@app.get("/api/health")
+async def api_health():
+    """Public 11-product Sarvam readiness check for UI status & Render health checks."""
+    return {
+        "status": "ok",
+        "demoGuestEnabled": demo_guest_enabled(),
+        "sarvamReady": sarvam_ready(),
+        "voiceAgentsReady": voice_agents_ready(),
+        "products": _product_readiness(),
     }
 
 
@@ -247,6 +360,10 @@ async def services():
     return {
         "capabilities": pool.summary_by_capability(),
         "providers": pool.status(),
+        "config": service_config_status(),
+        "sarvamReady": sarvam_ready(),
+        "voiceAgentsReady": voice_agents_ready(),
+        "demoGuestEnabled": demo_guest_enabled(),
     }
 
 

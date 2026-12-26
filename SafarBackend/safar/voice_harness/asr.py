@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 
 import websockets
 
+from ..languages import stt_realtime_lang_code
 from .settings import voice_settings
 
 
@@ -61,6 +62,37 @@ class StreamingAsrAdapter:
         self._mock_speech_frames = 0
         self._mock_silence_frames = 0
         self._mock_chunks = 0
+        self._language = stt_realtime_lang_code(voice_settings.asr_language)
+        self._active_language = self._language
+
+    @property
+    def effective_language(self) -> str:
+        return self._language
+
+    @property
+    def active_language(self) -> str:
+        return self._active_language
+
+    def set_language(self, language_code: str | None) -> str:
+        """Track active ASR language; update socket code (mapping ``od-IN`` -> ``or-IN``) when explicit."""
+        mapped = stt_realtime_lang_code(language_code)
+        self._active_language = mapped
+        configured = voice_settings.asr_language
+        if configured and configured.lower() != "unknown":
+            if mapped != self._language:
+                self._language = mapped
+                ws = self._ws
+                if ws is not None:
+                    self._ws = None
+                    asyncio.create_task(self._close_quietly(ws))
+        else:
+            self._language = "unknown"
+        return self._language
+
+    @staticmethod
+    async def _close_quietly(ws) -> None:
+        with suppress(Exception):
+            await ws.close()
 
     def start(self) -> None:
         self._closed = False
@@ -83,7 +115,7 @@ class StreamingAsrAdapter:
         params = urlencode(
             {
                 "model": voice_settings.asr_model,
-                "language-code": voice_settings.asr_language,
+                "language-code": stt_realtime_lang_code(self._language),
                 "mode": voice_settings.asr_mode,
                 "sample_rate": str(voice_settings.asr_sample_rate),
                 "vad_signals": "true",

@@ -19,7 +19,12 @@ from .fast_llm import build_fast_voice_system_prompt, stream_fast_reply
 from .job_manager import DeepRunner, JobManager
 from .protocol import split_and_encode_pcm_frames
 from .router import route_utterance
-from .settings import BACKCHANNEL_TURN_BASE, voice_settings
+from .settings import (
+    BACKCHANNEL_TURN_BASE,
+    DELEGATION_ACK_BY_LANG,
+    HINGLISH_DELEGATION_ACK,
+    voice_settings,
+)
 from .tts import (
     CachedPhrase,
     PcmFrame,
@@ -227,6 +232,7 @@ class VoiceHarnessSession:
             code = normalize_language_code(str(msg.get("language") or ""))
             self._language = code
             self._is_hinglish = False
+            self._asr.set_language(code)
             self._tts.set_language(code, voice_settings.speaker_for(code))
             await self._emit_telemetry()
         elif msg_type == "playback_progress":
@@ -671,9 +677,18 @@ class VoiceHarnessSession:
             job = self._jobs.enqueue(
                 combined, language=self._language, is_hinglish=self._is_hinglish
             )
-            cached = self._pick_ack_fn()
-            if cached:
-                await self._play_cached_ack(job["jobId"], cached, gate["latencyMs"])
+            if self._language == "en-IN" and not self._is_hinglish:
+                cached = self._pick_ack_fn()
+                if cached:
+                    await self._play_cached_ack(job["jobId"], cached, gate["latencyMs"])
+                    return
+            else:
+                ack_text = (
+                    HINGLISH_DELEGATION_ACK
+                    if self._is_hinglish
+                    else DELEGATION_ACK_BY_LANG.get(self._language, DELEGATION_ACK_BY_LANG["en-IN"])
+                )
+                await self._play_localized_ack(job["jobId"], ack_text, gate["latencyMs"])
                 return
             self._start_fast_turn(
                 mode="delegation_ack",
@@ -752,6 +767,85 @@ class VoiceHarnessSession:
                 "type": "assistant_complete",
                 "turnId": turn_id,
                 "text": cached.text,
+                "ttftMs": 0,
+                "ttfaMs": ttfa_ms,
+                "waterfall": waterfall,
+            }
+        )
+        await self._emit_telemetry()
+        self._arm_playback_watchdog(turn_id, max(0.4, (total_audio_ms + 450) / 1000))
+
+    async def _play_localized_ack(self, job_id: str, ack_text: str, gate_ms: int) -> None:
+        """Synthesize and stream a native-script delegation ack in the user's active language."""
+        if self._active_turn_task or self._awaiting_playback_turn is not None:
+            await self.trigger_barge_in("Superseded by localized delegation ack")
+        self._turn_seq += 1
+        turn_id = self._turn_seq
+        self._active_turn_id = turn_id
+        self._active_turn_sentences = [ack_text]
+        self._active_turn_played_seq = -1
+        started = perf_counter()
+        total_audio_ms = 0.0
+        tts_warm_hit = False
+
+        def _on_meta(warm: bool) -> None:
+            nonlocal tts_warm_hit
+            tts_warm_hit = warm
+
+        await self._send_json(
+            {
+                "type": "assistant_start",
+                "turnId": turn_id,
+                "mode": "delegation_ack",
+                "jobId": job_id,
+                "language": self._language,
+            }
+        )
+        await self._send_json(
+            {"type": "llm_delta", "turnId": turn_id, "delta": ack_text, "text": ack_text}
+        )
+        await self._send_json(
+            {"type": "sentence_queued", "turnId": turn_id, "seq": 0, "sentence": ack_text}
+        )
+        self._playback_started_at = monotonic()
+        await self._set_state("SPEAKING", f"Playing localized delegation ack ({self._language})")
+
+        try:
+            async for frame in self._tts_fn(ack_text, 0, _on_meta):
+                if self._closed or self._active_turn_id != turn_id:
+                    return
+                for pkt in split_and_encode_pcm_frames(turn_id, 0, frame.sample_rate, frame.pcm):
+                    await self._send_binary(pkt)
+                total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
+        except Exception as exc:
+            logger.warning("Localized delegation ack TTS failed (%s)", type(exc).__name__)
+
+        ttfa_ms = round((perf_counter() - started) * 1000)
+        waterfall = {
+            "turnId": turn_id,
+            "mode": "delegation_ack",
+            "gateMs": gate_ms,
+            "speculativeLlmUsed": False,
+            "llmTtftMs": 0,
+            "ttsFirstByteMs": ttfa_ms,
+            "ttsWarmHit": tts_warm_hit,
+            "phraseCacheHit": False,
+            "localizedAck": True,
+            "language": self._language,
+            "ttfaMs": ttfa_ms,
+            "sentenceCount": 1,
+        }
+        self._last_ttft_ms = 0
+        self._last_ttfa_ms = ttfa_ms
+        self._last_sentence_count = 1
+        self._last_waterfall = waterfall
+        self._history.append({"role": "assistant", "content": ack_text})
+        self._record_assistant_spoken(ack_text)
+        await self._send_json(
+            {
+                "type": "assistant_complete",
+                "turnId": turn_id,
+                "text": ack_text,
                 "ttftMs": 0,
                 "ttfaMs": ttfa_ms,
                 "waterfall": waterfall,
@@ -1043,6 +1137,8 @@ class VoiceHarnessSession:
             "speculativeEnabled": voice_settings.speculative_llm,
             "audioMode": self._audio_mode,
             "language": self._language,
+            "asrLanguage": self._asr.effective_language,
+            "activeAsrLanguage": self._asr.active_language,
             "ttsSpeaker": voice_settings.speaker_for(self._language),
             "echoSuppressedCount": self._echo_suppressed_count,
             "backchannelCount": self._backchannel_count,

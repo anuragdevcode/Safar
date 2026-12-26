@@ -7,6 +7,8 @@ Never hardcode real passwords or secrets here — configure them in
 import os
 from dataclasses import dataclass
 
+from ..config import demo_guest_enabled as _config_demo_guest_enabled
+
 
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name, "").strip().lower()
@@ -60,6 +62,10 @@ class AuthSettings:
     def signup_enabled(self) -> bool:
         # Private hackathon preview: public self-signup is intentionally disabled.
         return False
+
+    @property
+    def demo_guest_enabled(self) -> bool:
+        return _config_demo_guest_enabled()
 
 
 auth_settings = AuthSettings()

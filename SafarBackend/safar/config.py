@@ -31,6 +31,15 @@ DEFAULTS = {
     "SARVAM_STT_MODE": "codemix",
     # Token Factory multimodal model for inspiration photo analysis.
     "SARVAM_VISION_MODEL": "gemma4",
+    # Extended Sarvam 11-product settings (Dictate, Document AI, Cowork, Samvaad Voice Agents).
+    "SARVAM_DICTATE_MODEL": "dictate-v1",
+    "SARVAM_DOC_AI_MODEL": "sarvam-vision-v1",
+    "SARVAM_MANAGED_AGENTS_URL": "https://chat.sarvamclaw.sarvam.ai",
+    "SARVAM_COWORK_AGENT_ID": "",
+    "SARVAM_VOICE_AGENT_API_KEY": "",
+    "SARVAM_VOICE_AGENT_ORG_ID": "",
+    "SARVAM_VOICE_AGENT_WORKSPACE_ID": "",
+    "SARVAM_VOICE_AGENT_APP_ID": "",
 }
 
 
@@ -55,6 +64,43 @@ def live_research_enabled() -> bool:
     return os.getenv("SAFAR_LIVE_RESEARCH", "true").strip().lower() in ("1", "true", "yes")
 
 
+def voice_agents_ready() -> bool:
+    """Samvaad Voice Agents is live only when all four workspace identifiers are set."""
+    return all(
+        _has_env(k)
+        for k in (
+            "SARVAM_VOICE_AGENT_API_KEY",
+            "SARVAM_VOICE_AGENT_ORG_ID",
+            "SARVAM_VOICE_AGENT_WORKSPACE_ID",
+            "SARVAM_VOICE_AGENT_APP_ID",
+        )
+    )
+
+
+def demo_guest_enabled() -> bool:
+    """One-click isolated Guest / Demo Sandbox defaults to enabled unless explicitly turned off."""
+    raw = os.getenv("DEMO_GUEST_ENABLED", "").strip().lower()
+    if not raw:
+        return True
+    return raw in ("1", "true", "yes", "on")
+
+
+def guest_daily_limit() -> int:
+    raw = os.getenv("GUEST_DAILY_LIMIT", "").strip()
+    try:
+        return max(1, int(raw)) if raw else 30
+    except ValueError:
+        return 30
+
+
+def daily_budget_inr() -> float:
+    raw = os.getenv("SARVAM_DAILY_BUDGET_INR", "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else 40.0
+    except ValueError:
+        return 40.0
+
+
 def is_duffel_sandbox() -> bool:
     key = os.getenv("DUFFEL_API_KEY", "").strip().lower()
     return key.startswith("duffel_test_")
@@ -72,6 +118,7 @@ def service_config_status() -> dict[str, bool]:
     return {
         "liveResearch": live_research_enabled(),
         "sarvam": sarvam_ready(),
+        "voiceAgents": voice_agents_ready(),
         "duffel": _has_env("DUFFEL_API_KEY"),
         "duffelSandbox": _has_env("DUFFEL_API_KEY") and is_duffel_sandbox(),
         "serpapi": _has_env("SERPAPI_API_KEY"),
@@ -112,6 +159,22 @@ def stt_mode() -> str:
 
 def vision_model() -> str:
     return setting("SARVAM_VISION_MODEL")
+
+
+def dictate_model() -> str:
+    return setting("SARVAM_DICTATE_MODEL")
+
+
+def doc_ai_model() -> str:
+    return setting("SARVAM_DOC_AI_MODEL")
+
+
+def managed_agents_url() -> str:
+    return setting("SARVAM_MANAGED_AGENTS_URL").rstrip("/")
+
+
+def cowork_agent_id() -> str:
+    return setting("SARVAM_COWORK_AGENT_ID")
 
 
 def sarvam_models() -> dict[str, str]:
