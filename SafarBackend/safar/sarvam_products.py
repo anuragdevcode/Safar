@@ -134,12 +134,19 @@ def managed_agents_url() -> str:
     return (raw or DEFAULT_MANAGED_AGENTS_URL).rstrip("/")
 
 
+def _clean_env_val(name: str) -> str:
+    return os.getenv(name, "").strip().strip('"').strip("'")
+
+
 def _voice_agent_env() -> dict[str, str]:
+    api_key = _clean_env_val("SARVAM_VOICE_AGENT_API_KEY")
+    if api_key.lower().startswith("bearer "):
+        api_key = api_key[7:].strip()
     return {
-        "api_key": os.getenv("SARVAM_VOICE_AGENT_API_KEY", "").strip(),
-        "org_id": os.getenv("SARVAM_VOICE_AGENT_ORG_ID", "").strip(),
-        "workspace_id": os.getenv("SARVAM_VOICE_AGENT_WORKSPACE_ID", "").strip(),
-        "app_id": os.getenv("SARVAM_VOICE_AGENT_APP_ID", "").strip(),
+        "api_key": api_key,
+        "org_id": _clean_env_val("SARVAM_VOICE_AGENT_ORG_ID"),
+        "workspace_id": _clean_env_val("SARVAM_VOICE_AGENT_WORKSPACE_ID"),
+        "app_id": _clean_env_val("SARVAM_VOICE_AGENT_APP_ID"),
     }
 
 
@@ -218,9 +225,9 @@ def _sanitize_error_reason(raw: str | None) -> str:
     if not raw:
         return ""
     text = str(raw)
-    key = _api_key()
-    if key:
-        text = text.replace(key, "[REDACTED]")
+    for secret in (_api_key(), _voice_agent_env()["api_key"]):
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
     text, _ = scrub_pii(text)
     return " ".join(text.split())[:160]
 
@@ -1184,15 +1191,26 @@ async def create_voice_agent_session(
         )
         raise SarvamProductError(502, "Samvaad service unreachable.", trace=trace) from None
 
+    err_summary = (
+        _http_error_summary(resp, f"HTTP {resp.status_code}") if resp.status_code >= 400 else None
+    )
     trace = record_trace(
         product="voice-agents",
         model="samvaad",
         endpoint=trace_endpoint,
         latency_ms=_elapsed_ms(started),
         status=resp.status_code,
+        error=err_summary,
     )
     if resp.status_code >= 400:
         code, detail = _map_http_status(resp.status_code, "voice agents")
+        if resp.status_code in (401, 403):
+            logger.warning("Samvaad /url auth failed: %s", err_summary)
+            detail = (
+                f"Samvaad rejected SARVAM_VOICE_AGENT_API_KEY ({err_summary}). "
+                "Use the workspace key from Voice Agents -> Settings -> API Key "
+                "(not SARVAM_API_KEY), and confirm org/workspace/app IDs match."
+            )
         raise SarvamProductError(code, detail, trace=trace)
 
     data = resp.json() if resp.content else {}

@@ -501,6 +501,30 @@ def test_voice_agent_session_and_trip_tool_use_separate_key_and_hashed_token(mon
         assert bad.status_code == 401
 
 
+def test_voice_agent_strips_quotes_and_redacts_key_on_401(monkeypatch):
+    monkeypatch.setenv("SARVAM_VOICE_AGENT_API_KEY", f'"Bearer {FAKE_VOICE_KEY}"')
+    monkeypatch.setenv("SARVAM_VOICE_AGENT_ORG_ID", '"org_1"')
+    monkeypatch.setenv("SARVAM_VOICE_AGENT_WORKSPACE_ID", "ws_1")
+    monkeypatch.setenv("SARVAM_VOICE_AGENT_APP_ID", "app_1")
+
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["x-api-key"] = request.headers.get("x-api-key", "")
+        return httpx.Response(401, json={"detail": f"Invalid key {FAKE_VOICE_KEY}"})
+
+    app = _make_app(httpx.MockTransport(handler))
+    with TestClient(app) as client:
+        client.cookies.set("safar_workspace", WORKSPACE_TOKEN)
+        resp = client.get(f"/api/voice-agent/session?session_id={SESSION_ID}&language=en-IN")
+    assert seen["x-api-key"] == FAKE_VOICE_KEY
+    assert resp.status_code == 502
+    body = resp.json()
+    assert FAKE_VOICE_KEY not in json.dumps(body)
+    assert "[REDACTED]" in body["detail"]
+    assert "Settings -> API Key" in body["detail"]
+
+
 # ---------------------------------------------------------------------------
 # 6. Content Studio (consent gate, voice CRUD, narrate, dubbing cost guard)
 # ---------------------------------------------------------------------------
