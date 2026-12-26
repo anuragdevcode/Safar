@@ -11,6 +11,7 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager, suppress
 from time import monotonic
 from typing import Annotated
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import (
@@ -30,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from sarvamai import AsyncSarvamAI
 
+from . import mcp_server, sarvam_products, sarvam_products_router
 from .agent import Agent, StateManager, event, get_destination, pool, register_destination
 from .auth import (
     AuthStore,
@@ -78,6 +80,56 @@ origins = [
 _render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 if _render_url and _render_url not in origins:
     origins.append(_render_url)
+
+
+def _normalize_origin(raw: str) -> tuple[str, str, int] | None:
+    """Parse an origin URL into ``(scheme, host, port)``; reject paths, credentials, or garbage."""
+    if not raw:
+        return None
+    parts = urlsplit(raw.strip().rstrip("/"))
+    scheme = parts.scheme.lower()
+    if scheme in ("ws", "wss"):
+        scheme = "https" if scheme == "wss" else "http"
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.path or parts.query or parts.fragment or parts.username or parts.password:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, parts.hostname.lower(), port)
+
+
+def _allowed_origin_tuples() -> set[tuple[str, str, int]]:
+    allowed: set[tuple[str, str, int]] = set()
+    for item in origins:
+        parsed = _normalize_origin(item)
+        if parsed is not None:
+            allowed.add(parsed)
+    return allowed
+
+
+def _is_origin_allowed(origin: str | None, conn: Request | WebSocket) -> bool:
+    """Allow explicit ``SAFAR_ORIGINS`` or exact same-origin (honoring ``X-Forwarded-Proto``/``Host``)."""
+    if not origin:
+        return True
+    parsed_origin = _normalize_origin(origin)
+    if parsed_origin is None:
+        return False
+    if origin in origins or parsed_origin in _allowed_origin_tuples():
+        return True
+    forwarded_proto = conn.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    raw_scheme = forwarded_proto if forwarded_proto in ("http", "https") else conn.url.scheme.lower()
+    host_header = (conn.headers.get("host") or conn.url.netloc or "").strip()
+    if not host_header or "/" in host_header or "@" in host_header:
+        return False
+    parsed_request = _normalize_origin(f"{raw_scheme}://{host_header}")
+    return parsed_request is not None and parsed_origin == parsed_request
+
+
 COOKIE = "safar_workspace"
 MAX_FRAME = 128 * 1024
 
@@ -125,13 +177,8 @@ async def lifespan(app):
 
 app = FastAPI(title="Safar", lifespan=lifespan)
 app.include_router(create_auth_router())
-try:
-    from . import mcp_server, sarvam_products_router
-
-    app.include_router(sarvam_products_router.router)
-    app.include_router(mcp_server.router)
-except ImportError:
-    pass
+app.include_router(sarvam_products_router.router)
+app.include_router(mcp_server.router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -167,90 +214,29 @@ _UPLOAD_SIZE_CAPS: dict[str, int] = {
     "/api/inspiration/analyze": 6 * 1024 * 1024,
     "/api/dictate": 12 * 1024 * 1024,
     "/api/documents/import": 25 * 1024 * 1024,
-    "/api/content-studio/voices": 25 * 1024 * 1024,
+    "/api/content-studio/voices": 64 * 1024 * 1024,
     "/api/content-studio/dub": 25 * 1024 * 1024,
 }
 _AUTH_EXEMPT_API_PATHS = frozenset(
     {
         "/api/languages",
         "/api/health",
+        "/api/sarvam/trace",
         "/api/mcp",
         "/api/voice-agent/trip-tool",
     }
 )
 
 
-def _base_product_readiness() -> dict[str, dict[str, object]]:
-    ready = sarvam_ready()
-    return {
-        "sarvam-105b": {
-            "ready": ready,
-            "label": "Sarvam 105B",
-            "endpoint": "/v2/chat/completions",
-        },
-        "token-factory": {
-            "ready": ready,
-            "label": "Token Factory",
-            "endpoint": "/v2/chat/completions",
-        },
-        "sarvam-prism": {
-            "ready": ready,
-            "label": "Sarvam Prism",
-            "endpoint": "/v2/systemone",
-        },
-        "saaras": {
-            "ready": ready,
-            "label": "Saaras v4",
-            "endpoint": "/speech-to-text/ws",
-        },
-        "bulbul": {
-            "ready": ready,
-            "label": "Bulbul v4 Flash",
-            "endpoint": "/text-to-speech/ws",
-        },
-        "mayura-translate": {
-            "ready": ready,
-            "label": "Mayura / Sarvam Translate",
-            "endpoint": "/translate",
-        },
-        "dictate": {"ready": False, "label": "Dictate v1", "endpoint": "/v2/dictate"},
-        "document-ai": {
-            "ready": False,
-            "label": "Document AI",
-            "endpoint": "/doc-ai/v1/job/extract",
-        },
-        "voice-agents": {
-            "ready": False,
-            "label": "Voice Agents (Samvaad)",
-            "endpoint": "/api/voice-agent/session",
-        },
-        "content-studio": {
-            "ready": False,
-            "label": "Content Studio",
-            "endpoint": "/voices/clone",
-        },
-        "cowork": {
-            "ready": False,
-            "label": "Cowork (Managed Agents + MCP)",
-            "endpoint": "/api/mcp",
-        },
-    }
-
-
 def _product_readiness() -> dict[str, dict[str, object]]:
-    try:
-        from . import sarvam_products
-
-        return sarvam_products.get_product_readiness()
-    except (ImportError, AttributeError):
-        return _base_product_readiness()
+    return sarvam_products.get_product_readiness()
 
 
 @app.middleware("http")
 async def bounds(request, call_next):
     path = request.url.path
     if path.startswith("/api/"):
-        if request.headers.get("origin") and request.headers["origin"] not in origins:
+        if not _is_origin_allowed(request.headers.get("origin"), request):
             return JSONResponse({"detail": "Origin denied"}, 403)
         if request.method in ("POST", "PUT") and not path.endswith(
             ("/cancel", "/logout", "/api/auth/guest")
@@ -271,7 +257,9 @@ async def bounds(request, call_next):
             try:
                 user = await require_auth_user(request)
                 request.state.auth_user = user
+                request.state.user = user
                 request.state.user_id = user["id"]
+                request.state.user_role = user.get("role", "user")
             except HTTPException as exc:
                 return JSONResponse({"detail": exc.detail}, exc.status_code)
     result = await call_next(request)
@@ -536,7 +524,7 @@ async def socket(ws: WebSocket, sessionId: str):
     token = ws.cookies.get(COOKIE)
     if (
         not token
-        or (ws.headers.get("origin") and ws.headers["origin"] not in origins)
+        or not _is_origin_allowed(ws.headers.get("origin"), ws)
         or await is_authenticated_ws(ws) is None
     ):
         return await ws.close(code=1008)
@@ -605,7 +593,7 @@ async def voice_socket(ws: WebSocket, sessionId: str):
     token = ws.cookies.get(COOKIE)
     if (
         not token
-        or (ws.headers.get("origin") and ws.headers["origin"] not in origins)
+        or not _is_origin_allowed(ws.headers.get("origin"), ws)
         or await is_authenticated_ws(ws) is None
     ):
         return await ws.close(code=1008)

@@ -102,7 +102,9 @@ async def _http_client(request: Request):
 
 
 async def _resolve_auth_user(request: Request) -> dict[str, Any] | None:
-    req_user = getattr(request.state, "user", None)
+    req_user = getattr(request.state, "auth_user", None)
+    if not isinstance(req_user, dict):
+        req_user = getattr(request.state, "user", None)
     if isinstance(req_user, dict):
         return req_user
     req_uid = getattr(request.state, "user_id", None)
@@ -121,8 +123,24 @@ async def _resolve_auth_user(request: Request) -> dict[str, Any] | None:
     return user
 
 
-async def _resolve_caller(request: Request, *, require_workspace: bool = False) -> tuple[str | None, str | None]:
-    """Return ``(workspace_owner_digest, guest_id_for_spend_guard)``."""
+def _caller_identity(user: dict[str, Any] | None, owner_digest: str | None) -> tuple[str, bool]:
+    """Return ``(owner_user_id, is_owner)`` for Content Studio resource scoping."""
+    if user:
+        role = str(user.get("role") or "").strip().lower()
+        is_guest = bool(user.get("isGuest") or role == "guest")
+        uid = str(user.get("id") or "").strip()
+        if not uid and owner_digest:
+            uid = f"ws:{owner_digest}"
+        return uid or "unknown", (role == "owner" and not is_guest)
+    if owner_digest:
+        return f"ws:{owner_digest}", False
+    return "anonymous", False
+
+
+async def _resolve_caller_with_identity(
+    request: Request, *, require_workspace: bool = False
+) -> tuple[str | None, str | None, str, bool]:
+    """Return ``(workspace_owner_digest, guest_id_for_spend_guard, owner_user_id, is_owner)``."""
     user = await _resolve_auth_user(request)
     ws_token = request.cookies.get(WORKSPACE_COOKIE)
     owner_digest = _digest(ws_token) if ws_token else None
@@ -136,6 +154,15 @@ async def _resolve_caller(request: Request, *, require_workspace: bool = False) 
     elif not user and owner_digest:
         # Anonymous/local workspace cookie still participates in per-guest daily quota.
         guest_id = f"ws:{owner_digest[:16]}"
+    caller_id, is_owner = _caller_identity(user, owner_digest)
+    return owner_digest, guest_id, caller_id, is_owner
+
+
+async def _resolve_caller(request: Request, *, require_workspace: bool = False) -> tuple[str | None, str | None]:
+    """Return ``(workspace_owner_digest, guest_id_for_spend_guard)``."""
+    owner_digest, guest_id, _caller_id, _is_owner = await _resolve_caller_with_identity(
+        request, require_workspace=require_workspace
+    )
     return owner_digest, guest_id
 
 
@@ -306,12 +333,22 @@ async def api_voice_agent_trip_tool(
 
 @router.get("/api/content-studio/voices")
 async def api_list_voices(request: Request):
-    await _resolve_caller(request)
+    _owner_digest, _guest_id, caller_id, is_owner = await _resolve_caller_with_identity(request)
     try:
         async with _http_client(request) as client:
-            return await list_cloned_voices(client)
+            result = await list_cloned_voices(client)
     except SarvamProductError as exc:
         return _product_error_response(exc)
+    if is_owner:
+        return result
+    owned_ids = spend_guard.list_owned_resources("voice", caller_id)
+    filtered = [
+        voice
+        for voice in result.get("voices", [])
+        if isinstance(voice, dict)
+        and str(voice.get("voice_id") or voice.get("id") or "").strip() in owned_ids
+    ]
+    return {**result, "voices": filtered}
 
 
 @router.post("/api/content-studio/voices")
@@ -322,13 +359,13 @@ async def api_create_voice(
     name: str = Form(...),
     language: str = Form("en-IN"),
 ):
-    _owner_digest, guest_id = await _resolve_caller(request)
+    _owner_digest, guest_id, caller_id, _is_owner = await _resolve_caller_with_identity(request)
     ref_bytes = await _read_upload_limited(ref_audio, MAX_VOICE_REF_BYTES, "Reference audio")
     consent_bytes = await _read_upload_limited(consent_audio, MAX_CONSENT_AUDIO_BYTES, "Consent audio")
     _enforce_spend_guard("content-studio-voice", 0.5, guest_id)
     try:
         async with _http_client(request) as client:
-            return await create_cloned_voice(
+            result = await create_cloned_voice(
                 client,
                 ref_audio=ref_bytes,
                 consent_audio=consent_bytes,
@@ -341,23 +378,38 @@ async def api_create_voice(
             )
     except SarvamProductError as exc:
         return _product_error_response(exc)
+    voice_id = str(result.get("voice_id") or "").strip()
+    if voice_id:
+        spend_guard.record_resource_owner("voice", voice_id, caller_id)
+    return result
 
 
 @router.delete("/api/content-studio/voices/{voice_id}")
 async def api_delete_voice(request: Request, voice_id: str):
-    await _resolve_caller(request)
+    _owner_digest, _guest_id, caller_id, is_owner = await _resolve_caller_with_identity(request)
+    clean_id = (voice_id or "").strip()
+    if not is_owner:
+        resource_owner = spend_guard.get_resource_owner("voice", clean_id)
+        if resource_owner is None or resource_owner != caller_id:
+            raise HTTPException(403, "You do not have permission to delete this voice.")
     try:
         async with _http_client(request) as client:
-            return await delete_cloned_voice(client, voice_id)
+            result = await delete_cloned_voice(client, clean_id)
     except SarvamProductError as exc:
         return _product_error_response(exc)
+    spend_guard.delete_resource_owner("voice", clean_id)
+    return result
 
 
 @router.post("/api/content-studio/narrate")
 async def api_narrate_voice(request: Request, body: NarrateRequest):
-    owner_digest, guest_id = await _resolve_caller(request)
+    owner_digest, guest_id, caller_id, is_owner = await _resolve_caller_with_identity(request)
     if body.session_id:
         await _load_owned_snapshot(request, body.session_id, owner_digest)
+    if not is_owner:
+        resource_owner = spend_guard.get_resource_owner("voice", body.voice_id.strip())
+        if resource_owner is None or resource_owner != caller_id:
+            raise HTTPException(403, "You do not have permission to use this voice.")
     _enforce_spend_guard("content-studio-narrate", 0.5, guest_id)
     try:
         async with _http_client(request) as client:
@@ -380,7 +432,7 @@ async def api_create_dub(
     duration_seconds: str = Form(...),
     confirm_cost: str = Form("false"),
 ):
-    _owner_digest, guest_id = await _resolve_caller(request)
+    _owner_digest, guest_id, caller_id, _is_owner = await _resolve_caller_with_identity(request)
     duration = _parse_form_float(duration_seconds, "duration_seconds")
     confirmed = _parse_form_bool(confirm_cost)
     cost_est = estimate_dubbing_cost_inr(max(1.0, min(duration, 30.0)), target_count=1)
@@ -400,7 +452,7 @@ async def api_create_dub(
     _enforce_spend_guard("content-studio-dub", cost_est, guest_id)
     try:
         async with _http_client(request) as client:
-            return await create_dubbing_job(
+            result = await create_dubbing_job(
                 client,
                 file_bytes=file_bytes,
                 filename=file.filename or "clip.mp4",
@@ -412,14 +464,25 @@ async def api_create_dub(
             )
     except SarvamProductError as exc:
         return _product_error_response(exc)
+    job_id = str(result.get("job_id") or "").strip()
+    if job_id:
+        spend_guard.record_resource_owner("dub", job_id, caller_id)
+    return result
 
 
 @router.get("/api/content-studio/dub/{job_id}")
 async def api_dub_status(request: Request, job_id: str):
-    await _resolve_caller(request)
+    _owner_digest, _guest_id, caller_id, is_owner = await _resolve_caller_with_identity(request)
+    clean_id = (job_id or "").strip()
+    if not is_owner:
+        resource_owner = spend_guard.get_resource_owner("dub", clean_id)
+        if resource_owner is None:
+            raise HTTPException(404, "Dubbing job not found.")
+        if resource_owner != caller_id:
+            raise HTTPException(403, "You do not have permission to view this dubbing job.")
     try:
         async with _http_client(request) as client:
-            return await get_dubbing_job_status(client, job_id)
+            return await get_dubbing_job_status(client, clean_id)
     except SarvamProductError as exc:
         return _product_error_response(exc)
 

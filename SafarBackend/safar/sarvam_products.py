@@ -1106,6 +1106,7 @@ async def create_voice_agent_session(
         f"/api/app-runtime/orgs/{cfg['org_id']}/workspaces/{cfg['workspace_id']}"
         f"/apps/{cfg['app_id']}/url"
     )
+    trace_endpoint = "/api/app-runtime/url"
     started = time.monotonic()
     try:
         resp = await client.get(
@@ -1121,7 +1122,7 @@ async def create_voice_agent_session(
         trace = record_trace(
             product="voice-agents",
             model="samvaad",
-            endpoint=endpoint,
+            endpoint=trace_endpoint,
             latency_ms=_elapsed_ms(started),
             status="timeout",
         )
@@ -1130,7 +1131,7 @@ async def create_voice_agent_session(
         trace = record_trace(
             product="voice-agents",
             model="samvaad",
-            endpoint=endpoint,
+            endpoint=trace_endpoint,
             latency_ms=_elapsed_ms(started),
             status="network_error",
         )
@@ -1139,7 +1140,7 @@ async def create_voice_agent_session(
     trace = record_trace(
         product="voice-agents",
         model="samvaad",
-        endpoint=endpoint,
+        endpoint=trace_endpoint,
         latency_ms=_elapsed_ms(started),
         status=resp.status_code,
     )
@@ -1530,7 +1531,7 @@ async def delete_cloned_voice(client: httpx.AsyncClient, voice_id: str) -> dict[
         trace = record_trace(
             product="content-studio",
             model="instant-voice-clone",
-            endpoint=f"/voices/delete/{clean_id}",
+            endpoint="/voices/delete/{voice_id}",
             latency_ms=_elapsed_ms(started),
             status="network_error",
         )
@@ -1539,7 +1540,7 @@ async def delete_cloned_voice(client: httpx.AsyncClient, voice_id: str) -> dict[
     trace = record_trace(
         product="content-studio",
         model="instant-voice-clone",
-        endpoint=f"/voices/delete/{clean_id}",
+        endpoint="/voices/delete/{voice_id}",
         latency_ms=_elapsed_ms(started),
         status=resp.status_code,
     )
@@ -1739,7 +1740,7 @@ async def create_dubbing_job(
             trace = record_trace(
                 product="content-studio",
                 model="dubbing",
-                endpoint=f"/dubbing/jobs/{job_id}/start",
+                endpoint="/dubbing/jobs/{job_id}/start",
                 latency_ms=_elapsed_ms(started),
                 status=start_resp.status_code,
             )
@@ -1805,7 +1806,7 @@ async def get_dubbing_job_status(client: httpx.AsyncClient, job_id: str) -> dict
         trace = record_trace(
             product="content-studio",
             model="dubbing",
-            endpoint=f"/dubbing/jobs/{clean_id}/export-status",
+            endpoint="/dubbing/jobs/{job_id}/export-status",
             latency_ms=_elapsed_ms(started),
             status="network_error",
         )
@@ -1814,7 +1815,7 @@ async def get_dubbing_job_status(client: httpx.AsyncClient, job_id: str) -> dict
     trace = record_trace(
         product="content-studio",
         model="dubbing",
-        endpoint=f"/dubbing/jobs/{clean_id}/export-status",
+        endpoint="/dubbing/jobs/{job_id}/export-status",
         latency_ms=_elapsed_ms(started),
         status=export_resp.status_code,
     )
@@ -2476,12 +2477,12 @@ def get_product_readiness() -> dict[str, dict[str, Any]]:
             "ready": base_ready,
             "label": "Content Studio",
             "model": "voice-clone+dubbing",
-            "endpoint": "/voices/create & /dubbing/jobs",
+            "endpoint": "/voices/create, /voices/clone, /dubbing/jobs",
         },
         "cowork": {
             "ready": base_ready,
             "label": "Cowork (Managed Agents)",
             "model": "sarvam-105b",
-            "endpoint": "/v1/responses",
+            "endpoint": f"{managed_agents_url()}/v2/agents + /v1/responses",
         },
     }

@@ -945,3 +945,227 @@ def test_mcp_server_jsonrpc_and_all_5_tools():
         assert allowed["isError"] is False
         assert allowed["structuredContent"]["scope"] == "session"
         assert allowed["structuredContent"]["destination"] == "Rishikesh"
+
+
+# ---------------------------------------------------------------------------
+# 10. Content Studio owner-scoping, restart persistence & sanitized traces
+# ---------------------------------------------------------------------------
+
+
+def test_content_studio_owner_scoping_persists_and_blocks_cross_user_access(tmp_path, monkeypatch):
+    db_file = tmp_path / "ownership.sqlite"
+    monkeypatch.setenv("SARVAM_SPEND_DB", str(db_file))
+    spend_guard.reset_default_guard()
+
+    created_seq = {"voice": 0, "dub": 0}
+    upstream_mutated: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/speech-to-text":
+            return httpx.Response(
+                200, json={"transcript": "I agree to clone my own voice for Safar narration."}
+            )
+        if request.url.path == "/v2/systemone":
+            return httpx.Response(200, json={"answers": {"consent": {"noul": 0.95}}})
+        if request.url.path == "/voices/create":
+            created_seq["voice"] += 1
+            vid = {1: "svc-guest-a", 2: "svc-guest-b", 3: "svc-owner-1"}[created_seq["voice"]]
+            return httpx.Response(200, json={"voice_id": vid})
+        if request.url.path == "/voices":
+            return httpx.Response(
+                200,
+                json={
+                    "voices": [
+                        {"voice_id": "svc-guest-a", "name": "Guest A"},
+                        {"voice_id": "svc-guest-b", "name": "Guest B"},
+                        {"voice_id": "svc-owner-1", "name": "Owner"},
+                        {"voice_id": "svc-legacy", "name": "Pre-existing"},
+                    ]
+                },
+            )
+        if request.url.path == "/voices/clone":
+            body = json.loads(request.content)
+            upstream_mutated.append(f"narrate:{body['voice_id']}")
+            return httpx.Response(
+                200, json={"audio_b64": base64.b64encode(b"RIFFWAVE").decode("ascii")}
+            )
+        if request.url.path.startswith("/voices/delete/"):
+            upstream_mutated.append(f"delete:{request.url.path.split('/')[-1]}")
+            return httpx.Response(200, json={"deleted": True})
+        if request.url.path == "/dubbing/jobs" and request.method == "POST":
+            created_seq["dub"] += 1
+            jid = {1: "dub-guest-a", 2: "dub-guest-b"}[created_seq["dub"]]
+            return httpx.Response(
+                200, json={"job_id": jid, "upload_url": "https://blob.example.test/up"}
+            )
+        if request.url.host == "blob.example.test" and request.method == "PUT":
+            return httpx.Response(201)
+        if request.url.path.endswith("/start"):
+            return httpx.Response(200, json={"status": "started"})
+        if request.url.path.endswith("/live-status"):
+            return httpx.Response(200, json={"status": "completed"})
+        if request.url.path.endswith("/export-status"):
+            return httpx.Response(200, json={"status": "completed", "exports": []})
+        return httpx.Response(404)
+
+    users = {
+        "guest-a": {"id": "guest-a", "role": "guest", "isGuest": True},
+        "guest-b": {"id": "guest-b", "role": "guest", "isGuest": True},
+        "owner-1": {"id": "owner-1", "role": "owner", "isGuest": False},
+    }
+
+    app = FastAPI()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=15.0)
+
+    @app.middleware("http")
+    async def inject_user(request, call_next):
+        uid = request.headers.get("X-Test-User")
+        if uid in users:
+            # Mirror main.py populating request.state.auth_user.
+            request.state.auth_user = users[uid]
+            request.state.user_id = uid
+        return await call_next(request)
+
+    app.include_router(sarvam_products_router.router)
+
+    def _voice_files():
+        return {
+            "ref_audio": ("ref.wav", b"RIFFref", "audio/wav"),
+            "consent_audio": ("consent.wav", b"RIFFcon", "audio/wav"),
+        }
+
+    with TestClient(app) as client:
+        # Guest A, Guest B, and Owner create voices & dub jobs.
+        assert client.post(
+            "/api/content-studio/voices",
+            headers={"X-Test-User": "guest-a"},
+            data={"name": "A", "language": "en-IN"},
+            files=_voice_files(),
+        ).json()["voice_id"] == "svc-guest-a"
+        assert client.post(
+            "/api/content-studio/voices",
+            headers={"X-Test-User": "guest-b"},
+            data={"name": "B", "language": "en-IN"},
+            files=_voice_files(),
+        ).json()["voice_id"] == "svc-guest-b"
+        assert client.post(
+            "/api/content-studio/voices",
+            headers={"X-Test-User": "owner-1"},
+            data={"name": "Owner", "language": "en-IN"},
+            files=_voice_files(),
+        ).json()["voice_id"] == "svc-owner-1"
+
+        assert client.post(
+            "/api/content-studio/dub",
+            headers={"X-Test-User": "guest-a"},
+            data={"duration_seconds": "5", "confirm_cost": "true"},
+            files={"file": ("a.mp4", b"mp4", "video/mp4")},
+        ).json()["job_id"] == "dub-guest-a"
+        assert client.post(
+            "/api/content-studio/dub",
+            headers={"X-Test-User": "guest-b"},
+            data={"duration_seconds": "5", "confirm_cost": "true"},
+            files={"file": ("b.mp4", b"mp4", "video/mp4")},
+        ).json()["job_id"] == "dub-guest-b"
+
+        # Simulate process restart: clear cached guard so SQLite reloads fresh from disk.
+        spend_guard.reset_default_guard()
+
+        # Guest A sees ONLY Guest A's voice; Guest B sees ONLY Guest B's voice.
+        a_list = client.get("/api/content-studio/voices", headers={"X-Test-User": "guest-a"}).json()
+        assert [v["voice_id"] for v in a_list["voices"]] == ["svc-guest-a"]
+        b_list = client.get("/api/content-studio/voices", headers={"X-Test-User": "guest-b"}).json()
+        assert [v["voice_id"] for v in b_list["voices"]] == ["svc-guest-b"]
+
+        # Guest A CANNOT narrate or delete Guest B's, Owner's, or pre-existing voices.
+        for forbidden_vid in ("svc-guest-b", "svc-owner-1", "svc-legacy"):
+            assert client.post(
+                "/api/content-studio/narrate",
+                headers={"X-Test-User": "guest-a"},
+                json={"voice_id": forbidden_vid, "text": "Hi"},
+            ).status_code == 403
+            assert client.delete(
+                f"/api/content-studio/voices/{forbidden_vid}",
+                headers={"X-Test-User": "guest-a"},
+            ).status_code == 403
+        assert upstream_mutated == []
+
+        # Guest A CAN narrate own voice and read own dub job, NOT Guest B's or unknown dubs.
+        assert client.post(
+            "/api/content-studio/narrate",
+            headers={"X-Test-User": "guest-a"},
+            json={"voice_id": "svc-guest-a", "text": "Hi"},
+        ).status_code == 200
+        assert client.get(
+            "/api/content-studio/dub/dub-guest-a", headers={"X-Test-User": "guest-a"}
+        ).status_code == 200
+        assert client.get(
+            "/api/content-studio/dub/dub-guest-b", headers={"X-Test-User": "guest-a"}
+        ).status_code == 403
+        assert client.get(
+            "/api/content-studio/dub/dub-missing", headers={"X-Test-User": "guest-a"}
+        ).status_code == 404
+
+        # Owner sees all voices and can narrate, inspect dubs, and delete Guest A's voice.
+        o_list = client.get("/api/content-studio/voices", headers={"X-Test-User": "owner-1"}).json()
+        assert {v["voice_id"] for v in o_list["voices"]} == {
+            "svc-guest-a",
+            "svc-guest-b",
+            "svc-owner-1",
+            "svc-legacy",
+        }
+        assert client.post(
+            "/api/content-studio/narrate",
+            headers={"X-Test-User": "owner-1"},
+            json={"voice_id": "svc-guest-a", "text": "Admin check"},
+        ).status_code == 200
+        assert client.get(
+            "/api/content-studio/dub/dub-guest-b", headers={"X-Test-User": "owner-1"}
+        ).status_code == 200
+        assert client.delete(
+            "/api/content-studio/voices/svc-guest-a", headers={"X-Test-User": "owner-1"}
+        ).status_code == 200
+        assert spend_guard.get_resource_owner("voice", "svc-guest-a") is None
+
+        # Public trace never leaks resource IDs (voice_id / job_id).
+        trace_dump = json.dumps(client.get("/api/sarvam/trace").json())
+        assert "svc-guest-a" not in trace_dump
+        assert "dub-guest-a" not in trace_dump
+        assert "dub-guest-b" not in trace_dump
+
+
+def test_content_studio_workspace_cookie_isolation_without_auth_user():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/speech-to-text":
+            return httpx.Response(
+                200, json={"transcript": "I agree to clone my own voice for Safar narration."}
+            )
+        if request.url.path == "/v2/systemone":
+            return httpx.Response(200, json={"answers": {"consent": {"noul": 0.95}}})
+        if request.url.path == "/voices/create":
+            return httpx.Response(200, json={"voice_id": "svc-alpha"})
+        if request.url.path == "/voices":
+            return httpx.Response(200, json={"voices": [{"voice_id": "svc-alpha", "name": "Alpha"}]})
+        return httpx.Response(404)
+
+    app = _make_app(httpx.MockTransport(handler))
+    with TestClient(app) as client_a:
+        client_a.cookies.set("safar_workspace", WORKSPACE_TOKEN)
+        assert client_a.post(
+            "/api/content-studio/voices",
+            data={"name": "Alpha", "language": "en-IN"},
+            files={
+                "ref_audio": ("ref.wav", b"RIFFref", "audio/wav"),
+                "consent_audio": ("consent.wav", b"RIFFcon", "audio/wav"),
+            },
+        ).status_code == 200
+        assert len(client_a.get("/api/content-studio/voices").json()["voices"]) == 1
+
+    with TestClient(app) as client_b:
+        client_b.cookies.set("safar_workspace", OTHER_WORKSPACE_TOKEN)
+        assert client_b.get("/api/content-studio/voices").json()["voices"] == []
+        assert client_b.post(
+            "/api/content-studio/narrate",
+            json={"voice_id": "svc-alpha", "text": "Steal"},
+        ).status_code == 403
+        assert client_b.delete("/api/content-studio/voices/svc-alpha").status_code == 403

@@ -102,6 +102,15 @@ class SpendGuard:
                         spent_inr REAL NOT NULL DEFAULT 0.0,
                         PRIMARY KEY (day, guest_id)
                     );
+                    CREATE TABLE IF NOT EXISTS resource_owners (
+                        kind TEXT NOT NULL,
+                        resource_id TEXT NOT NULL,
+                        owner_user_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (kind, resource_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_resource_owners_lookup
+                        ON resource_owners (kind, owner_user_id);
                     """
                 )
             finally:
@@ -268,6 +277,78 @@ class SpendGuard:
             "buckets": buckets,
         }
 
+    def record_resource_owner(self, kind: str, resource_id: str, owner_user_id: str) -> None:
+        """Persist ``(kind, resource_id) -> owner_user_id`` ownership (never overwrites an existing owner)."""
+        clean_kind = (kind or "").strip().lower()[:32]
+        clean_id = (resource_id or "").strip()[:128]
+        clean_owner = (owner_user_id or "").strip()[:128]
+        if not clean_kind or not clean_id or not clean_owner:
+            raise ValueError("kind, resource_id, and owner_user_id must be non-empty.")
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO resource_owners (kind, resource_id, owner_user_id, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(kind, resource_id) DO NOTHING
+                    """,
+                    (clean_kind, clean_id, clean_owner, now),
+                )
+            finally:
+                conn.close()
+
+    def get_resource_owner(self, kind: str, resource_id: str) -> str | None:
+        """Return the recorded owner_user_id for ``(kind, resource_id)``, or None if untracked."""
+        clean_kind = (kind or "").strip().lower()[:32]
+        clean_id = (resource_id or "").strip()[:128]
+        if not clean_kind or not clean_id:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT owner_user_id FROM resource_owners WHERE kind = ? AND resource_id = ?",
+                    (clean_kind, clean_id),
+                ).fetchone()
+            finally:
+                conn.close()
+        return str(row["owner_user_id"]) if row else None
+
+    def list_owned_resources(self, kind: str, owner_user_id: str) -> set[str]:
+        """Return all resource IDs of ``kind`` owned by ``owner_user_id``."""
+        clean_kind = (kind or "").strip().lower()[:32]
+        clean_owner = (owner_user_id or "").strip()[:128]
+        if not clean_kind or not clean_owner:
+            return set()
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT resource_id FROM resource_owners WHERE kind = ? AND owner_user_id = ?",
+                    (clean_kind, clean_owner),
+                ).fetchall()
+            finally:
+                conn.close()
+        return {str(row["resource_id"]) for row in rows}
+
+    def delete_resource_owner(self, kind: str, resource_id: str) -> None:
+        """Remove an ownership record after the upstream resource is deleted."""
+        clean_kind = (kind or "").strip().lower()[:32]
+        clean_id = (resource_id or "").strip()[:128]
+        if not clean_kind or not clean_id:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "DELETE FROM resource_owners WHERE kind = ? AND resource_id = ?",
+                    (clean_kind, clean_id),
+                )
+            finally:
+                conn.close()
+
 
 _GUARD_LOCK = threading.Lock()
 _DEFAULT_GUARD: SpendGuard | None = None
@@ -301,3 +382,23 @@ def check_and_record(
 def get_spend_status() -> dict:
     """Return current UTC-day spend summary from SQLite."""
     return _get_default_guard().get_spend_status()
+
+
+def record_resource_owner(kind: str, resource_id: str, owner_user_id: str) -> None:
+    """Record ownership for a Content Studio voice or dubbing job in SQLite."""
+    _get_default_guard().record_resource_owner(kind, resource_id, owner_user_id)
+
+
+def get_resource_owner(kind: str, resource_id: str) -> str | None:
+    """Look up the recorded owner of a Content Studio voice or dubbing job."""
+    return _get_default_guard().get_resource_owner(kind, resource_id)
+
+
+def list_owned_resources(kind: str, owner_user_id: str) -> set[str]:
+    """List resource IDs owned by ``owner_user_id`` for ``kind``."""
+    return _get_default_guard().list_owned_resources(kind, owner_user_id)
+
+
+def delete_resource_owner(kind: str, resource_id: str) -> None:
+    """Delete a Content Studio resource ownership record after deletion."""
+    _get_default_guard().delete_resource_owner(kind, resource_id)

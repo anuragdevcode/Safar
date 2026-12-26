@@ -414,10 +414,22 @@ def test_api_health_services_and_middleware_exemptions():
             assert key in h["products"]
             assert isinstance(h["products"][key]["ready"], bool)
 
-        # /api/mcp and /api/voice-agent/trip-tool are exempt from auth-cookie 401 middleware
-        # (when unmounted, FastAPI returns 404 — never 401).
+        # /api/sarvam/trace, /api/mcp, and /api/voice-agent/trip-tool are exempt
+        # from auth-cookie 401 middleware.
+        trace = client.get("/api/sarvam/trace")
+        assert trace.status_code == 200
+        tb = trace.json()
+        assert "entries" in tb and "products" in tb and "spend" in tb
+        assert h["products"]["cowork"]["endpoint"] == (
+            "https://chat.sarvamclaw.sarvam.ai/v2/agents + /v1/responses"
+        )
+        assert h["products"]["content-studio"]["endpoint"] == (
+            "/voices/create, /voices/clone, /dubbing/jobs"
+        )
         assert client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code != 401
-        assert client.post("/api/voice-agent/trip-tool", json={"action": "get_budget"}).status_code != 401
+        trip_tool = client.post("/api/voice-agent/trip-tool", json={"action": "get_budget"})
+        assert trip_tool.status_code == 401
+        assert "call token" in trip_tool.json().get("detail", "").lower()
 
         # Authenticate as guest to inspect /api/services & upload size bounds.
         assert client.post("/api/auth/guest").status_code == 200
@@ -442,3 +454,46 @@ def test_api_health_services_and_middleware_exemptions():
         # Non-upload paths still reject > 512 KiB with 413.
         r_small = client.post("/api/journal/translate", content=b"x" * (600 * 1024))
         assert r_small.status_code == 413
+
+        # Voice cloning allows up to 64 MiB (50 MB ref + 10 MB consent + multipart overhead).
+        r_voice_ok_cap = client.post(
+            "/api/content-studio/voices",
+            headers={"Content-Length": str(62 * 1024 * 1024)},
+            content=b"",
+        )
+        assert r_voice_ok_cap.status_code != 413
+        r_voice_over_cap = client.post(
+            "/api/content-studio/voices",
+            headers={"Content-Length": str(65 * 1024 * 1024)},
+            content=b"",
+        )
+        assert r_voice_over_cap.status_code == 413
+
+
+def test_same_origin_allowed_and_cross_origin_rejected():
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        ok_health = client.get("/api/health", headers={"Origin": "http://127.0.0.1:8765"})
+        assert ok_health.status_code == 200
+        ok_guest = client.post("/api/auth/guest", headers={"Origin": "http://127.0.0.1:8765"})
+        assert ok_guest.status_code == 200
+
+        for bad_origin in (
+            "https://evil.example",
+            "http://127.0.0.1:8765.evil.example",
+            "http://127.0.0.1:9999",
+            "https://127.0.0.1:8765",
+            "null",
+        ):
+            denied = client.post("/api/auth/guest", headers={"Origin": bad_origin})
+            assert denied.status_code == 403, f"Expected 403 for Origin={bad_origin}"
+            assert denied.json()["detail"] == "Origin denied"
+
+        # TLS-terminating proxy forwarding https:// on same host is allowed.
+        ok_proxied = client.post(
+            "/api/auth/guest",
+            headers={
+                "Origin": "https://127.0.0.1:8765",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert ok_proxied.status_code == 200
