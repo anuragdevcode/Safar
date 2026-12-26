@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'motion/react';
 import {
   Map as MapIcon,
   Check,
+  Globe,
   Loader2,
   X,
   CreditCard,
   Menu,
 } from 'lucide-react';
 import { DESTINATIONS } from './data/destinations';
+import { SUPPORTED_LANGUAGES, type LanguageCode } from './constants/languages';
 import type {
   BudgetConflict,
   ExperienceCategory,
@@ -28,6 +30,11 @@ import {
 } from './services/budget';
 import { matchInspiration } from './services/nlu';
 import { analyzeInspirationImage, isVoiceRecognitionSupported } from './services/sarvam';
+import {
+  fetchSarvamHealth,
+  type ExtractedBooking,
+  type SarvamHealthPayload,
+} from './services/sarvamProducts';
 import { useVoiceMode } from './useVoiceMode';
 import { useSafarStore } from './store/useSafarStore';
 import { runUiAction } from './actions/uiActionRegistry';
@@ -40,28 +47,62 @@ import { SafarLogo } from './components/SafarLogo';
 import { ArrivalCanvas } from './components/ArrivalCanvas';
 import { CompanionDock } from './components/CompanionDock';
 import { ContextualControls } from './components/ContextualControls';
-import { SafarMap } from './components/SafarMap';
 import { ExperienceCards } from './components/ExperienceCards';
 import { ResearchStrip } from './components/ResearchStrip';
 import { DestinationCompare } from './components/DestinationCompare';
-import { ItineraryPanel } from './components/ItineraryPanel';
-import { JournalDocument } from './components/JournalDocument';
-import { DrawerSheet } from './components/DrawerSheet';
 import { DestinationCover } from './components/DestinationCover';
 import { LiveJourneyBoard } from './components/LiveJourneyBoard';
 import { TransitTicket } from './components/TransitTicket';
 import { BookingPreviewPanel } from './components/BookingPreviewPanel';
 import { AsyncStateBoundary } from './components/AsyncStateBoundary';
-import { DevEventPanel } from './components/DevEventPanel';
 import { SidebarNav } from './components/SidebarNav';
-import { TicketsView } from './components/TicketsView';
-import { StaysView } from './components/StaysView';
+import { DrawerSheet } from './components/DrawerSheet';
+import { SarvamStackDrawer, SarvamStackPill } from './components/SarvamStackDrawer';
+import { DocumentImportModal } from './components/DocumentImportModal';
+import { VoiceConciergeButton } from './components/VoiceConciergeButton';
+
+// Code-split heavy secondary views & Leaflet cartography so initial chunk stays well under 500 kB
+const SafarMap = lazy(() =>
+  import('./components/SafarMap').then((m) => ({ default: m.SafarMap })),
+);
+const ItineraryPanel = lazy(() =>
+  import('./components/ItineraryPanel').then((m) => ({ default: m.ItineraryPanel })),
+);
+const JournalDocument = lazy(() =>
+  import('./components/JournalDocument').then((m) => ({ default: m.JournalDocument })),
+);
+const TicketsView = lazy(() =>
+  import('./components/TicketsView').then((m) => ({ default: m.TicketsView })),
+);
+const StaysView = lazy(() =>
+  import('./components/StaysView').then((m) => ({ default: m.StaysView })),
+);
+
+function ViewChunkFallback({ label = 'Loading view…' }: { label?: string }) {
+  return (
+    <div className="flex min-h-[220px] items-center justify-center rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-paper-raised)]/80 px-6 py-10 text-[0.8125rem] text-[var(--color-ink-secondary)]">
+      <Loader2 className="mr-2 h-4 w-4 animate-spin text-[var(--color-accent-text)]" aria-hidden="true" />
+      <span>{label}</span>
+    </div>
+  );
+}
 
 const IS_DEV = Boolean(
   (import.meta as ImportMeta & { env?: { DEV?: boolean } }).env?.DEV
 );
 
-export default function App() {
+const DevEventPanel = IS_DEV
+  ? lazy(() =>
+      import('./components/DevEventPanel').then((m) => ({ default: m.DevEventPanel })),
+    )
+  : null;
+
+interface AppProps {
+  initialHealth?: SarvamHealthPayload | null;
+  isGuestUser?: boolean;
+}
+
+export default function App({ initialHealth = null, isGuestUser = false }: AppProps = {}) {
   // Centralized Zustand store — single source of truth across all 8 slices
   const agent = useSafarStore((s) => s.agent);
   const conversation = useSafarStore((s) => s.conversation);
@@ -89,7 +130,20 @@ export default function App() {
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
   const [mapDayFilter, setMapDayFilter] = useState<number | 'all'>('all');
   const [analyzingPhoto, setAnalyzingPhoto] = useState(false);
+  const [sarvamHealth, setSarvamHealth] = useState<SarvamHealthPayload | null>(initialHealth);
+  const [sarvamDrawerOpen, setSarvamDrawerOpen] = useState(false);
+  const [docImportOpen, setDocImportOpen] = useState(false);
   const inspirationReqRef = useRef(0);
+
+  useEffect(() => {
+    if (initialHealth) {
+      setSarvamHealth(initialHealth);
+      return;
+    }
+    void fetchSarvamHealth().then((res) => {
+      if (res.ok) setSarvamHealth(res.data);
+    });
+  }, [initialHealth]);
 
   const destinationCatalog = research.destinationsById;
   const destinationList = useMemo(
@@ -579,6 +633,96 @@ export default function App() {
     [patchMap, trip.phase]
   );
 
+  const handleOpenCoworkBrief = useCallback(() => {
+    const nextDest = destination ?? candidateDestinations[0];
+    if (!destination && nextDest) {
+      void runUiAction('setDestination', {
+        destinationId: nextDest.id,
+        destination: nextDest,
+        phase: 'journal',
+        view: 'journal',
+        reason: 'Opened Cowork Group Brief',
+      }, 'user');
+    } else {
+      void runUiAction('generateItineraryView', { view: 'journal', phase: 'journal' }, 'user');
+    }
+    patchMap({ mobilePane: 'canvas' });
+    window.setTimeout(() => {
+      document.getElementById('cowork-brief-panel')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    }, 350);
+  }, [destination, candidateDestinations, patchMap]);
+
+  const handleImportBooking = useCallback(
+    (bookingItem: ExtractedBooking) => {
+      const targetDest = destination ?? candidateDestinations[0] ?? Object.values(destinationCatalog)[0];
+      const titleParts = [
+        bookingItem.booking_type ? bookingItem.booking_type.toUpperCase() : 'BOOKING',
+        bookingItem.provider || bookingItem.destination || 'Reservation',
+      ];
+      const noteParts = [
+        bookingItem.reference_code ? `PNR ${bookingItem.reference_code}` : '',
+        bookingItem.origin && bookingItem.destination
+          ? `${bookingItem.origin} → ${bookingItem.destination}`
+          : '',
+        bookingItem.start_datetime ? `Starts ${bookingItem.start_datetime}` : '',
+        bookingItem.notes || '',
+      ].filter(Boolean);
+      const timeMatch = bookingItem.start_datetime?.match(/\b(\d{1,2}:\d{2})\b/);
+      const amount = typeof bookingItem.amount_inr === 'number' && bookingItem.amount_inr > 0
+        ? Math.round(bookingItem.amount_inr / Math.max(1, trip.travellers))
+        : 0;
+      const category = bookingItem.booking_type?.toLowerCase().includes('hotel') ||
+        bookingItem.booking_type?.toLowerCase().includes('stay')
+        ? 'stay'
+        : bookingItem.booking_type?.toLowerCase().includes('flight') ||
+            bookingItem.booking_type?.toLowerCase().includes('train') ||
+            bookingItem.booking_type?.toLowerCase().includes('bus')
+          ? 'transit'
+          : 'culture';
+
+      if (!destination && targetDest) {
+        void runUiAction('setDestination', {
+          destinationId: targetDest.id,
+          destination: targetDest,
+          phase: 'itinerary',
+          view: 'itinerary',
+          reason: 'Added imported booking',
+        }, 'user');
+      }
+      if (bookingItem.origin && !trip.origin) {
+        commitTrip({ origin: bookingItem.origin }, 'Updated origin from ticket', true);
+      }
+      void runUiAction(
+        'updateItineraryItem',
+        {
+          operation: 'add',
+          item: {
+            id: `doc_${Date.now().toString(36)}`,
+            day: 1,
+            time: timeMatch ? timeMatch[1].padStart(5, '0') : '10:00',
+            title: titleParts.join(' · ').slice(0, 90),
+            area: bookingItem.destination || targetDest?.name || 'Imported',
+            note: noteParts.join(' · ').slice(0, 260) || 'Imported via Sarvam Document AI',
+            duration: 'Confirmed',
+            costPerPerson: amount,
+            category,
+            coords: targetDest?.coords ?? { lat: 28.6139, lng: 77.209 },
+            confidence: 'verified',
+            changedTag: 'Imported PDF',
+          },
+        },
+        'document-ai',
+      );
+      patchUi({
+        errorBanner: `Added "${titleParts.join(' · ')}" from Document AI to Day 1 of your itinerary.`,
+      });
+    },
+    [destination, candidateDestinations, destinationCatalog, trip.travellers, trip.origin, commitTrip, patchUi],
+  );
+
   const renderCompanionDock = (centered = false) => (
     <CompanionDock
       companionState={voiceStatus ?? agent.status}
@@ -592,6 +736,8 @@ export default function App() {
       quickPrompts={quickPrompts}
       showQuickPrompts={trip.view === 'explore'}
       centered={centered}
+      language={preferences.profile.preferredLanguage}
+      sessionId={agent.sessionId}
       onInputChange={(v) => patchUi({ inputValue: v })}
       onSubmitText={(t) => handleUserMessage(t, 'text')}
       voice={controls}
@@ -601,6 +747,8 @@ export default function App() {
         updateProfile({ ttsEnabled: !preferences.profile.ttsEnabled })
       }
       onUploadInspiration={handleUploadInspiration}
+      onOpenDocumentImport={() => setDocImportOpen(true)}
+      onOpenCoworkBrief={handleOpenCoworkBrief}
       onSubmitLink={handleSubmitLink}
       onOpenTranscript={() => patchUi({ openDrawer: 'transcript' })}
     />
@@ -624,8 +772,13 @@ export default function App() {
             savedCount={trip.savedExperienceIds.length}
             bookingConfirmed={booking.status === 'confirmed'}
             mobileOpen={sidebarMobileOpen}
+            language={preferences.profile.preferredLanguage}
+            isGuestUser={isGuestUser}
+            health={sarvamHealth}
             onCloseMobile={() => setSidebarMobileOpen(false)}
             onSelectView={handleSelectView}
+            onOpenCoworkBrief={handleOpenCoworkBrief}
+            onOpenSarvamDrawer={() => setSarvamDrawerOpen(true)}
             onLoadTrip={(loaded) => { handleInterrupt(); loadTrip(loaded); }}
             onNewTrip={() => {
               handleInterrupt();
@@ -683,6 +836,17 @@ export default function App() {
                 </div>
 
                 <div className="flex items-center gap-1.5">
+                  <SarvamStackPill
+                    health={sarvamHealth}
+                    onClick={() => setSarvamDrawerOpen(true)}
+                    className="hidden sm:inline-flex"
+                  />
+                  <VoiceConciergeButton
+                    sessionId={agent.sessionId}
+                    language={preferences.profile.preferredLanguage}
+                    onStartDualBrainVoice={handleToggleMic}
+                    compact
+                  />
                   <button
                     type="button"
                     onClick={() =>
@@ -703,6 +867,38 @@ export default function App() {
               </header>
             )}
 
+            {/* Slim Desktop Workspace Utility Strip (Language + Concierge Call + Sarvam 11/11 pill) */}
+            {showWorkspaceChrome && (
+              <div className="no-print hidden items-center justify-end gap-2 border-b border-[var(--color-border)]/75 bg-[var(--color-canvas)]/90 px-6 py-2 lg:flex">
+                <label className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] px-2.5 text-[0.72rem] font-medium text-[var(--color-ink)]">
+                  <Globe className="h-3.5 w-3.5 text-[var(--color-ink-secondary)]" aria-hidden="true" />
+                  <select
+                    value={preferences.profile.preferredLanguage}
+                    onChange={(e) =>
+                      updateProfile({ preferredLanguage: e.target.value as LanguageCode })
+                    }
+                    aria-label="Interface language"
+                    className="bg-transparent pr-0.5 text-[0.72rem] font-medium text-[var(--color-ink)] focus:outline-none"
+                  >
+                    {SUPPORTED_LANGUAGES.map((lang) => (
+                      <option key={lang.code} value={lang.code}>
+                        {lang.nativeName} · {lang.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <VoiceConciergeButton
+                  sessionId={agent.sessionId}
+                  language={preferences.profile.preferredLanguage}
+                  onStartDualBrainVoice={handleToggleMic}
+                />
+                <SarvamStackPill
+                  health={sarvamHealth}
+                  onClick={() => setSarvamDrawerOpen(true)}
+                />
+              </div>
+            )}
+
             <AnimatePresence mode="wait">
               {trip.phase === 'arrival' ? (
                 <main key="arrival-main" className="relative z-[var(--z-canvas)] w-full flex-1">
@@ -711,11 +907,17 @@ export default function App() {
                     amplitude={agent.amplitude}
                     liveTranscript={agent.liveTranscript}
                     inputValue={ui.inputValue}
+                    sessionId={agent.sessionId}
+                    language={preferences.profile.preferredLanguage}
+                    health={sarvamHealth}
+                    onChangeLanguage={(lang) => updateProfile({ preferredLanguage: lang })}
                     onInputChange={(v) => patchUi({ inputValue: v })}
                     onSubmitText={(t) => handleUserMessage(t, 'text')}
                     voice={controls}
                     onToggleMic={handleToggleMic}
                     onUploadInspiration={handleUploadInspiration}
+                    onOpenDocumentImport={() => setDocImportOpen(true)}
+                    onOpenSarvamDrawer={() => setSarvamDrawerOpen(true)}
                     onSubmitLink={handleSubmitLink}
                     errorBanner={ui.errorBanner}
                     onDismissError={() => patchUi({ errorBanner: null })}
@@ -781,6 +983,7 @@ export default function App() {
                             budget={budget}
                             conflict={conflict}
                             canUndo={ui.history.length > 0}
+                            language={preferences.profile.preferredLanguage}
                             destinationsById={destinationCatalog}
                             onUpdate={handleUpdateTripDetails}
                             onApplyConflictAlternative={handleApplyConflictAlternative}
@@ -810,47 +1013,53 @@ export default function App() {
                           </p>
                         )}
                         {trip.view === 'tickets' ? (
-                          <TicketsView
-                            trip={trip}
-                            destination={destination}
-                            activeTransport={activeTransport}
-                            options={activeTransportOptions}
-                            activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
-                            bookingStatus={booking.status}
-                            bookingPreview={booking.preview}
-                            bookingRef={booking.bookingRef}
-                            bookingError={booking.error}
-                            pendingConfirmation={ui.pendingConfirmation}
-                            onSelectMode={(mode) => {
-                              void runUiAction('showTransportOptions', { selectedMode: mode }, 'user');
-                              void emitUserIntent('user.transport.select', { mode });
-                            }}
-                            onRequestBookingPreview={handleRequestBookingPreview}
-                            onConfirmBooking={handleConfirmBooking}
-                            onRejectConfirmation={handleRejectConfirmation}
-                            onDismissBooking={dismissBooking}
-                            onGoExplore={() => handleSelectView('explore')}
-                          />
+                          <Suspense fallback={<ViewChunkFallback label="Loading tickets…" />}>
+                            <TicketsView
+                              trip={trip}
+                              destination={destination}
+                              activeTransport={activeTransport}
+                              options={activeTransportOptions}
+                              activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
+                              bookingStatus={booking.status}
+                              bookingPreview={booking.preview}
+                              bookingRef={booking.bookingRef}
+                              bookingError={booking.error}
+                              pendingConfirmation={ui.pendingConfirmation}
+                              onSelectMode={(mode) => {
+                                void runUiAction('showTransportOptions', { selectedMode: mode }, 'user');
+                                void emitUserIntent('user.transport.select', { mode });
+                              }}
+                              onRequestBookingPreview={handleRequestBookingPreview}
+                              onConfirmBooking={handleConfirmBooking}
+                              onRejectConfirmation={handleRejectConfirmation}
+                              onDismissBooking={dismissBooking}
+                              onGoExplore={() => handleSelectView('explore')}
+                              onOpenDocumentImport={() => setDocImportOpen(true)}
+                            />
+                          </Suspense>
                         ) : trip.view === 'stays' ? (
-                          <StaysView
-                            trip={trip}
-                            destination={destination}
-                            stayOptions={activeStayOptions}
-                            activeStay={activeStay}
-                            activeTransport={activeTransport}
-                            activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
-                            bookingStatus={booking.status}
-                            bookingRef={booking.bookingRef}
-                            onSelectStay={(style) => {
-                              void runUiAction('showHotels', { selectedStyle: style }, 'user');
-                              void emitUserIntent('user.stay.select', { style });
-                            }}
-                            onFocusMap={(stayId) => {
-                              void runUiAction('highlightLocation', { targetId: stayId }, 'user');
-                            }}
-                            onRequestBookingPreview={handleRequestBookingPreview}
-                            onGoExplore={() => handleSelectView('explore')}
-                          />
+                          <Suspense fallback={<ViewChunkFallback label="Loading stays…" />}>
+                            <StaysView
+                              trip={trip}
+                              destination={destination}
+                              stayOptions={activeStayOptions}
+                              activeStay={activeStay}
+                              activeTransport={activeTransport}
+                              activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
+                              bookingStatus={booking.status}
+                              bookingRef={booking.bookingRef}
+                              onSelectStay={(style) => {
+                                void runUiAction('showHotels', { selectedStyle: style }, 'user');
+                                void emitUserIntent('user.stay.select', { style });
+                              }}
+                              onFocusMap={(stayId) => {
+                                void runUiAction('highlightLocation', { targetId: stayId }, 'user');
+                              }}
+                              onRequestBookingPreview={handleRequestBookingPreview}
+                              onGoExplore={() => handleSelectView('explore')}
+                              onOpenDocumentImport={() => setDocImportOpen(true)}
+                            />
+                          </Suspense>
                         ) : trip.view === 'journal' && destination && activeTransport && activeStay ? (
                         <motion.div
                           key="view-journal"
@@ -859,44 +1068,48 @@ export default function App() {
                           transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
                           className="space-y-6"
                         >
-                          <JournalDocument
-                            trip={trip}
-                            destination={destination}
-                            experiences={activeExperiences}
-                            stops={itineraryStops}
-                            transport={activeTransport}
-                            stay={activeStay}
-                            budget={budget}
-                            pricingProvenance={pricingProvenance}
-                            isSavedTrip={isSavedTrip}
-                            onSaveTrip={saveCurrentTrip}
-                            onBackToEdit={() =>
-                              handleSelectView('itinerary')
-                            }
-                            onTogglePacking={(id) =>
-                              commitTrip(
-                                {
-                                  packingList: trip.packingList.map((i) =>
-                                    i.id === id ? { ...i, checked: !i.checked } : i
-                                  ),
-                                },
-                                'Toggled packing item',
-                                true
-                              )
-                            }
-                            onAddPackingItem={(label) =>
-                              commitTrip(
-                                {
-                                  packingList: [
-                                    ...trip.packingList,
-                                    { id: `custom-${Date.now()}`, label, group: 'Essentials', checked: false },
-                                  ],
-                                },
-                                'Added packing item',
-                                true
-                              )
-                            }
-                          />
+                          <Suspense fallback={<ViewChunkFallback label="Loading travel journal…" />}>
+                            <JournalDocument
+                              trip={trip}
+                              destination={destination}
+                              experiences={activeExperiences}
+                              stops={itineraryStops}
+                              transport={activeTransport}
+                              stay={activeStay}
+                              budget={budget}
+                              pricingProvenance={pricingProvenance}
+                              preferredLanguage={preferences.profile.preferredLanguage}
+                              sessionId={agent.sessionId}
+                              isSavedTrip={isSavedTrip}
+                              onSaveTrip={saveCurrentTrip}
+                              onBackToEdit={() =>
+                                handleSelectView('itinerary')
+                              }
+                              onTogglePacking={(id) =>
+                                commitTrip(
+                                  {
+                                    packingList: trip.packingList.map((i) =>
+                                      i.id === id ? { ...i, checked: !i.checked } : i
+                                    ),
+                                  },
+                                  'Toggled packing item',
+                                  true
+                                )
+                              }
+                              onAddPackingItem={(label) =>
+                                commitTrip(
+                                  {
+                                    packingList: [
+                                      ...trip.packingList,
+                                      { id: `custom-${Date.now()}`, label, group: 'Essentials', checked: false },
+                                    ],
+                                  },
+                                  'Added packing item',
+                                  true
+                                )
+                              }
+                            />
+                          </Suspense>
                           <BookingPreviewPanel
                             status={booking.status}
                             preview={booking.preview}
@@ -984,43 +1197,45 @@ export default function App() {
 
                         {trip.view === 'itinerary' && destination && activeTransport && activeStay ? (
                           <div className="space-y-4">
-                            <ItineraryPanel
-                              trip={trip}
-                              destination={{
-                                ...destination,
-                                transportOptions: activeTransportOptions,
-                                stayOptions: activeStayOptions,
-                              }}
-                              experiences={activeExperiences}
-                              stops={itineraryStops}
-                              transport={activeTransport}
-                              stay={activeStay}
-                              budget={budget}
-                              pricingProvenance={pricingProvenance}
-                              activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
-                              bookingStatus={booking.status}
-                              bookingRef={booking.bookingRef}
-                              onHoverStop={(id) => patchMap({ activeTargetId: id })}
-                              onMoveStop={handleMoveStop}
-                              onRemoveStop={(stopId) => {
-                                const found = itineraryStops.find((s) => s.id === stopId);
-                                if (found?.experienceId) handleToggleExperience(found.experienceId);
-                              }}
-                              onSelectTransport={(mode) => {
-                                void runUiAction('showTransportOptions', { selectedMode: mode }, 'user');
-                                void emitUserIntent('user.transport.select', { mode });
-                              }}
-                              onSelectStay={(style) => {
-                                void runUiAction('showHotels', { selectedStyle: style }, 'user');
-                                void emitUserIntent('user.stay.select', { style });
-                              }}
-                              onOpenAddExperience={() =>
-                                void runUiAction('generateItineraryView', { view: 'explore', phase: 'discovery' }, 'user')
-                              }
-                              onCompleteJournal={() =>
-                                handleSelectView('journal')
-                              }
-                            />
+                            <Suspense fallback={<ViewChunkFallback label="Loading itinerary…" />}>
+                              <ItineraryPanel
+                                trip={trip}
+                                destination={{
+                                  ...destination,
+                                  transportOptions: activeTransportOptions,
+                                  stayOptions: activeStayOptions,
+                                }}
+                                experiences={activeExperiences}
+                                stops={itineraryStops}
+                                transport={activeTransport}
+                                stay={activeStay}
+                                budget={budget}
+                                pricingProvenance={pricingProvenance}
+                                activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
+                                bookingStatus={booking.status}
+                                bookingRef={booking.bookingRef}
+                                onHoverStop={(id) => patchMap({ activeTargetId: id })}
+                                onMoveStop={handleMoveStop}
+                                onRemoveStop={(stopId) => {
+                                  const found = itineraryStops.find((s) => s.id === stopId);
+                                  if (found?.experienceId) handleToggleExperience(found.experienceId);
+                                }}
+                                onSelectTransport={(mode) => {
+                                  void runUiAction('showTransportOptions', { selectedMode: mode }, 'user');
+                                  void emitUserIntent('user.transport.select', { mode });
+                                }}
+                                onSelectStay={(style) => {
+                                  void runUiAction('showHotels', { selectedStyle: style }, 'user');
+                                  void emitUserIntent('user.stay.select', { style });
+                                }}
+                                onOpenAddExperience={() =>
+                                  void runUiAction('generateItineraryView', { view: 'explore', phase: 'discovery' }, 'user')
+                                }
+                                onCompleteJournal={() =>
+                                  handleSelectView('journal')
+                                }
+                              />
+                            </Suspense>
                             <div className="flex justify-end">
                               <button
                                 type="button"
@@ -1200,42 +1415,44 @@ export default function App() {
                             : 'min-h-0 flex-1 p-4 lg:p-5 lg:pl-0'
                         }
                       >
-                        <SafarMap
-                          destination={destination}
-                          candidateDestinations={trip.view === 'map' ? destinationList : candidateDestinations}
-                          experiences={
-                            trip.view === 'journal'
-                              ? mapExperiences.filter((e) => trip.selectedExperienceIds.includes(e.id))
-                              : mapExperiences
-                          }
-                          savedExperienceIds={trip.savedExperienceIds}
-                          selectedExperienceIds={trip.selectedExperienceIds}
-                          activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
-                          activeTransport={activeTransport && mapState.routePoints.length > 1 && mapState.showRoute
-                            ? { ...activeTransport, originHub: trip.origin, routePoints: mapState.routePoints } : activeTransport}
-                          activeStay={activeStay}
-                          showRoute={showRouteOnMap}
-                          changedIds={trip.lastChange?.affectedIds ?? []}
-                          dayFilter={trip.view === 'map' ? mapDayFilter : 'all'}
-                          availableDays={availableMapDays}
-                          onChangeDayFilter={setMapDayFilter}
-                          showLegend={trip.view === 'map'}
-                          onSelectDestination={handleSelectDestination}
-                          onSelectExperience={(exp: ExperienceItem, pt) => {
-                            patchMap({ activeTargetId: exp.id, pointerTarget: pt ?? null });
-                            if (trip.view === 'journal') {
-                              void emitUserIntent('user.map.select', { experienceId: exp.id });
-                            } else if (trip.view === 'map') {
-                              handleUserMessage(`Tell me about ${exp.title}`, 'action');
-                            } else {
-                              handleToggleExperience(exp.id);
-                              void runUiAction('highlightLocation', { targetId: exp.id, durationMs: 3000 }, 'user');
+                        <Suspense fallback={<ViewChunkFallback label="Loading map…" />}>
+                          <SafarMap
+                            destination={destination}
+                            candidateDestinations={trip.view === 'map' ? destinationList : candidateDestinations}
+                            experiences={
+                              trip.view === 'journal'
+                                ? mapExperiences.filter((e) => trip.selectedExperienceIds.includes(e.id))
+                                : mapExperiences
                             }
-                          }}
-                          onHoverTarget={(id, pt) =>
-                            patchMap({ activeTargetId: id, pointerTarget: pt ?? null })
-                          }
-                        />
+                            savedExperienceIds={trip.savedExperienceIds}
+                            selectedExperienceIds={trip.selectedExperienceIds}
+                            activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
+                            activeTransport={activeTransport && mapState.routePoints.length > 1 && mapState.showRoute
+                              ? { ...activeTransport, originHub: trip.origin, routePoints: mapState.routePoints } : activeTransport}
+                            activeStay={activeStay}
+                            showRoute={showRouteOnMap}
+                            changedIds={trip.lastChange?.affectedIds ?? []}
+                            dayFilter={trip.view === 'map' ? mapDayFilter : 'all'}
+                            availableDays={availableMapDays}
+                            onChangeDayFilter={setMapDayFilter}
+                            showLegend={trip.view === 'map'}
+                            onSelectDestination={handleSelectDestination}
+                            onSelectExperience={(exp: ExperienceItem, pt) => {
+                              patchMap({ activeTargetId: exp.id, pointerTarget: pt ?? null });
+                              if (trip.view === 'journal') {
+                                void emitUserIntent('user.map.select', { experienceId: exp.id });
+                              } else if (trip.view === 'map') {
+                                handleUserMessage(`Tell me about ${exp.title}`, 'action');
+                              } else {
+                                handleToggleExperience(exp.id);
+                                void runUiAction('highlightLocation', { targetId: exp.id, durationMs: 3000 }, 'user');
+                              }
+                            }}
+                            onHoverTarget={(id, pt) =>
+                              patchMap({ activeTargetId: id, pointerTarget: pt ?? null })
+                            }
+                          />
+                        </Suspense>
                       </div>
 
                       {/* In full Map view (or mobile Map pane), dock slim centered composer cleanly BELOW the map */}
@@ -1261,6 +1478,7 @@ export default function App() {
             savedExperienceIds={trip.savedExperienceIds}
             profile={preferences.profile}
             conversation={conversation.turns}
+            isGuestUser={isGuestUser}
             onLoadTrip={(loaded) => { handleInterrupt(); loadTrip(loaded); }}
             onDeleteTrip={(id) => deleteSavedTrip(id)}
             onAddSavedToTrip={(expId, destId) => {
@@ -1276,8 +1494,27 @@ export default function App() {
             onUpdateProfile={(patch) => updateProfile(patch)}
           />
 
+          <SarvamStackDrawer
+            open={sarvamDrawerOpen}
+            onClose={() => setSarvamDrawerOpen(false)}
+            health={sarvamHealth}
+            onRefreshHealth={setSarvamHealth}
+          />
+
+          <DocumentImportModal
+            open={docImportOpen}
+            onClose={() => setDocImportOpen(false)}
+            language={preferences.profile.preferredLanguage}
+            sessionId={agent.sessionId}
+            onAddBooking={handleImportBooking}
+          />
+
           {/* Dev-only Event Testing & State Inspector Panel */}
-          {IS_DEV && <DevEventPanel />}
+          {DevEventPanel && (
+            <Suspense fallback={null}>
+              <DevEventPanel />
+            </Suspense>
+          )}
 
           {analyzingPhoto && (
             <div

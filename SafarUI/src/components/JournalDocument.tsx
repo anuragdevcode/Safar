@@ -33,6 +33,9 @@ import {
 } from '../services/sarvam';
 import { SafarLogo } from './SafarLogo';
 import { PriceSourceBadge, SafeImage } from './PriceSourceBadge';
+import { DictateButton } from './DictateButton';
+import { TravelStoryStudio } from './TravelStoryStudio';
+import { CoworkBriefPanel } from './CoworkBriefPanel';
 
 interface JournalDocumentProps {
   trip: TripState;
@@ -43,6 +46,8 @@ interface JournalDocumentProps {
   stay: StayOption;
   budget: BudgetBreakdown;
   pricingProvenance?: Provenance;
+  preferredLanguage?: LanguageCode;
+  sessionId?: string;
   onTogglePacking: (id: string) => void;
   onAddPackingItem: (label: string) => void;
   onSaveTrip: () => void;
@@ -114,6 +119,8 @@ export function JournalDocument({
   stay,
   budget,
   pricingProvenance,
+  preferredLanguage = 'en-IN',
+  sessionId = 'demo-session',
   onTogglePacking,
   onAddPackingItem,
   onSaveTrip,
@@ -123,7 +130,7 @@ export function JournalDocument({
   const [newItem, setNewItem] = useState('');
   const [copied, setCopied] = useState(false);
 
-  const [selectedLang, setSelectedLang] = useState<LanguageCode>('en-IN');
+  const [selectedLang, setSelectedLang] = useState<LanguageCode>(preferredLanguage);
   const [showTranslated, setShowTranslated] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [translateError, setTranslateError] = useState<string | null>(null);
@@ -280,7 +287,7 @@ export function JournalDocument({
     const res = await translateJournalPlan(
       {
         targetLanguage: nextLang,
-        sourceLanguage: 'en-IN',
+        sourceLanguage: 'auto',
         mode: 'modern-colloquial',
         title: englishPlanTitle,
         stops: stops.slice(0, 30).map((s) => ({
@@ -305,6 +312,16 @@ export function JournalDocument({
       setTranslateError(res.error);
     }
   };
+
+  useEffect(() => {
+    setSelectedLang(preferredLanguage);
+    if (preferredLanguage !== 'en-IN') {
+      void handleLanguageChange(preferredLanguage);
+    } else {
+      setShowTranslated(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preferredLanguage]);
 
   const handleToggleRecap = async () => {
     if (recapState !== 'idle') {
@@ -894,7 +911,7 @@ export function JournalDocument({
             onAddPackingItem(newItem.trim());
             setNewItem('');
           }}
-          className="no-print flex max-w-[420px] items-center gap-2"
+          className="no-print flex max-w-[520px] items-center gap-2"
         >
           <input
             type="text"
@@ -903,6 +920,13 @@ export function JournalDocument({
             placeholder="Add an item to pack..."
             aria-label="Add packing item"
             className="h-9 flex-1 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-4 text-[0.875rem]"
+          />
+          <DictateButton
+            language={selectedLang}
+            sessionId={sessionId}
+            compact
+            label="Dictate packing item"
+            onResult={(text) => setNewItem((prev) => (prev ? `${prev.trim()} ${text}` : text))}
           />
           <button
             type="submit"
@@ -914,6 +938,21 @@ export function JournalDocument({
           </button>
         </form>
       </section>
+
+      {/* 7. Travel Story Studio — Sarvam Content Studio (Consented Cloning + Cost-Guarded Dubbing) */}
+      <TravelStoryStudio
+        sessionId={sessionId}
+        language={selectedLang}
+        journalSummaryText={`${englishPlanTitle} ${destination.tagline} From ${trip.origin} for ${trip.travellers} travellers in ${trip.month}. Estimated ${formatINR(budget.totalPerPerson)} per person. Highlights: ${stops.slice(0, 6).map((s) => s.title).join(', ')}.`}
+      />
+
+      {/* 8. Group Trip Brief — Sarvam Cowork Managed Agent + Tool Trace + WhatsApp Draft */}
+      <CoworkBriefPanel
+        sessionId={sessionId}
+        travellersCount={trip.travellers}
+        language={selectedLang}
+        destinationName={destination.name}
+      />
     </article>
   );
 }

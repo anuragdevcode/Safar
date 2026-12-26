@@ -2,16 +2,21 @@ import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   ArrowUp,
+  FileUp,
   ImagePlus,
   Link2,
   MessageSquare,
   Plus,
+  Sparkles,
   Square,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import type { LanguageCode } from '../constants/languages';
+import { getStrings } from '../constants/i18n';
 import { VoiceControls, type Controls } from './VoiceControls';
 import { VoiceCompanion } from './VoiceCompanion';
+import { DictateButton } from './DictateButton';
 import type { CompanionState } from '../types/trip';
 
 interface CompanionDockProps {
@@ -26,6 +31,8 @@ interface CompanionDockProps {
   quickPrompts: string[];
   showQuickPrompts?: boolean;
   centered?: boolean;
+  language: LanguageCode;
+  sessionId: string;
   onInputChange: (val: string) => void;
   onSubmitText: (text: string) => void;
   voice: Controls | null;
@@ -33,6 +40,8 @@ interface CompanionDockProps {
   onInterrupt: () => void;
   onToggleTts: () => void;
   onUploadInspiration: (file: File) => void;
+  onOpenDocumentImport: () => void;
+  onOpenCoworkBrief: () => void;
   onSubmitLink?: (url: string) => void;
   onOpenTranscript: () => void;
 }
@@ -65,6 +74,8 @@ export function CompanionDock({
   quickPrompts,
   showQuickPrompts = false,
   centered = false,
+  language,
+  sessionId,
   onInputChange,
   onSubmitText,
   voice,
@@ -72,15 +83,26 @@ export function CompanionDock({
   onInterrupt,
   onToggleTts,
   onUploadInspiration,
+  onOpenDocumentImport,
+  onOpenCoworkBrief,
   onSubmitLink,
   onOpenTranscript,
 }: CompanionDockProps) {
+  const t = getStrings(language);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [linkMode, setLinkMode] = useState(false);
+
+  const activeVoiceLabels: Partial<Record<CompanionState, string>> = {
+    listening: t.listening,
+    understanding: t.understanding,
+    researching: t.researching,
+    speaking: t.speaking,
+    awaiting_confirmation: 'Waiting for your confirmation',
+  };
 
   // Auto-grow textarea cleanly up to 4 lines (~120px)
   useEffect(() => {
@@ -125,7 +147,7 @@ export function CompanionDock({
     liveTranscript
       ? `“${liveTranscript}”`
       : companionState !== 'idle' && companionState !== 'interrupted' && companionState !== 'error_recovery'
-        ? ACTIVE_VOICE_LABELS[companionState] ?? ''
+        ? activeVoiceLabels[companionState] ?? ACTIVE_VOICE_LABELS[companionState] ?? ''
         : '';
 
   const visiblePrompts =
@@ -152,7 +174,7 @@ export function CompanionDock({
           centered ? 'mx-auto w-full max-w-[720px]' : 'w-full lg:px-7'
         }`}
       >
-        {voice && <div className="mb-2"><VoiceControls voice={voice} /></div>}
+        {voice && <div className="mb-2"><VoiceControls voice={voice} sessionId={sessionId} /></div>}
         {/* Live voice/researching status pill (only rendered when active — never duplicates idle reply) */}
         <AnimatePresence initial={false}>
           {activeLiveBanner && (!voice || liveTranscript) && (
@@ -251,10 +273,10 @@ export function CompanionDock({
             }}
             placeholder={
               linkMode
-                ? 'Paste a travel link…'
+                ? t.linkPlaceholder
                 : companionState === 'listening'
-                  ? 'Listening…'
-                  : 'Ask Safar anything…'
+                  ? t.listening
+                  : t.askPlaceholder
             }
             aria-label="Message Safar"
             className="max-h-[120px] min-h-[40px] flex-1 resize-none bg-transparent py-2.5 text-[0.9375rem] leading-[1.4] text-[var(--color-ink)] placeholder:text-[var(--color-muted)] focus:outline-none safar-scroll"
@@ -263,7 +285,7 @@ export function CompanionDock({
           <input
             ref={fileRef}
             type="file"
-            accept="image/*"
+            accept="image/jpeg,image/png,image/webp"
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0];
@@ -272,15 +294,27 @@ export function CompanionDock({
             }}
           />
 
-          {/* Progressive-disclosure `+` menu (photo, link, TTS toggle, conversation history) */}
+          <div className="shrink-0 pb-1">
+            <DictateButton
+              language={language}
+              sessionId={sessionId}
+              compact
+              label={t.dictate}
+              onResult={(text) =>
+                onInputChange(inputValue ? `${inputValue.trim()} ${text}` : text)
+              }
+            />
+          </div>
+
+          {/* Progressive-disclosure `+` menu (photo, doc AI, link, cowork brief, TTS toggle, history) */}
           <div ref={menuRef} className="relative shrink-0 pb-1">
             <button
               type="button"
               onClick={() => setMenuOpen((v) => !v)}
               aria-expanded={menuOpen}
               aria-haspopup="menu"
-              aria-label="More input options"
-              title="Add photo, link, or view history"
+              aria-label={t.moreOptions}
+              title={t.moreOptions}
               className={`inline-flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
                 menuOpen || linkMode
                   ? 'bg-[var(--color-surface)] text-[var(--color-ink)]'
@@ -301,8 +335,20 @@ export function CompanionDock({
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: 4, scale: 0.97 }}
                   transition={{ duration: 0.14 }}
-                  className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[216px] rounded-[var(--radius-lg)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] p-1.5 shadow-[var(--shadow-float)]"
+                  className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[238px] rounded-[var(--radius-lg)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] p-1.5 shadow-[var(--shadow-float)]"
                 >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onOpenDocumentImport();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-3 py-2 text-left text-[0.8125rem] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
+                  >
+                    <FileUp className="h-4 w-4 text-[var(--color-ink-secondary)]" aria-hidden="true" />
+                    {t.importTicket}
+                  </button>
                   <button
                     type="button"
                     role="menuitem"
@@ -313,8 +359,11 @@ export function CompanionDock({
                     className="flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-3 py-2 text-left text-[0.8125rem] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
                   >
                     <ImagePlus className="h-4 w-4 text-[var(--color-ink-secondary)]" aria-hidden="true" />
-                    Upload photo
+                    <span>{t.uploadPhoto}</span>
                   </button>
+                  <p className="px-3 pb-1.5 text-[0.65rem] text-[var(--color-muted)]">
+                    {t.heicHint}
+                  </p>
                   <button
                     type="button"
                     role="menuitem"
@@ -326,7 +375,19 @@ export function CompanionDock({
                     className="flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-3 py-2 text-left text-[0.8125rem] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
                   >
                     <Link2 className="h-4 w-4 text-[var(--color-ink-secondary)]" aria-hidden="true" />
-                    {linkMode ? 'Cancel link mode' : 'Paste travel link'}
+                    {linkMode ? t.cancelLinkMode : t.pasteLink}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onOpenCoworkBrief();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-3 py-2 text-left text-[0.8125rem] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
+                  >
+                    <Sparkles className="h-4 w-4 text-[var(--color-accent-text)]" aria-hidden="true" />
+                    {t.coworkBrief}
                   </button>
                   <button
                     type="button"
@@ -343,7 +404,7 @@ export function CompanionDock({
                       ) : (
                         <VolumeX className="h-4 w-4 text-[var(--color-ink-secondary)]" aria-hidden="true" />
                       )}
-                      Read text replies aloud
+                      {t.readAloud}
                     </span>
                     <span className="font-eyebrow text-[0.58rem] text-[var(--color-muted)]">
                       {ttsEnabled ? 'On' : 'Off'}
@@ -360,7 +421,7 @@ export function CompanionDock({
                     className="flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-3 py-2 text-left text-[0.8125rem] text-[var(--color-ink)] hover:bg-[var(--color-surface)]"
                   >
                     <MessageSquare className="h-4 w-4 text-[var(--color-ink-secondary)]" aria-hidden="true" />
-                    Conversation history
+                    {t.history}
                   </button>
                 </motion.div>
               )}

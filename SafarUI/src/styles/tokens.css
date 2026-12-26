@@ -74,10 +74,10 @@
   --color-map-road: #e3dcd0;
   --color-attribution-bg: rgba(252, 251, 247, 0.86);
 
-  /* 3-Voice Editorial Typography System */
+  /* 3-Voice Editorial Typography System + full Indic script fallback stack */
   --font-logo: 'Bodoni Moda', 'Didot', Georgia, serif;
-  --font-serif: 'Instrument Serif', Georgia, serif;
-  --font-sans: 'Urbanist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-serif: 'Instrument Serif', 'Noto Sans Devanagari', 'Noto Sans Bengali', 'Noto Sans Tamil', 'Noto Sans Telugu', 'Noto Sans Gujarati', 'Noto Sans Kannada', 'Noto Sans Malayalam', 'Noto Sans Gurmukhi', 'Noto Sans Oriya', Georgia, serif;
+  --font-sans: 'Urbanist', 'Noto Sans Devanagari', 'Noto Sans Bengali', 'Noto Sans Tamil', 'Noto Sans Telugu', 'Noto Sans Gujarati', 'Noto Sans Kannada', 'Noto Sans Malayalam', 'Noto Sans Gurmukhi', 'Noto Sans Oriya', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
 
   /* App Type Scale */

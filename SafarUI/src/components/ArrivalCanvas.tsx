@@ -1,9 +1,15 @@
 import { useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { ArrowUpRight, ImagePlus, Link2, Mic, Send, TrendingUp } from 'lucide-react';
+import { ArrowUpRight, FileUp, Globe, ImagePlus, Link2, Mic, Send, TrendingUp } from 'lucide-react';
+import { SUPPORTED_LANGUAGES, type LanguageCode } from '../constants/languages';
+import { getStrings } from '../constants/i18n';
+import type { SarvamHealthPayload } from '../services/sarvamProducts';
 import { VoiceControls, type Controls } from './VoiceControls';
 import { VoiceCompanion } from './VoiceCompanion';
 import { SafarLogo } from './SafarLogo';
+import { DictateButton } from './DictateButton';
+import { SarvamProductStrip } from './SarvamStackDrawer';
+import { VoiceConciergeButton } from './VoiceConciergeButton';
 import type { CompanionState } from '../types/trip';
 
 interface ArrivalCanvasProps {
@@ -12,22 +18,22 @@ interface ArrivalCanvasProps {
   liveTranscript: string;
   latestReply: string;
   inputValue: string;
+  sessionId: string;
+  language: LanguageCode;
+  health: SarvamHealthPayload | null;
+  onChangeLanguage: (lang: LanguageCode) => void;
   onInputChange: (val: string) => void;
   onSubmitText: (text: string) => void;
   voice: Controls | null;
   onToggleMic: () => void;
   onUploadInspiration: (file: File) => void;
+  onOpenDocumentImport: () => void;
+  onOpenSarvamDrawer: () => void;
   onSubmitLink: (url: string) => void;
   errorBanner: string | null;
   onDismissError: () => void;
   voiceSupported: boolean;
 }
-
-const STARTERS = [
-  { label: 'Plan a trip to Rishikesh', prompt: "We're planning a trip to Rishikesh." },
-  { label: '₹6,000 and a free weekend', prompt: 'I have ₹6,000 and a free weekend. Where should I go?' },
-  { label: 'Coast inspiration link', prompt: 'https://safar.example/gokarna-cliff-trail-beach' },
-];
 
 export function ArrivalCanvas({
   companionState,
@@ -35,18 +41,31 @@ export function ArrivalCanvas({
   liveTranscript,
   latestReply,
   inputValue,
+  sessionId,
+  language,
+  health,
+  onChangeLanguage,
   onInputChange,
   onSubmitText,
   voice,
   onToggleMic,
   onUploadInspiration,
+  onOpenDocumentImport,
+  onOpenSarvamDrawer,
   onSubmitLink,
   errorBanner,
   onDismissError,
   voiceSupported,
 }: ArrivalCanvasProps) {
+  const t = getStrings(language);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [linkMode, setLinkMode] = useState(false);
+
+  const starters = [
+    { label: t.starterRishikesh, prompt: "We're planning a trip to Rishikesh." },
+    { label: t.starterBudget, prompt: 'I have ₹6,000 and a free weekend. Where should I go?' },
+    { label: t.starterCoast, prompt: 'https://en.wikivoyage.org/wiki/Gokarna' },
+  ];
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -100,12 +119,37 @@ export function ArrivalCanvas({
 
       {/* Subtle corner editorial index marks removed for a cleaner Arrival canvas */}
 
-      <div className="relative z-10 flex w-full max-w-[620px] flex-col items-center text-center">
+      {/* Top-right compact language & concierge bar */}
+      <div className="no-print absolute right-4 top-3.5 z-20 flex items-center gap-2">
+        <VoiceConciergeButton
+          sessionId={sessionId}
+          language={language}
+          onStartDualBrainVoice={onToggleMic}
+          compact
+        />
+        <label className="safar-glass inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] px-2.5 text-[0.72rem] font-medium text-[var(--color-ink)]">
+          <Globe className="h-3.5 w-3.5 text-[var(--color-ink-secondary)]" aria-hidden="true" />
+          <select
+            value={language}
+            onChange={(e) => onChangeLanguage(e.target.value as LanguageCode)}
+            aria-label="Interface language"
+            className="bg-transparent pr-0.5 text-[0.72rem] font-medium text-[var(--color-ink)] focus:outline-none"
+          >
+            {SUPPORTED_LANGUAGES.map((lang) => (
+              <option key={lang.code} value={lang.code}>
+                {lang.nativeName} · {lang.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="relative z-10 flex w-full max-w-[640px] flex-col items-center text-center">
         {/* Centered Brand Wordmark & AI Travel Agent eyebrow */}
         <div className="mb-3 flex flex-col items-center gap-1.5 text-[var(--color-ink)]">
           <SafarLogo size="sm" />
           <span className="font-eyebrow text-[var(--color-ink-secondary)]">
-            Your AI Travel Agent
+            {t.aiTravelAgent}
           </span>
         </div>
 
@@ -114,10 +158,10 @@ export function ArrivalCanvas({
           className="font-editorial leading-[0.98] text-[var(--color-ink)] mb-2"
           style={{ fontSize: 'var(--text-display)' }}
         >
-          Where to next?
+          {t.whereToNext}
         </h1>
-        <p className="mb-7 max-w-[44ch] text-[0.9375rem] text-[var(--color-ink-secondary)]">
-          Tell me what kind of trip you’re dreaming of.
+        <p className="mb-6 max-w-[46ch] text-[0.9375rem] text-[var(--color-ink-secondary)]">
+          {t.arrivalSubtitle}
         </p>
 
         {/* Beloved glossy frosted-glass Voice Companion compass — UNCHANGED component */}
@@ -133,7 +177,7 @@ export function ArrivalCanvas({
 
         {/* Live spoken caption or subtle instruction */}
         <div className="min-h-[28px] mb-5 max-w-[46ch]">
-          {voice && <VoiceControls voice={voice} />}
+          {voice && <VoiceControls voice={voice} sessionId={sessionId} />}
           {liveTranscript ? (
             <motion.p
               key={liveTranscript}
@@ -148,10 +192,10 @@ export function ArrivalCanvas({
           ) : !voice && (
             <p className="text-[0.875rem] text-[var(--color-ink-secondary)]">
               {companionState === 'listening'
-                ? 'Listening — speak naturally about where you want to go.'
+                ? t.listeningHint
                 : voiceSupported
-                  ? 'Tap the compass for a hands-free conversation, or type below.'
-                  : 'Voice capture unavailable here — type naturally or pick a starter.'}
+                  ? t.tapCompassHint
+                  : t.voiceUnavailableHint}
             </p>
           )}
         </div>
@@ -160,7 +204,7 @@ export function ArrivalCanvas({
         {errorBanner && (
           <div
             role="status"
-            className="mb-4 flex w-full max-w-[520px] items-start justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-3.5 py-2.5 text-left text-[0.8125rem] text-[var(--color-warning)]"
+            className="mb-4 flex w-full max-w-[540px] items-start justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-3.5 py-2.5 text-left text-[0.8125rem] text-[var(--color-warning)]"
           >
             <span>{errorBanner}</span>
             <button
@@ -176,7 +220,7 @@ export function ArrivalCanvas({
         {/* Warm ivory frosted input dock with obsidian circular mic button */}
         <form
           onSubmit={handleSubmit}
-          className="safar-glass-strong flex w-full max-w-[540px] items-center gap-2 rounded-[var(--radius-full)] p-1.5 focus-within:border-[var(--color-ink)]"
+          className="safar-glass-strong flex w-full max-w-[560px] items-center gap-1.5 rounded-[var(--radius-full)] p-1.5 focus-within:border-[var(--color-ink)]"
         >
           <button
             type="button"
@@ -195,11 +239,7 @@ export function ArrivalCanvas({
             type="text"
             value={inputValue}
             onChange={(e) => onInputChange(e.target.value)}
-            placeholder={
-              linkMode
-                ? 'Paste a travel link or reel URL...'
-                : 'Just ask or say it…'
-            }
+            placeholder={linkMode ? t.linkPlaceholder : t.arrivalPlaceholder}
             aria-label="Conversation input"
             className="h-10 min-w-0 flex-1 bg-transparent px-1.5 text-[0.9375rem] text-[var(--color-ink)] placeholder:text-[var(--color-muted)] focus:outline-none"
           />
@@ -207,7 +247,7 @@ export function ArrivalCanvas({
           <input
             ref={fileRef}
             type="file"
-            accept="image/*"
+            accept="image/jpeg,image/png,image/webp"
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0];
@@ -216,11 +256,29 @@ export function ArrivalCanvas({
             }}
           />
 
+          <DictateButton
+            language={language}
+            sessionId={sessionId}
+            compact
+            label={t.dictate}
+            onResult={(text) => onInputChange(inputValue ? `${inputValue.trim()} ${text}` : text)}
+          />
+
+          <button
+            type="button"
+            onClick={onOpenDocumentImport}
+            title={t.importTicket}
+            aria-label={t.importTicket}
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--color-ink-secondary)] transition-colors hover:bg-[var(--color-surface)] hover:text-[var(--color-ink)]"
+          >
+            <FileUp className="h-4 w-4" aria-hidden="true" />
+          </button>
+
           <button
             type="button"
             onClick={() => fileRef.current?.click()}
-            title="Plan from a destination photo"
-            aria-label="Upload inspiration photo"
+            title={`${t.uploadPhoto} — ${t.heicHint}`}
+            aria-label={t.uploadPhoto}
             className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--color-ink-secondary)] transition-colors hover:bg-[var(--color-surface)] hover:text-[var(--color-ink)]"
           >
             <ImagePlus className="h-4 w-4" aria-hidden="true" />
@@ -229,7 +287,7 @@ export function ArrivalCanvas({
           <button
             type="button"
             onClick={() => setLinkMode((v) => !v)}
-            title="Paste a travel link"
+            title={t.pasteLink}
             aria-label="Toggle travel link input"
             className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors ${
               linkMode
@@ -243,16 +301,20 @@ export function ArrivalCanvas({
           <button
             type="submit"
             disabled={!inputValue.trim()}
-            aria-label="Send message"
+            aria-label={t.sendMessage}
             className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--color-surface)] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-ink)] hover:text-[var(--color-paper-raised)] disabled:opacity-40"
           >
             <Send className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </form>
 
+        <p className="mt-2 text-[0.7rem] text-[var(--color-muted)]">
+          {t.heicHint}
+        </p>
+
         {/* Quiet editorial starters */}
-        <div className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[0.8125rem] text-[var(--color-ink)]/80">
-          {STARTERS.map((s) => (
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[0.8125rem] text-[var(--color-ink)]/80">
+          {starters.map((s) => (
             <button
               key={s.label}
               type="button"
@@ -268,16 +330,21 @@ export function ArrivalCanvas({
         </div>
 
         {/* Trending inspiration chip */}
-        <div className="mt-9">
+        <div className="mt-7">
           <button
             type="button"
             onClick={() => onSubmitText('Plan a trip to Japan.')}
             className="safar-glass inline-flex items-center gap-2 rounded-[var(--radius-full)] px-4 py-2 text-[0.8125rem] text-[var(--color-ink-secondary)] transition-colors hover:border-[var(--color-ink)] hover:text-[var(--color-ink)]"
           >
             <TrendingUp className="h-3.5 w-3.5 text-[var(--color-forest-text)]" aria-hidden="true" />
-            <span className="font-eyebrow text-[0.6rem] text-[var(--color-muted)]">Trending</span>
+            <span className="font-eyebrow text-[0.6rem] text-[var(--color-muted)]">{t.trending}</span>
             <span className="font-medium text-[var(--color-ink)]">Trip to Japan</span>
           </button>
+        </div>
+
+        {/* Compact 11-Sarvam-product strip visible on arrival */}
+        <div className="mt-8 w-full max-w-[580px] rounded-[var(--radius-xl)] border border-[var(--color-border-strong)]/70 bg-[var(--color-paper-raised)]/70 px-4 py-3 backdrop-blur-sm">
+          <SarvamProductStrip health={health} compact onInspect={onOpenSarvamDrawer} />
         </div>
       </div>
     </motion.section>

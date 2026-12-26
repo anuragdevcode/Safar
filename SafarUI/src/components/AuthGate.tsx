@@ -1,34 +1,49 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import App from '../App';
+import { getStrings } from '../constants/i18n';
 import { fetchAuthStatus, logoutSession, type AuthStatus, type AuthUser } from '../services/auth';
+import { fetchSarvamHealth, type SarvamHealthPayload } from '../services/sarvamProducts';
 import { disposeRealtimeTransport } from '../services/intentRouter';
+import { useSafarStore } from '../store/useSafarStore';
 import { LoginPage } from './LoginPage';
 import { SafarLogo } from './SafarLogo';
+import { SarvamProductStrip, SarvamStackDrawer } from './SarvamStackDrawer';
 
 /**
- * Checks session status once on load, renders LoginPage when unauthenticated,
- * and transitions smoothly into App once signed in (preventing unauthenticated API traffic).
+ * Checks session status once on load while immediately showing Safar's New Year
+ * resolution pitch and 11-Sarvam-product strip (even during Render free-tier wake-up).
+ * Guests enter via one-click POST /api/auth/guest; invite/admin login stays optional.
  */
 export function AuthGate() {
   const [status, setStatus] = useState<AuthStatus | null>(null);
+  const [health, setHealth] = useState<SarvamHealthPayload | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [slowWake, setSlowWake] = useState(false);
+
+  const preferredLanguage = useSafarStore((s) => s.preferences.profile.preferredLanguage);
+  const updateProfile = useSafarStore((s) => s.updateProfile);
+  const t = getStrings(preferredLanguage);
 
   const checkSession = useCallback(async () => {
     try {
       setError(null);
       setSlowWake(false);
-      const data = await fetchAuthStatus();
+      const [data, hRes] = await Promise.all([
+        fetchAuthStatus(),
+        fetchSarvamHealth(),
+      ]);
       setStatus(data);
+      if (hRes.ok) setHealth(hRes.data);
     } catch (err) {
       setError(
         err instanceof Error && err.message.includes('wake up')
           ? err.message
-          : 'Cannot reach Safar server. Please retry.',
+          : t.errorReachServer,
       );
     }
-  }, []);
+  }, [t.errorReachServer]);
 
   useEffect(() => {
     void checkSession();
@@ -81,11 +96,15 @@ export function AuthGate() {
             authenticated: true,
             authRequired: true,
             signupEnabled: false,
+            demoGuestEnabled: true,
             ownerName: user.name,
             contactHint: '',
             user,
           },
     );
+    void fetchSarvamHealth().then((r) => {
+      if (r.ok) setHealth(r.data);
+    });
   }, []);
 
   return (
@@ -98,9 +117,22 @@ export function AuthGate() {
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.24 }}
-            className="safar-sunwash flex min-h-[100dvh] w-full flex-col items-center justify-center gap-4 px-6 text-[var(--color-ink)]"
+            className="safar-sunwash flex min-h-[100dvh] w-full flex-col items-center justify-center gap-5 px-6 text-center text-[var(--color-ink)]"
           >
             <SafarLogo size="md" />
+            <div className="max-w-[460px] space-y-2">
+              <p className="font-editorial text-[2rem] leading-tight text-[var(--color-ink)]">
+                {t.welcomeTitle}
+              </p>
+              <p className="text-[0.9rem] leading-relaxed text-[var(--color-ink-secondary)]">
+                {t.resolutionPitch}
+              </p>
+            </div>
+
+            <div className="w-full max-w-[520px] rounded-[var(--radius-xl)] border border-[var(--color-border-strong)]/80 bg-[var(--color-paper-raised)]/75 p-4 backdrop-blur-sm">
+              <SarvamProductStrip health={health} compact />
+            </div>
+
             {error ? (
               <div className="flex flex-col items-center gap-2 text-center">
                 <p className="text-[0.875rem] text-[var(--color-ink-secondary)]">{error}</p>
@@ -109,22 +141,22 @@ export function AuthGate() {
                   onClick={() => void checkSession()}
                   className="rounded-[var(--radius-full)] border border-[var(--color-ink)] px-4 py-1.5 text-[0.8125rem] font-medium hover:bg-[var(--color-ink)] hover:text-[var(--color-paper-raised)]"
                 >
-                  Retry
+                  {t.retry}
                 </button>
               </div>
             ) : (
               <div className="flex flex-col items-center gap-1.5 text-center">
                 <p className="font-eyebrow text-[var(--color-muted)]">
-                  {slowWake ? 'Waking up Safar’s server…' : 'Checking access…'}
+                  {slowWake ? t.wakingServer : t.checkingAccess}
                 </p>
                 {slowWake && (
                   <motion.p
                     initial={{ opacity: 0, y: 4 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
-                    className="max-w-[34ch] text-[0.8125rem] leading-relaxed text-[var(--color-ink-secondary)]"
+                    className="max-w-[38ch] text-[0.8125rem] leading-relaxed text-[var(--color-ink-secondary)]"
                   >
-                    Free tier takes ~20–30s on first visit — hang tight, your workspace is almost ready.
+                    {t.coldStartNote}
                   </motion.p>
                 )}
               </div>
@@ -135,6 +167,11 @@ export function AuthGate() {
             key="auth-login"
             ownerName={status.ownerName}
             contactHint={status.contactHint}
+            demoGuestEnabled={status.demoGuestEnabled ?? true}
+            health={health}
+            language={preferredLanguage}
+            onChangeLanguage={(lang) => updateProfile({ preferredLanguage: lang })}
+            onInspectStack={() => setDrawerOpen(true)}
             onSuccess={handleLoginSuccess}
           />
         ) : (
@@ -146,10 +183,20 @@ export function AuthGate() {
             transition={{ duration: 0.36, ease: [0.22, 1, 0.36, 1] }}
             className="min-h-[100dvh]"
           >
-            <App />
+            <App
+              initialHealth={health}
+              isGuestUser={Boolean(status.user?.isGuest || status.user?.role === 'guest')}
+            />
           </motion.div>
         )}
       </AnimatePresence>
+
+      <SarvamStackDrawer
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        health={health}
+        onRefreshHealth={setHealth}
+      />
     </MotionConfig>
   );
 }
