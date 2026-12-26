@@ -15,6 +15,7 @@ import {
   normalizeSplitBill,
   type CoworkBriefResult,
 } from '../services/sarvamProducts';
+import { BriefMarkdown } from './BriefMarkdown';
 
 interface CoworkBriefPanelProps {
   sessionId: string;
@@ -286,15 +287,13 @@ export function CoworkBriefPanel({
             </div>
           )}
 
-          {/* Brief Markdown rendered safely as text blocks */}
+          {/* Brief Markdown rendered safely as formatted React JSX blocks */}
           {result.brief_markdown && (
             <div className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-canvas)] p-4">
               <p className="font-eyebrow mb-2 text-[0.58rem] text-[var(--color-muted)]">
                 Coordinator Brief
               </p>
-              <div className="whitespace-pre-wrap text-[0.83rem] leading-relaxed text-[var(--color-ink)]">
-                {result.brief_markdown}
-              </div>
+              <BriefMarkdown content={result.brief_markdown} />
             </div>
           )}
 

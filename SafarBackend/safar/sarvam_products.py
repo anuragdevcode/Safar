@@ -23,6 +23,7 @@ import re
 import secrets
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -76,6 +77,10 @@ _CURRENCY_NUM_RE = re.compile(
     re.IGNORECASE,
 )
 _LARGE_PLAIN_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]{4,7})(?!\d)")
+_NON_CURRENCY_UNIT_AFTER_RE = re.compile(
+    r"^\s*(?:mah|ml|kg|km|hrs?|hours?|mins?|minutes?|am|pm|gb|mb|tb|mp|ft|cm|mm|m|g|w|v)\b",
+    re.IGNORECASE,
+)
 _NEGATION_RE = re.compile(
     r"\b(do not|don't|dont|not agree|disagree|refuse|never|no consent|cannot|won't)\b",
     re.IGNORECASE,
@@ -207,6 +212,41 @@ def to_od_in(code: str | None) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _sanitize_error_reason(raw: str | None) -> str:
+    """Return a short PII- and secret-scrubbed error summary safe for logs and trace entries."""
+    if not raw:
+        return ""
+    text = str(raw)
+    key = _api_key()
+    if key:
+        text = text.replace(key, "[REDACTED]")
+    text, _ = scrub_pii(text)
+    return " ".join(text.split())[:160]
+
+
+def _http_error_summary(resp: httpx.Response, fallback: str) -> str:
+    """Extract a concise sanitized HTTP status + error message from an upstream response."""
+    detail = ""
+    if resp.content:
+        try:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                for key in ("detail", "message", "error", "code"):
+                    val = payload.get(key)
+                    if isinstance(val, str) and val.strip():
+                        detail = val.strip()
+                        break
+                    if isinstance(val, dict):
+                        nested = val.get("message") or val.get("detail") or val.get("code")
+                        if isinstance(nested, str) and nested.strip():
+                            detail = nested.strip()
+                            break
+        except ValueError:
+            detail = resp.text[:160]
+    clean = _sanitize_error_reason(detail or fallback)
+    return f"HTTP {resp.status_code}: {clean}" if clean else f"HTTP {resp.status_code}"
+
+
 def record_trace(
     *,
     product: str,
@@ -215,6 +255,7 @@ def record_trace(
     latency_ms: float,
     status: str | int,
     fallback: bool = False,
+    error: str | None = None,
 ) -> dict[str, Any]:
     """Record a sanitized call trace entry in the last-50 ring buffer."""
     entry: dict[str, Any] = {
@@ -226,6 +267,9 @@ def record_trace(
         "fallback": bool(fallback),
         "ts": datetime.now(UTC).isoformat(),
     }
+    clean_error = _sanitize_error_reason(error)
+    if clean_error:
+        entry["error"] = clean_error
     with _TRACE_LOCK:
         _TRACE_BUFFER.appendleft(entry)
     return dict(entry)
@@ -1888,16 +1932,51 @@ COWORK_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+COWORK_MODEL = "sarvam-105b"
+COWORK_SETTINGS: dict[str, Any] = {
+    "version": 1,
+    "model": COWORK_MODEL,
+    "temperature": 0.2,
+    "max_output_tokens": 1200,
+    "limits": {
+        "max_turns": 6,
+        "max_tool_calls_per_turn": 6,
+        "max_tokens_per_turn": 80_000,
+    },
+    "builtin_tools": {
+        "web_search": False,
+        "sandbox": False,
+        "code_mode": False,
+        "todo": False,
+        "schedules": False,
+        "clarify": False,
+        "subagents": False,
+    },
+    "function_timeout_seconds": 30,
+    "functions": [tool["function"] for tool in COWORK_TOOLS],
+}
+
+
 def _cowork_spec_hash() -> str:
     payload = json.dumps(
         {
             "instructions": COWORK_INSTRUCTIONS,
-            "tools": COWORK_TOOLS,
-            "model": "sarvam-105b",
+            "settings": COWORK_SETTINGS,
         },
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+
+
+def _extract_context_numbers(text: str) -> set[int]:
+    nums: set[int] = set()
+    if not text:
+        return nums
+    for raw in _CURRENCY_NUM_RE.findall(text):
+        nums.add(int(raw.replace(",", "")))
+    for raw in _LARGE_PLAIN_NUM_RE.findall(text):
+        nums.add(int(raw.replace(",", "")))
+    return nums
 
 
 def _allowed_numbers_from_trip(
@@ -1937,33 +2016,41 @@ def _allowed_numbers_from_trip(
             allowed.add(abs(int(round(val))))
     stops, _ = _resolve_stops(snapshot)
     for stop in stops:
-        if isinstance(stop, dict) and isinstance(stop.get("costPerPerson"), (int, float)):
-            allowed.add(int(round(stop["costPerPerson"])))
+        if isinstance(stop, dict):
+            if isinstance(stop.get("costPerPerson"), (int, float)):
+                allowed.add(int(round(stop["costPerPerson"])))
+            for field in ("title", "area", "note", "duration"):
+                allowed.update(_extract_context_numbers(str(stop.get(field) or "")))
+    for packing_item in conflicts_info.get("packing") or []:
+        allowed.update(_extract_context_numbers(str(packing_item)))
     for conflict in conflicts_info.get("conflicts") or []:
         if isinstance(conflict, dict):
-            for m in _CURRENCY_NUM_RE.findall(str(conflict.get("message") or "")):
-                allowed.add(int(m.replace(",", "")))
+            allowed.update(_extract_context_numbers(str(conflict.get("message") or "")))
     return allowed
 
 
 def verify_numbers_against_trip(text: str, allowed_values: Iterable[int | float]) -> dict[str, Any]:
     """Deterministically verify currency amounts / large numbers in text against real trip math."""
+    source = text or ""
     allowed_set = {abs(int(round(v))) for v in allowed_values if isinstance(v, (int, float))}
     allowed_set.add(0)
     checked = 0
     unverified: list[int] = []
     seen_spans: set[tuple[int, int]] = set()
 
-    for match in _CURRENCY_NUM_RE.finditer(text or ""):
+    for match in _CURRENCY_NUM_RE.finditer(source):
         seen_spans.add(match.span(1))
         num = int(match.group(1).replace(",", ""))
         checked += 1
         if num not in allowed_set and num not in unverified:
             unverified.append(num)
 
-    for match in _LARGE_PLAIN_NUM_RE.finditer(text or ""):
+    for match in _LARGE_PLAIN_NUM_RE.finditer(source):
         span = match.span(1)
         if span in seen_spans:
+            continue
+        # Ignore plain quantities explicitly followed by non-currency units (e.g. "10,000 mAh").
+        if _NON_CURRENCY_UNIT_AFTER_RE.match(source[span[1] :]):
             continue
         num = int(match.group(1).replace(",", ""))
         # Ignore calendar years (e.g. 2026) when not currency-prefixed.
@@ -2063,16 +2150,33 @@ def _extract_response_text(resp_json: dict[str, Any]) -> str:
     if isinstance(output, str) and output.strip():
         return output.strip()
     if isinstance(output, list):
-        parts = []
+        assistant_msgs: list[str] = []
+        fallback_msgs: list[str] = []
         for item in output:
-            if isinstance(item, dict):
-                if isinstance(item.get("text"), str):
-                    parts.append(item["text"])
-                for content_item in item.get("content") or []:
-                    if isinstance(content_item, dict) and isinstance(content_item.get("text"), str):
-                        parts.append(content_item["text"])
-        if parts:
-            return "\n".join(parts).strip()
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").lower()
+            chunks: list[str] = []
+            if isinstance(item.get("text"), str):
+                chunks.append(item["text"])
+            for part in item.get("parts") or []:
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                ):
+                    chunks.append(part["text"])
+            for content_item in item.get("content") or []:
+                if isinstance(content_item, dict) and isinstance(content_item.get("text"), str):
+                    chunks.append(content_item["text"])
+            msg_text = "".join(chunks).strip()
+            if msg_text:
+                fallback_msgs.append(msg_text)
+                if role in ("", "assistant"):
+                    assistant_msgs.append(msg_text)
+        chosen = assistant_msgs or fallback_msgs
+        if chosen:
+            return "\n".join(chosen).strip()
     choices = resp_json.get("choices")
     if isinstance(choices, list) and choices:
         msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
@@ -2082,6 +2186,33 @@ def _extract_response_text(resp_json: dict[str, Any]) -> str:
 
 
 def _extract_required_tool_calls(resp_json: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_actions = resp_json.get("requiredActions")
+    if isinstance(raw_actions, list) and raw_actions:
+        calls: list[dict[str, Any]] = []
+        for item in raw_actions:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") not in (None, "function_call"):
+                continue
+            name = str(item.get("name") or "").strip()
+            raw_args = item.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                except ValueError:
+                    parsed_args = {}
+            elif isinstance(raw_args, dict):
+                parsed_args = raw_args
+            else:
+                parsed_args = {}
+            call_id = str(item.get("toolCallId") or item.get("id") or secrets.token_hex(4))
+            req_id = str(item.get("requestId") or "").strip()
+            if name:
+                calls.append(
+                    {"id": call_id, "name": name, "arguments": parsed_args, "request_id": req_id}
+                )
+        return calls
+
     req = resp_json.get("required_action") if isinstance(resp_json.get("required_action"), dict) else {}
     submit = req.get("submit_tool_outputs") if isinstance(req.get("submit_tool_outputs"), dict) else {}
     raw_calls = submit.get("tool_calls") or resp_json.get("tool_calls") or []
@@ -2103,8 +2234,39 @@ def _extract_required_tool_calls(resp_json: dict[str, Any]) -> list[dict[str, An
             parsed_args = {}
         call_id = str(item.get("id") or item.get("call_id") or secrets.token_hex(4))
         if name:
-            calls.append({"id": call_id, "name": name, "arguments": parsed_args})
+            calls.append({"id": call_id, "name": name, "arguments": parsed_args, "request_id": ""})
     return calls
+
+
+async def _deploy_cowork_agent(
+    client: httpx.AsyncClient,
+    base_url: str,
+    headers: dict[str, str],
+    agent_id: str,
+) -> None:
+    ver_resp = await client.post(
+        f"{base_url}/v2/agents/{agent_id}/versions",
+        headers=headers,
+        json={"note": "Made by Safar"},
+        timeout=15.0,
+    )
+    if ver_resp.status_code >= 400 and ver_resp.status_code != 409:
+        raise SarvamProductError(
+            ver_resp.status_code,
+            _http_error_summary(ver_resp, "Failed to save Cowork agent version."),
+        )
+
+    dep_resp = await client.post(
+        f"{base_url}/v2/agents/{agent_id}/deploy",
+        headers=headers,
+        json={},
+        timeout=15.0,
+    )
+    if dep_resp.status_code >= 400:
+        raise SarvamProductError(
+            dep_resp.status_code,
+            _http_error_summary(dep_resp, "Failed to deploy Cowork agent."),
+        )
 
 
 async def _ensure_cowork_agent(client: httpx.AsyncClient, base_url: str) -> str:
@@ -2119,13 +2281,18 @@ async def _ensure_cowork_agent(client: httpx.AsyncClient, base_url: str) -> str:
 
     agent_name = f"safar-trip-cowork-{spec_hash}"
     headers = _managed_agents_headers()
-    list_resp = await client.get(f"{base_url}/v2/agents", headers=headers, timeout=15.0)
+    list_resp = await client.get(f"{base_url}/v2/agents?limit=100", headers=headers, timeout=15.0)
     if list_resp.status_code < 400 and list_resp.content:
         listed = list_resp.json()
-        agents = listed.get("agents") or listed.get("data") or (listed if isinstance(listed, list) else [])
+        agents = listed.get("data") or listed.get("agents") or (listed if isinstance(listed, list) else [])
         for agent in agents:
             if isinstance(agent, dict) and agent.get("name") == agent_name and agent.get("id"):
                 agent_id = str(agent["id"])
+                is_live = bool(agent.get("liveVersion")) or (
+                    bool(agent.get("deployState")) and agent.get("deployState") != "draft"
+                )
+                if not is_live:
+                    await _deploy_cowork_agent(client, base_url, headers, agent_id)
                 with _COWORK_AGENT_LOCK:
                     _COWORK_AGENT_CACHE[spec_hash] = agent_id
                 return agent_id
@@ -2133,37 +2300,26 @@ async def _ensure_cowork_agent(client: httpx.AsyncClient, base_url: str) -> str:
     create_resp = await client.post(
         f"{base_url}/v2/agents",
         headers=headers,
-        json={"name": agent_name, "description": "Safar group-trip coordination agent."},
-        timeout=15.0,
-    )
-    if create_resp.status_code >= 400:
-        raise SarvamProductError(create_resp.status_code, "Failed to create Cowork agent.")
-    agent_id = str((create_resp.json() or {}).get("id") or "").strip()
-    if not agent_id:
-        raise SarvamProductError(502, "Cowork agent create missing id.")
-
-    ver_resp = await client.post(
-        f"{base_url}/v2/agents/{agent_id}/versions",
-        headers=headers,
         json={
+            "name": agent_name,
+            "description": "Safar group-trip coordination agent.",
             "instructions": COWORK_INSTRUCTIONS,
-            "model": "sarvam-105b",
-            "tools": COWORK_TOOLS,
+            "settings": COWORK_SETTINGS,
         },
         timeout=15.0,
     )
-    if ver_resp.status_code >= 400:
-        raise SarvamProductError(ver_resp.status_code, "Failed to save Cowork agent version.")
-    version_num = (ver_resp.json() or {}).get("version", 1)
+    if create_resp.status_code >= 400:
+        raise SarvamProductError(
+            create_resp.status_code,
+            _http_error_summary(create_resp, "Failed to create Cowork agent."),
+        )
+    created = create_resp.json() if create_resp.content else {}
+    agent_id = str(created.get("id") or "").strip()
+    if not agent_id:
+        raise SarvamProductError(502, "Cowork agent create missing id.")
 
-    dep_resp = await client.post(
-        f"{base_url}/v2/agents/{agent_id}/deploy",
-        headers=headers,
-        json={"version": version_num},
-        timeout=15.0,
-    )
-    if dep_resp.status_code >= 400:
-        raise SarvamProductError(dep_resp.status_code, "Failed to deploy Cowork agent.")
+    if not created.get("liveVersion"):
+        await _deploy_cowork_agent(client, base_url, headers, agent_id)
 
     with _COWORK_AGENT_LOCK:
         _COWORK_AGENT_CACHE[spec_hash] = agent_id
@@ -2212,11 +2368,14 @@ async def run_cowork_trip_brief(
             conv_resp = await client.post(
                 f"{base_url}/v1/conversations",
                 headers=headers,
-                json={"agent_id": agent_id},
+                json={"agentId": agent_id},
                 timeout=15.0,
             )
             if conv_resp.status_code >= 400:
-                raise SarvamProductError(conv_resp.status_code, "Failed to open Cowork conversation.")
+                raise SarvamProductError(
+                    conv_resp.status_code,
+                    _http_error_summary(conv_resp, "Failed to open Cowork conversation."),
+                )
             conv_id = str((conv_resp.json() or {}).get("id") or "").strip()
             if not conv_id:
                 raise SarvamProductError(502, "Cowork conversation missing id.")
@@ -2225,73 +2384,144 @@ async def run_cowork_trip_brief(
                 f"{base_url}/v1/responses",
                 headers=headers,
                 json={
-                    "conversation_id": conv_id,
-                    "agent_id": agent_id,
-                    "input": user_prompt,
+                    "id": conv_id,
                     "stream": False,
+                    "message": {
+                        "id": str(uuid.uuid4()),
+                        "role": "user",
+                        "parts": [{"type": "text", "text": user_prompt}],
+                    },
                 },
                 timeout=25.0,
             )
             if resp.status_code >= 400:
-                raise SarvamProductError(resp.status_code, "Cowork response failed.")
-            data = resp.json() if resp.content else {}
-
-            for round_idx in range(4):
-                status = str(data.get("status") or "").lower()
-                if status != "requires_action":
-                    break
-                calls = _extract_required_tool_calls(data)
-                if not calls:
-                    break
-                outputs = []
-                for call in calls:
-                    result = _execute_cowork_tool(
-                        call["name"], call["arguments"], snapshot, travellers_count
-                    )
-                    tool_calls_log.append(
-                        {"tool": call["name"], "args": call["arguments"], "ok": "error" not in result}
-                    )
-                    outputs.append(
-                        {
-                            "tool_call_id": call["id"],
-                            "output": json.dumps(result, ensure_ascii=False),
-                        }
-                    )
-                response_id = str(data.get("id") or conv_id)
-                idem = hashlib.sha256(
-                    f"{response_id}:{round_idx}:{','.join(c['id'] for c in calls)}".encode()
-                ).hexdigest()
-                tr_resp = await client.post(
-                    f"{base_url}/v1/responses/{response_id}/tool-results",
-                    headers={**headers, "Idempotency-Key": idem},
-                    json={"tool_outputs": outputs},
-                    timeout=25.0,
+                raise SarvamProductError(
+                    resp.status_code,
+                    _http_error_summary(resp, "Cowork response failed."),
                 )
-                if tr_resp.status_code >= 400:
-                    raise SarvamProductError(tr_resp.status_code, "Cowork tool-results failed.")
-                data = tr_resp.json() if tr_resp.content else {}
+            data = resp.json() if resp.content else {}
+            conv_base = f"{base_url}/v1/conversations/{conv_id}"
+            response_id = str(data.get("responseId") or "").strip()
 
-            brief_markdown = _extract_response_text(data)
+            if response_id:
+                # Non-streaming Managed Agents contract: poll /status, submit /tool-results, fetch final output.
+                answered_requests: set[str] = set()
+                deadline = time.monotonic() + 45.0
+                wait_s = 0.5
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(wait_s)
+                    status_resp = await client.get(
+                        f"{conv_base}/responses/{response_id}/status",
+                        headers=headers,
+                        timeout=15.0,
+                    )
+                    if status_resp.status_code >= 400:
+                        raise SarvamProductError(
+                            status_resp.status_code,
+                            _http_error_summary(status_resp, "Cowork status poll failed."),
+                        )
+                    status_data = status_resp.json() if status_resp.content else {}
+                    status = str(status_data.get("status") or "").lower()
+                    if status == "completed":
+                        final_resp = await client.get(
+                            f"{conv_base}/responses/{response_id}",
+                            headers=headers,
+                            timeout=15.0,
+                        )
+                        if final_resp.status_code >= 400:
+                            raise SarvamProductError(
+                                final_resp.status_code,
+                                _http_error_summary(final_resp, "Cowork response fetch failed."),
+                            )
+                        brief_markdown = _extract_response_text(
+                            final_resp.json() if final_resp.content else {}
+                        )
+                        break
+                    if status == "requires_action":
+                        calls = _extract_required_tool_calls(status_data)
+                        request_id = next((c["request_id"] for c in calls if c["request_id"]), "")
+                        if not calls or not request_id:
+                            raise SarvamProductError(
+                                502, "Cowork requires_action missing tool calls or requestId."
+                            )
+                        if request_id in answered_requests:
+                            wait_s = min(1.5, wait_s * 1.2)
+                            continue
+                        answered_requests.add(request_id)
+                        results = []
+                        for call in calls:
+                            tc_started = time.monotonic()
+                            result = _execute_cowork_tool(
+                                call["name"], call["arguments"], snapshot, travellers_count
+                            )
+                            tool_calls_log.append(
+                                {
+                                    "tool": call["name"],
+                                    "args": call["arguments"],
+                                    "ok": "error" not in result,
+                                    "latency_ms": max(0, int(round(_elapsed_ms(tc_started)))),
+                                }
+                            )
+                            results.append(
+                                {
+                                    "toolCallId": call["id"],
+                                    "output": json.dumps(result, ensure_ascii=False),
+                                    "isError": "error" in result,
+                                }
+                            )
+                        tr_resp = await client.post(
+                            f"{conv_base}/tool-results",
+                            headers={**headers, "Idempotency-Key": request_id},
+                            json={"requestId": request_id, "results": results, "stream": False},
+                            timeout=25.0,
+                        )
+                        if tr_resp.status_code >= 400:
+                            raise SarvamProductError(
+                                tr_resp.status_code,
+                                _http_error_summary(tr_resp, "Cowork tool-results failed."),
+                            )
+                        tr_data = tr_resp.json() if tr_resp.content else {}
+                        response_id = str(tr_data.get("responseId") or response_id).strip()
+                        wait_s = 0.4
+                    elif status in ("in_progress", "queued", "pending", "running"):
+                        wait_s = min(1.5, wait_s * 1.2)
+                    else:
+                        raise SarvamProductError(
+                            502,
+                            _sanitize_error_reason(f"Cowork response ended with status: {status}"),
+                        )
+                else:
+                    raise SarvamProductError(504, "Cowork response polling timed out.")
+            else:
+                brief_markdown = _extract_response_text(data)
+
             if not brief_markdown:
                 raise SarvamProductError(502, "Cowork agent returned empty output.")
             trace = record_trace(
                 product="cowork",
-                model="sarvam-105b",
+                model=COWORK_MODEL,
                 endpoint="/v1/responses",
                 latency_ms=_elapsed_ms(started),
                 status="completed",
                 fallback=False,
             )
         except Exception as exc:
-            logger.warning("Cowork Managed Agents fallback (%s)", type(exc).__name__)
+            reason = _sanitize_error_reason(
+                exc.detail if isinstance(exc, SarvamProductError) else f"{type(exc).__name__}: {exc}"
+            )
+            trace_status: str | int = (
+                exc.status_code if isinstance(exc, SarvamProductError) else "fallback"
+            )
+            logger.warning("Cowork Managed Agents fallback (%s: %s)", type(exc).__name__, reason)
             used_fallback = True
             record_trace(
                 product="cowork",
                 model="managed-agents",
                 endpoint="/v1/responses",
                 latency_ms=_elapsed_ms(started),
-                status="fallback",
+                status=trace_status,
                 fallback=True,
+                error=reason,
             )
         finally:
             if conv_id:
@@ -2364,8 +2594,9 @@ async def run_cowork_trip_brief(
                         latency_ms=_elapsed_ms(fb_started),
                         status=fb_resp.status_code,
                         fallback=True,
+                        error=_http_error_summary(fb_resp, "Fallback 105B failed."),
                     )
-            except Exception:
+            except Exception as fb_exc:
                 trace = record_trace(
                     product="cowork",
                     model=fb_model,
@@ -2373,6 +2604,7 @@ async def run_cowork_trip_brief(
                     latency_ms=_elapsed_ms(fb_started),
                     status="error",
                     fallback=True,
+                    error=_sanitize_error_reason(f"{type(fb_exc).__name__}: {fb_exc}"),
                 )
 
     det_md, det_whatsapp = _deterministic_cowork_brief(

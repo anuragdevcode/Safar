@@ -221,6 +221,47 @@ def test_verify_numbers_against_trip_catches_invented_amounts():
     assert 9999 in bad_check["unverified_amounts"]
 
 
+def test_verify_numbers_ignores_non_currency_units_and_packing_context():
+    allowed = {2, 4610, 9220}
+    unit_text = (
+        "2 travellers · Group total ₹9,220 (₹4,610 each). "
+        "Pack a 10,000 mAh power bank, 1,500 ml bottle, 2,500 ft trek layer, "
+        "1,200 g dry bag, 1,000 kg limit, 1,200 km drive, 1,000 m climb, "
+        "1,200 hrs buffer, 1,000 hours, 1,200 min / 1,500 mins, "
+        "1000 AM / 1000 PM, 1,000 W adapter, 1,000 V, 1,000 MP, 1,024 GB card."
+    )
+    unit_check = sarvam_products.verify_numbers_against_trip(unit_text, allowed)
+    assert unit_check["passed"] is True
+    assert unit_check["unverified_amounts"] == []
+
+    # Verbatim numbers in deterministic packing/trip context are whitelisted.
+    snapshot = _sample_snapshot()
+    split_bill = sarvam_products.compute_split_bill(snapshot, 3)
+    conflicts_info = {
+        "packing": ["Phone charger + 10,000 mAh power bank", "Backup code 45678"],
+        "conflicts": [],
+    }
+    ctx_allowed = sarvam_products._allowed_numbers_from_trip(snapshot, split_bill, conflicts_info)
+    assert 10000 in ctx_allowed
+    assert 45678 in ctx_allowed
+
+    # Invented rupee amounts and bare un-united large amounts MUST still be flagged!
+    invented_inr = sarvam_products.verify_numbers_against_trip(
+        "Pack a 10,000 mAh power bank. Surprise fee: ₹99,999.",
+        ctx_allowed,
+    )
+    assert invented_inr["passed"] is False
+    assert 99999 in invented_inr["unverified_amounts"]
+    assert 10000 not in invented_inr["unverified_amounts"]
+
+    invented_bare = sarvam_products.verify_numbers_against_trip(
+        "Extra surcharge 99,999 due at check-in.",
+        ctx_allowed,
+    )
+    assert invented_bare["passed"] is False
+    assert 99999 in invented_bare["unverified_amounts"]
+
+
 # ---------------------------------------------------------------------------
 # 3. Dictate (od-IN -> or-IN, trip vocabulary, output.text precedence)
 # ---------------------------------------------------------------------------
@@ -635,6 +676,7 @@ def test_dubbing_cost_guard_duration_limit_and_blob_upload_without_api_key():
 def test_cowork_runs_requires_action_tool_loop_and_deletes_conversation():
     events: list[str] = []
     seen_idem: list[str] = []
+    status_polls = {"count": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         events.append(f"{request.method} {request.url.path}")
@@ -642,53 +684,91 @@ def test_cowork_runs_requires_action_tool_loop_and_deletes_conversation():
         assert request.headers["x-panja-origin"] == "managed_agents"
 
         if request.method == "GET" and request.url.path == "/v2/agents":
-            return httpx.Response(200, json={"agents": []})
+            assert request.url.params.get("limit") == "100"
+            return httpx.Response(200, json={"data": []})
         if request.method == "POST" and request.url.path == "/v2/agents":
             body = json.loads(request.content)
             assert body["name"].startswith("safar-trip-cowork-")
-            return httpx.Response(200, json={"id": "agent_123"})
+            assert body["instructions"] == sarvam_products.COWORK_INSTRUCTIONS
+            assert body["settings"]["version"] == 1
+            assert body["settings"]["model"] == "sarvam-105b"
+            assert len(body["settings"]["functions"]) == 3
+            return httpx.Response(201, json={"id": "agent_123"})
         if request.method == "POST" and request.url.path == "/v2/agents/agent_123/versions":
-            return httpx.Response(200, json={"version": 1})
+            body = json.loads(request.content)
+            assert "note" in body
+            return httpx.Response(201, json={"version": 1})
         if request.method == "POST" and request.url.path == "/v2/agents/agent_123/deploy":
+            assert json.loads(request.content) == {}
             return httpx.Response(200, json={"deployed": True})
         if request.method == "POST" and request.url.path == "/v1/conversations":
-            return httpx.Response(200, json={"id": "conv_999"})
+            assert json.loads(request.content) == {"agentId": "agent_123"}
+            return httpx.Response(201, json={"id": "conv_999"})
         if request.method == "POST" and request.url.path == "/v1/responses":
-            return httpx.Response(
-                200,
-                json={
-                    "id": "resp_1",
-                    "status": "requires_action",
-                    "required_action": {
-                        "submit_tool_outputs": {
-                            "tool_calls": [
-                                {"id": "tc_1", "function": {"name": "get_trip_state", "arguments": "{}"}},
-                                {
-                                    "id": "tc_2",
-                                    "function": {
-                                        "name": "compute_split_bill",
-                                        "arguments": '{"travellers_count": 3}',
-                                    },
-                                },
-                                {
-                                    "id": "tc_3",
-                                    "function": {"name": "check_packing_and_conflicts", "arguments": "{}"},
-                                },
-                            ]
-                        }
+            body = json.loads(request.content)
+            assert body["id"] == "conv_999"
+            assert body["stream"] is False
+            assert body["message"]["role"] == "user"
+            assert body["message"]["parts"][0]["type"] == "text"
+            assert "conversation_id" not in body
+            assert "input" not in body
+            return httpx.Response(202, json={"responseId": "resp_1"})
+        if request.method == "GET" and request.url.path == "/v1/conversations/conv_999/responses/resp_1/status":
+            status_polls["count"] += 1
+            if status_polls["count"] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "requires_action",
+                        "requiredActions": [
+                            {
+                                "type": "function_call",
+                                "requestId": "req_batch_1",
+                                "toolCallId": "tc_1",
+                                "name": "get_trip_state",
+                                "arguments": {},
+                            },
+                            {
+                                "type": "function_call",
+                                "requestId": "req_batch_1",
+                                "toolCallId": "tc_2",
+                                "name": "compute_split_bill",
+                                "arguments": {"travellers_count": 3},
+                            },
+                            {
+                                "type": "function_call",
+                                "requestId": "req_batch_1",
+                                "toolCallId": "tc_3",
+                                "name": "check_packing_and_conflicts",
+                                "arguments": "{}",
+                            },
+                        ],
                     },
-                },
-            )
-        if request.method == "POST" and request.url.path == "/v1/responses/resp_1/tool-results":
+                )
+            return httpx.Response(200, json={"status": "completed"})
+        if request.method == "POST" and request.url.path == "/v1/conversations/conv_999/tool-results":
             seen_idem.append(request.headers.get("idempotency-key", ""))
             body = json.loads(request.content)
-            assert len(body["tool_outputs"]) == 3
+            assert body["requestId"] == "req_batch_1"
+            assert body["stream"] is False
+            assert len(body["results"]) == 3
+            assert all(r["isError"] is False for r in body["results"])
+            return httpx.Response(202, json={"responseId": "resp_1"})
+        if request.method == "GET" and request.url.path == "/v1/conversations/conv_999/responses/resp_1":
             return httpx.Response(
                 200,
                 json={
-                    "id": "resp_2",
-                    "status": "completed",
-                    "output_text": "Rishikesh group brief for 3 travellers. Total ₹15,000, wait verify ₹99,999 flagged.",
+                    "output": [
+                        {
+                            "role": "assistant",
+                            "parts": [
+                                {
+                                    "type": "text",
+                                    "text": "Rishikesh group brief for 3 travellers. Total ₹15,000, wait verify ₹99,999 flagged.",
+                                }
+                            ],
+                        }
+                    ]
                 },
             )
         if request.method == "DELETE" and request.url.path == "/v1/conversations/conv_999":
@@ -711,7 +791,7 @@ def test_cowork_runs_requires_action_tool_loop_and_deletes_conversation():
         "compute_split_bill",
         "check_packing_and_conflicts",
     ]
-    assert seen_idem and len(seen_idem[0]) == 64
+    assert seen_idem == ["req_batch_1"]
     assert "DELETE /v1/conversations/conv_999" in events
     assert data["numeric_check"]["passed"] is False
     assert 99999 in data["numeric_check"]["unverified_amounts"]
@@ -724,11 +804,23 @@ def test_cowork_cleans_up_conversation_and_falls_back_to_105b():
         nonlocal deleted_conv
         if request.url.host == "chat.sarvamclaw.sarvam.ai":
             if request.url.path == "/v2/agents":
-                return httpx.Response(200, json={"agents": [{"id": "ag_1", "name": f"safar-trip-cowork-{sarvam_products._cowork_spec_hash()}"}]})
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "ag_1",
+                                "name": f"safar-trip-cowork-{sarvam_products._cowork_spec_hash()}",
+                                "liveVersion": 1,
+                                "deployState": "deployed",
+                            }
+                        ]
+                    },
+                )
             if request.url.path == "/v1/conversations" and request.method == "POST":
-                return httpx.Response(200, json={"id": "conv_fail"})
+                return httpx.Response(201, json={"id": "conv_fail"})
             if request.url.path == "/v1/responses":
-                return httpx.Response(503, json={"error": "overloaded"})
+                return httpx.Response(503, json={"error": f"overloaded {FAKE_SARVAM_KEY}"})
             if request.url.path == "/v1/conversations/conv_fail" and request.method == "DELETE":
                 deleted_conv = True
                 return httpx.Response(204)
@@ -755,6 +847,12 @@ def test_cowork_cleans_up_conversation_and_falls_back_to_105b():
     assert data["sarvamTrace"]["fallback"] is True
     assert data["numeric_check"]["passed"] is True
     assert "Rishikesh brief ready" in data["brief_markdown"]
+    traces = sarvam_products.get_recent_traces(10)
+    ma_trace = next(t for t in traces if t["endpoint"] == "/v1/responses")
+    assert ma_trace["status"] == "503"
+    assert "HTTP 503" in ma_trace["error"]
+    assert "overloaded" in ma_trace["error"]
+    assert FAKE_SARVAM_KEY not in ma_trace["error"]
 
 
 # ---------------------------------------------------------------------------

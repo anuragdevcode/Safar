@@ -13,6 +13,7 @@ import {
   recordSarvamTrace,
   submitDictation,
 } from '../services/sarvamProducts';
+import { parseBriefMarkdown, parseInlineMarkdown } from '../components/BriefMarkdown';
 
 test('catalog covers all 11 Sarvam products without duplicates', () => {
   assert.equal(SARVAM_PRODUCT_CATALOG.length, 11);
@@ -207,4 +208,48 @@ test('Dictate, Document AI, and Cowork clients match backend contract & record t
     globalThis.fetch = originalFetch;
     clearSarvamTrace();
   }
+});
+
+test('BriefMarkdown safely parses headings, lists, bold, code, and keeps raw HTML as text', () => {
+  const sample = [
+    '## 2-Day Rishikesh Brief',
+    '',
+    '**Travellers:** 2 using `IRCTC` <script>alert(1)</script>',
+    '',
+    '### Budget & Split',
+    '- Group total: **₹9,220**',
+    '  - Per person: ₹4,610',
+    '',
+    '1. Confirm train',
+    '2. Pack 10,000 mAh power bank',
+  ].join('\n');
+
+  const blocks = parseBriefMarkdown(sample);
+  assert.deepEqual(
+    blocks.map((b) => b.kind),
+    ['heading', 'paragraph', 'heading', 'ul', 'ol'],
+  );
+  assert.equal(blocks[0].kind === 'heading' ? blocks[0].level : 0, 2);
+  assert.deepEqual(blocks[3], {
+    kind: 'ul',
+    items: [
+      { text: 'Group total: **₹9,220**', depth: 0 },
+      { text: 'Per person: ₹4,610', depth: 1 },
+    ],
+  });
+  assert.deepEqual(blocks[4], {
+    kind: 'ol',
+    items: [
+      { text: 'Confirm train', depth: 0 },
+      { text: 'Pack 10,000 mAh power bank', depth: 0 },
+    ],
+  });
+
+  const inline = parseInlineMarkdown('**Travellers:** 2 using `IRCTC` <script>alert(1)</script>');
+  assert.deepEqual(inline, [
+    { kind: 'bold', value: 'Travellers:' },
+    { kind: 'text', value: ' 2 using ' },
+    { kind: 'code', value: 'IRCTC' },
+    { kind: 'text', value: ' <script>alert(1)</script>' },
+  ]);
 });
