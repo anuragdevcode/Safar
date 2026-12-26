@@ -366,8 +366,8 @@ function SidebarContent({
         </div>
       </nav>
 
-      {/* Sarvam Transparency Pill */}
-      <div className="mt-3 pt-2">
+      {/* Sarvam Transparency Pill (mobile/tablet only; desktop shows it in top-right header) */}
+      <div className="mt-3 pt-2 lg:hidden">
         <SarvamStackPill
           health={health}
           onClick={() => {

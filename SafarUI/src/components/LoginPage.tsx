@@ -174,7 +174,7 @@ export function LoginPage({
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.4, delay: 0.08, ease: [0.22, 1, 0.36, 1] }}
-          className="font-editorial mb-2.5 text-center leading-[0.98] text-[var(--color-ink)]"
+          className="font-editorial mb-2.5 text-center leading-[1.12] text-[var(--color-ink)]"
           style={{ fontSize: 'clamp(2.55rem, 5.4vw, 3.85rem)' }}
         >
           {t.welcomeTitle}

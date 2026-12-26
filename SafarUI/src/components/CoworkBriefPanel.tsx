@@ -12,8 +12,8 @@ import type { LanguageCode } from '../constants/languages';
 import { formatINR } from '../services/budget';
 import {
   generateCoworkBrief,
+  normalizeSplitBill,
   type CoworkBriefResult,
-  type CoworkSplitRow,
 } from '../services/sarvamProducts';
 
 interface CoworkBriefPanelProps {
@@ -21,20 +21,6 @@ interface CoworkBriefPanelProps {
   travellersCount: number;
   language: LanguageCode;
   destinationName: string;
-}
-
-function normalizeSplitRows(split: CoworkBriefResult['split_bill']): CoworkSplitRow[] {
-  if (Array.isArray(split)) return split;
-  if (split && typeof split === 'object') {
-    const nested = (split as { items?: unknown; rows?: unknown; categories?: unknown });
-    if (Array.isArray(nested.items)) return nested.items as CoworkSplitRow[];
-    if (Array.isArray(nested.rows)) return nested.rows as CoworkSplitRow[];
-    if (Array.isArray(nested.categories)) return nested.categories as CoworkSplitRow[];
-    return Object.entries(split)
-      .filter(([, v]) => typeof v === 'number')
-      .map(([label, amount]) => ({ label, total_inr: amount as number }));
-  }
-  return [];
 }
 
 /**
@@ -90,7 +76,12 @@ export function CoworkBriefPanel({
       ? result.numeric_check
       : result?.numeric_check?.passed ?? true;
 
-  const splitRows = result ? normalizeSplitRows(result.split_bill) : [];
+  const splitBill = result
+    ? normalizeSplitBill(result.split_bill, travellersCount)
+    : null;
+  const hasSplitSummary =
+    splitBill !== null &&
+    (splitBill.groupTotalInr !== null || splitBill.perPersonInr !== null || splitBill.rows.length > 0);
 
   return (
     <section
@@ -196,45 +187,102 @@ export function CoworkBriefPanel({
               </p>
               <ul className="list-disc pl-5 text-[0.78rem] text-[var(--color-ink-secondary)] space-y-0.5">
                 {result.conflicts.map((c, idx) => (
-                  <li key={idx}>{c}</li>
+                  <li key={idx}>
+                    {typeof c === 'string' ? c : c.message || c.type || 'Trip conflict detected.'}
+                  </li>
                 ))}
               </ul>
             </div>
           )}
 
           {/* Split-Bill Table */}
-          {splitRows.length > 0 && (
-            <div className="overflow-x-auto rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-canvas)]">
-              <table className="w-full min-w-[360px] border-collapse text-left text-[0.8rem]">
-                <thead>
-                  <tr className="border-b border-[var(--color-border)] text-[var(--color-ink-secondary)]">
-                    <th className="px-3.5 py-2 font-medium">Category</th>
-                    <th className="px-3.5 py-2 text-right font-medium">Per person</th>
-                    <th className="px-3.5 py-2 text-right font-medium">Group ({travellersCount})</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {splitRows.map((row, idx) => {
-                    const label = row.label || row.category || `Item ${idx + 1}`;
-                    const total = row.total_inr ?? row.amount_inr ?? 0;
-                    const perPerson =
-                      row.per_person_inr ??
-                      row.share_inr ??
-                      (travellersCount > 0 ? Math.round(total / travellersCount) : total);
-                    return (
-                      <tr key={`${label}-${idx}`} className="border-b border-[var(--color-border)]/70 last:border-b-0">
-                        <td className="px-3.5 py-2 font-medium text-[var(--color-ink)]">{label}</td>
-                        <td className="px-3.5 py-2 text-right font-meta text-[var(--color-ink)]">
-                          {formatINR(perPerson)}
-                        </td>
-                        <td className="px-3.5 py-2 text-right font-meta text-[var(--color-ink-secondary)]">
-                          {formatINR(total)}
-                        </td>
+          {splitBill && hasSplitSummary && (
+            <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-canvas)]">
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[var(--color-border)] bg-[var(--color-surface)]/55 px-3.5 py-2.5">
+                <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[0.78rem]">
+                  <span className="font-meta text-[0.72rem] text-[var(--color-ink-secondary)]">
+                    {splitBill.travellers}{' '}
+                    {splitBill.travellers === 1 ? 'traveller' : 'travellers'}
+                  </span>
+                  {splitBill.perPersonInr !== null && (
+                    <span className="text-[var(--color-ink-secondary)]">
+                      Per person:{' '}
+                      <strong className="font-meta font-semibold text-[var(--color-ink)]">
+                        {formatINR(splitBill.perPersonInr)}
+                      </strong>
+                    </span>
+                  )}
+                  {splitBill.groupTotalInr !== null && (
+                    <span className="text-[var(--color-ink-secondary)]">
+                      Group total:{' '}
+                      <strong className="font-meta font-semibold text-[var(--color-ink)]">
+                        {formatINR(splitBill.groupTotalInr)}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+                {splitBill.remainderInr !== 0 && (
+                  <span className="rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-2 py-0.5 font-meta text-[0.68rem] font-medium text-[var(--color-warning)]">
+                    +{formatINR(splitBill.remainderInr)} rounding remainder
+                  </span>
+                )}
+              </div>
+
+              {splitBill.rows.length > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[360px] border-collapse text-left text-[0.8rem]">
+                    <thead>
+                      <tr className="border-b border-[var(--color-border)] text-[var(--color-ink-secondary)]">
+                        <th className="px-3.5 py-2 font-medium">Category</th>
+                        <th className="px-3.5 py-2 text-right font-medium">Per person</th>
+                        <th className="px-3.5 py-2 text-right font-medium">
+                          Group ({splitBill.travellers})
+                        </th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    </thead>
+                    <tbody>
+                      {splitBill.rows.map((row, idx) => (
+                        <tr
+                          key={`${row.label}-${idx}`}
+                          className="border-b border-[var(--color-border)]/70 last:border-b-0"
+                        >
+                          <td className="px-3.5 py-2 font-medium text-[var(--color-ink)]">
+                            {row.label}
+                          </td>
+                          <td className="px-3.5 py-2 text-right font-meta text-[var(--color-ink)]">
+                            {formatINR(row.perPersonInr)}
+                          </td>
+                          <td className="px-3.5 py-2 text-right font-meta text-[var(--color-ink-secondary)]">
+                            {formatINR(row.totalInr)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    {(splitBill.perPersonInr !== null || splitBill.groupTotalInr !== null) && (
+                      <tfoot>
+                        <tr className="border-t border-[var(--color-border-strong)] bg-[var(--color-surface)]/45 font-medium text-[var(--color-ink)]">
+                          <td className="px-3.5 py-2">
+                            Total
+                            {splitBill.remainderInr !== 0
+                              ? ` (incl. +${formatINR(splitBill.remainderInr)} remainder)`
+                              : ''}
+                          </td>
+                          <td className="px-3.5 py-2 text-right font-meta">
+                            {splitBill.perPersonInr !== null
+                              ? formatINR(splitBill.perPersonInr)
+                              : '—'}
+                          </td>
+                          <td className="px-3.5 py-2 text-right font-meta">
+                            {splitBill.groupTotalInr !== null
+                              ? formatINR(splitBill.groupTotalInr)
+                              : '—'}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+              )}
             </div>
           )}
 

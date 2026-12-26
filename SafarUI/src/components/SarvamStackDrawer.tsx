@@ -42,14 +42,14 @@ export function SarvamProductStrip({
       aria-label="Sarvam AI 11-product stack"
     >
       <div className="flex items-center justify-between gap-2 px-0.5">
-        <span className="font-eyebrow text-[0.6rem] text-[var(--color-muted)]">
+        <span className="font-mono uppercase font-medium whitespace-nowrap shrink-0 text-[0.58rem] sm:text-[0.625rem] tracking-[0.06em] sm:tracking-[0.11em] leading-[1.25] text-[var(--color-muted)]">
           Sarvam AI · {health?.products ? `${readyCount}/${total} Ready` : `${total} Products`}
         </span>
         {onInspect && (
           <button
             type="button"
             onClick={onInspect}
-            className="font-eyebrow text-[0.6rem] text-[var(--color-ink-secondary)] underline underline-offset-2 hover:text-[var(--color-ink)]"
+            className="font-mono uppercase font-medium whitespace-nowrap shrink-0 text-[0.58rem] sm:text-[0.625rem] tracking-[0.06em] sm:tracking-[0.11em] leading-[1.25] text-[var(--color-ink-secondary)] underline underline-offset-2 hover:text-[var(--color-ink)]"
           >
             Who checked this
           </button>

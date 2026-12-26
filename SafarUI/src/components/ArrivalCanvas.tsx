@@ -155,7 +155,7 @@ export function ArrivalCanvas({
 
         {/* High-contrast editorial serif arrival headline */}
         <h1
-          className="font-editorial leading-[0.98] text-[var(--color-ink)] mb-2"
+          className="font-editorial leading-[1.12] text-[var(--color-ink)] mb-2"
           style={{ fontSize: 'var(--text-display)' }}
         >
           {t.whereToNext}

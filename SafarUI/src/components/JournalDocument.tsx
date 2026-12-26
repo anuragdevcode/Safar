@@ -662,7 +662,7 @@ export function JournalDocument({
             </div>
 
             <div className="space-y-1.5">
-              <h3 className="font-editorial text-[2.45rem] sm:text-[3.05rem] leading-[0.98] text-[var(--color-ink)]">
+              <h3 className="font-editorial text-[2.45rem] sm:text-[3.05rem] leading-[1.12] text-[var(--color-ink)]">
                 {activeTranslation?.title || englishPlanTitle}
               </h3>
               <p className="text-[0.9375rem] text-[var(--color-ink-secondary)] max-w-[52ch]">
