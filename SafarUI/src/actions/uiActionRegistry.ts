@@ -499,9 +499,13 @@ function bootstrapCoreActions(): void {
     execute: (payload) => {
       const store = useSafarStore.getState();
       if (!payload.preview) {
+        const nextStatus = payload.status ?? 'idle';
+        const preservePreview =
+          (nextStatus === 'awaiting_confirmation' || nextStatus === 'ready') &&
+          Boolean(store.booking.preview);
         store.patchBooking({
-          status: payload.status ?? 'idle',
-          preview: null,
+          status: nextStatus,
+          ...(preservePreview ? {} : { preview: null }),
           error: payload.error ?? null,
         });
         return;

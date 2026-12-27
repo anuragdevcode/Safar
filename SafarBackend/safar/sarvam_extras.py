@@ -32,6 +32,7 @@ from .languages import (
     same_numbers,
     speaker_for_language,
     translate_lang_code,
+    uses_own_script,
 )
 from .models import PLACES, Id, Language
 
@@ -221,6 +222,46 @@ class JournalTranslateRequest(BaseModel):
         return self
 
 
+_LATIN_WORD_RE = re.compile(r"\b[a-z]{3,}\b")
+
+
+def _infer_source_language(texts: list[str], declared: str | None) -> str:
+    """Use ``en-IN`` when auto-detect input is predominantly Latin so Mayura avoids Hinglish."""
+    if declared and declared != "auto":
+        return declared
+    sample = " ".join(texts).strip()
+    if sample and uses_own_script(sample, "en-IN", min_ratio=0.75):
+        return "en-IN"
+    return "auto"
+
+
+def _needs_indic_quality_retry(source: str, translated: str, target_language: str, mode: str) -> bool:
+    """Detect Hinglish code-mixing or untranslated English prose on Indic journal strings."""
+    if target_language == "en-IN" or mode == "code-mixed":
+        return False
+    src_clean = source.strip()
+    tr_clean = translated.strip()
+    if len(src_clean) < 10 or not tr_clean:
+        return False
+    # Exact English echo (when source has at least two Latin words) means prose stayed untranslated.
+    if tr_clean.lower() == src_clean.lower() and len(_LATIN_WORD_RE.findall(src_clean.lower())) >= 2:
+        return True
+    # Mixed Hinglish: contains target Indic script AND >= 2 lowercase English words (e.g. "Rishikesh में three days।").
+    has_target_script = uses_own_script(tr_clean, target_language, min_ratio=0.08)
+    if has_target_script and len(_LATIN_WORD_RE.findall(tr_clean)) >= 2:
+        return not uses_own_script(tr_clean, target_language, min_ratio=0.72)
+    return False
+
+
+def _script_ratio(text: str, lang_code: str) -> float:
+    if not text:
+        return 0.0
+    for threshold in (0.95, 0.85, 0.75, 0.65, 0.55, 0.45, 0.35, 0.25, 0.15, 0.05):
+        if uses_own_script(text, lang_code, min_ratio=threshold):
+            return threshold
+    return 0.0
+
+
 async def _call_sarvam_translate(
     client: httpx.AsyncClient,
     text: str,
@@ -237,14 +278,22 @@ async def _call_sarvam_translate(
 
     last_status = 502
     for idx, candidate in enumerate(candidates):
+        effective_mode = (
+            "formal"
+            if target_language != "en-IN"
+            and (candidate == FALLBACK_TRANSLATE_MODEL or mode == "modern-colloquial")
+            else mode
+        )
         payload: dict[str, Any] = {
             "input": text,
             "source_language_code": source_language or "auto",
             "target_language_code": target_code,
             "model": candidate,
-            "mode": mode,
+            "mode": effective_mode,
             "numerals_format": "international",
         }
+        if candidate != FALLBACK_TRANSLATE_MODEL:
+            payload["enable_preprocessing"] = True
         resp = await client.post(
             f"{SARVAM_BASE_URL}/translate",
             headers=_sarvam_headers(),
@@ -331,6 +380,41 @@ async def translate_journal_payload(
     used_fallback = False
     sem = asyncio.Semaphore(4)
 
+    async def retry_pure_indic(source_text: str, initial_text: str) -> str:
+        nonlocal api_calls, detected_source, used_model, used_fallback
+        if not _needs_indic_quality_retry(source_text, initial_text, body.targetLanguage, body.mode):
+            return initial_text
+        if model == FALLBACK_TRANSLATE_MODEL or len(source_text) > MAX_TRANSLATE_CHUNK_CHARS:
+            return initial_text
+        retry_source = _infer_source_language([source_text], effective_source)
+        try:
+            async with sem:
+                retried, detected, model_used, _ = await _call_sarvam_translate(
+                    client,
+                    source_text,
+                    source_language=retry_source,
+                    target_language=body.targetLanguage,
+                    mode="formal",
+                    model=FALLBACK_TRANSLATE_MODEL,
+                )
+            api_calls += 1
+            if detected and not detected_source:
+                detected_source = detected
+            candidate_text = retried.strip()
+            if not candidate_text:
+                return initial_text
+            old_score = _script_ratio(initial_text, body.targetLanguage)
+            new_score = _script_ratio(candidate_text, body.targetLanguage)
+            old_nums_ok = same_numbers(source_text, initial_text)
+            new_nums_ok = same_numbers(source_text, candidate_text)
+            if new_score > old_score and (new_nums_ok or not old_nums_ok):
+                used_model = model_used
+                used_fallback = True
+                return candidate_text
+        except (HTTPException, httpx.HTTPError):
+            return initial_text
+        return initial_text
+
     async def translate_single(text: str) -> str:
         nonlocal api_calls, detected_source, used_model, used_fallback
         chunks = _split_long_text(text, MAX_TRANSLATE_CHUNK_CHARS)
@@ -350,7 +434,8 @@ async def translate_journal_payload(
             used_fallback = used_fallback or fell_back
             if detected and not detected_source:
                 detected_source = detected
-            out_parts.append(result.strip())
+            cleaned_part = await retry_pure_indic(chunk, result.strip())
+            out_parts.append(cleaned_part)
         return " ".join(part for part in out_parts if part)
 
     try:
@@ -375,7 +460,10 @@ async def translate_journal_payload(
                 detected_source = detected
             lines = [line.strip() for line in raw_out.splitlines() if line.strip()]
             if len(lines) == len(batch):
-                for (key, _), line in zip(batch, lines, strict=True):
+                cleaned_lines = await asyncio.gather(
+                    *(retry_pure_indic(src_text, line) for (_, src_text), line in zip(batch, lines, strict=True))
+                )
+                for (key, _), line in zip(batch, cleaned_lines, strict=True):
                     translated_map[key] = line
             else:
                 # Fall back to exact per-item translation if delimiter count shifts.

@@ -484,7 +484,13 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
           dietary: nextTrip.dietary,
           accessibility: nextTrip.accessibility,
         },
-        agent: { ...s.agent, stateRevision: s.agent.stateRevision + (applyingTurn ? 0 : 1) },
+        agent: {
+          ...s.agent,
+          stateRevision: s.agent.stateRevision + (applyingTurn ? 0 : 1),
+          ...(invalidates && s.agent.status === 'awaiting_confirmation'
+            ? { status: 'idle' as const, statusMessage: '' }
+            : {}),
+        },
         ui: { ...s.ui, history: nextHistory, ...(invalidates ? { pendingConfirmation: null } : {}) },
         ...(invalidates ? { booking: { status: 'idle' as const, bookingRef: null, preview: null, confirmedAt: null, error: null } } : {}),
       };
@@ -752,6 +758,7 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
       agent: {
         ...s.agent,
         status: s.agent.status === 'awaiting_confirmation' ? 'idle' : s.agent.status,
+        statusMessage: s.agent.status === 'awaiting_confirmation' ? '' : s.agent.statusMessage,
       },
     })),
 

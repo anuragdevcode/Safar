@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Images, Sparkles } from 'lucide-react';
 import type { DestinationProfile, WeatherProfile } from '../types/trip';
@@ -42,22 +42,49 @@ export function DestinationCover({
   compact = false,
 }: DestinationCoverProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [resolvedCover, setResolvedCover] = useState(coverImage || DEFAULT_DESTINATION_IMAGE);
+  const desiredCover =
+    coverImage?.trim() || destination.heroImage?.trim() || DEFAULT_DESTINATION_IMAGE;
+  const fallbackCover = destination.heroImage?.trim() || DEFAULT_DESTINATION_IMAGE;
+  const [resolvedCover, setResolvedCover] = useState(desiredCover);
   const [coverLoaded, setCoverLoaded] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
-    const next = coverImage || DEFAULT_DESTINATION_IMAGE;
-    if (next !== resolvedCover) {
+    setResolvedCover(desiredCover);
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0 && el.getAttribute('src') === desiredCover) {
+      setCoverLoaded(true);
+    } else {
       setCoverLoaded(false);
-      setResolvedCover(next);
     }
-  }, [coverImage, resolvedCover]);
+  }, [desiredCover]);
+
+  useEffect(() => {
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0 && el.getAttribute('src') === resolvedCover) {
+      setCoverLoaded(true);
+    }
+  }, [resolvedCover]);
+
+  useEffect(() => {
+    if (coverLoaded) return;
+    const timer = window.setTimeout(() => {
+      if (resolvedCover !== DEFAULT_DESTINATION_IMAGE) {
+        setResolvedCover(
+          resolvedCover !== fallbackCover ? fallbackCover : DEFAULT_DESTINATION_IMAGE
+        );
+      } else {
+        setCoverLoaded(true);
+      }
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [coverLoaded, resolvedCover, fallbackCover]);
 
   const isDefaultAi = coverImage === destination.heroImage;
   const gallery =
     destination.galleryImages.length > 0
       ? destination.galleryImages
-      : [destination.heroImage || DEFAULT_DESTINATION_IMAGE];
+      : [fallbackCover];
   const weatherSourceLabel =
     weather?.provenance?.provider ??
     weather?.source ??
@@ -66,7 +93,7 @@ export function DestinationCover({
   return (
     <motion.div
       layoutId={`dest-hero-${destination.id}`}
-      className="relative overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface)]"
+      className="relative w-full min-w-0 max-w-full overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface)]"
     >
       <div
         className={`relative flex w-full flex-col justify-between overflow-hidden p-4 sm:p-5 ${
@@ -74,35 +101,38 @@ export function DestinationCover({
         }`}
       >
         {!coverLoaded && (
-          <div aria-hidden="true" className="safar-skeleton absolute inset-0" />
+          <div aria-hidden="true" className="safar-skeleton pointer-events-none absolute inset-0 z-0" />
         )}
-        <AnimatePresence mode="wait">
-          <motion.img
-            key={resolvedCover}
-            src={resolvedCover}
-            alt={`${destination.name}, ${destination.region}`}
-            onLoad={() => setCoverLoaded(true)}
-            onError={() => {
-              if (resolvedCover !== DEFAULT_DESTINATION_IMAGE) {
-                setResolvedCover(DEFAULT_DESTINATION_IMAGE);
-              } else {
-                setCoverLoaded(true);
-              }
-            }}
-            initial={{ opacity: coverLoaded ? 0.45 : 0, scale: 1.03 }}
-            animate={{ opacity: coverLoaded ? 1 : 0, scale: coverLoaded ? 1 : 1.02 }}
-            exit={{ opacity: 0.45 }}
-            transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-            className="absolute inset-0 h-full w-full object-cover"
-          />
-        </AnimatePresence>
+        <motion.img
+          ref={imgRef}
+          key={resolvedCover}
+          src={resolvedCover}
+          alt={`${destination.name}, ${destination.region}`}
+          loading="eager"
+          decoding="async"
+          onLoad={() => setCoverLoaded(true)}
+          onError={() => {
+            if (resolvedCover !== fallbackCover) {
+              setResolvedCover(fallbackCover);
+            } else if (resolvedCover !== DEFAULT_DESTINATION_IMAGE) {
+              setResolvedCover(DEFAULT_DESTINATION_IMAGE);
+            } else {
+              setCoverLoaded(true);
+            }
+          }}
+          initial={{ opacity: 0, scale: 1.02 }}
+          animate={{ opacity: coverLoaded ? 1 : 0, scale: 1 }}
+          transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+          className="absolute inset-0 z-[1] h-full w-full object-cover"
+        />
 
         {/* Soft calibrated warm-obsidian gradient scrim for crisp legibility */}
         <div
-          className="absolute inset-0"
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-[2]"
           style={{
             background:
-              'linear-gradient(to top, rgba(25, 24, 20, 0.82) 0%, rgba(25, 24, 20, 0.25) 54%, rgba(25, 24, 20, 0.16) 100%)',
+              'linear-gradient(to top, rgba(25, 24, 20, 0.84) 0%, rgba(25, 24, 20, 0.3) 52%, rgba(25, 24, 20, 0.16) 100%)',
           }}
         />
 

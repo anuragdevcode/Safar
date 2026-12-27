@@ -106,10 +106,10 @@ export function TicketsView({
   const activeProv = resolveProvenanceStatus(activeTransport);
 
   return (
-    <div className="space-y-6 pb-4">
+    <div className="min-w-0 max-w-full space-y-6 pb-4">
       {/* Header + Reservation Status Badge */}
       <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--color-border)] pb-4">
-        <div>
+        <div className="min-w-0">
           <p className="font-eyebrow text-[var(--color-muted)]">
             RESERVATIONS / TICKETS
           </p>
@@ -122,7 +122,7 @@ export function TicketsView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {onOpenDocumentImport && (
             <button
               type="button"
@@ -196,15 +196,15 @@ export function TicketsView({
       />
 
       {/* Side-by-side Mode Trade-offs Table */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
+      <section className="min-w-0 max-w-full space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-eyebrow text-[var(--color-muted)]">Compare all options</h3>
           <span className="font-meta text-[0.72rem] text-[var(--color-muted)]">
             Round-trip / person est.
           </span>
         </div>
 
-        <div className="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-paper-raised)]">
+        <div className="w-full max-w-full overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-paper-raised)]">
           <table className="w-full min-w-[520px] border-collapse text-left text-[0.8125rem]">
             <thead>
               <tr className="border-b border-[var(--color-border)] text-[var(--color-ink-secondary)]">
@@ -296,7 +296,7 @@ export function TicketsView({
       </section>
 
       {/* Safety-Gated Booking Preview & Action */}
-      <div className="flex flex-wrap gap-4 text-sm underline">
+      <div className="flex min-w-0 max-w-full flex-wrap gap-4 text-sm underline">
         {deepLinks.map((link) => (
           <a key={link.label} href={link.href} target="_blank" rel="noreferrer">
             {link.label}

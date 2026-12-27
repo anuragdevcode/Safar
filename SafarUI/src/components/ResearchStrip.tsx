@@ -13,6 +13,20 @@ interface ResearchStripProps {
   allDone: boolean;
 }
 
+export function getResearchStepMeta(step: ResearchStep): string {
+  const source = step.source?.trim() ?? '';
+  const detail = step.detail?.trim() ?? '';
+  const detailStartsWithSource =
+    step.status !== 'active' &&
+    Boolean(source) &&
+    detail.toLowerCase().startsWith(source.toLowerCase());
+  const parts = [
+    detailStartsWithSource ? '' : source,
+    formatFreshness(step.retrievedAt),
+  ].filter(Boolean);
+  return parts.join(' · ');
+}
+
 export function ResearchStrip({
   steps,
   pricingSummary,
@@ -110,11 +124,14 @@ export function ResearchStrip({
                   {step.detail}
                 </p>
               )}
-              {(step.source || step.retrievedAt) && (
-                <p className="font-meta mt-0.5 text-[0.65rem] text-[var(--color-muted)]">
-                  {[step.source, formatFreshness(step.retrievedAt)].filter(Boolean).join(' · ')}
-                </p>
-              )}
+              {(() => {
+                const meta = getResearchStepMeta(step);
+                return meta ? (
+                  <p className="font-meta mt-0.5 text-[0.65rem] text-[var(--color-muted)]">
+                    {meta}
+                  </p>
+                ) : null;
+              })()}
             </div>
           </div>
         ))}

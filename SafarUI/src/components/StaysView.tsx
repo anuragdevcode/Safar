@@ -95,10 +95,10 @@ export function StaysView({
   const savesNight = trip.days >= 3 && isOvernightTransit(activeTransport);
 
   return (
-    <div className="space-y-6 pb-4">
+    <div className="min-w-0 max-w-full space-y-6 pb-4">
       {/* Header + Reservation Status Badge */}
       <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--color-border)] pb-4">
-        <div>
+        <div className="min-w-0">
           <p className="font-eyebrow text-[var(--color-muted)]">
             RESERVATIONS / STAYS
           </p>
@@ -179,7 +179,7 @@ export function StaysView({
       )}
 
       {/* Stay Option Cards */}
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid min-w-0 max-w-full gap-4 sm:grid-cols-2">
         {stayOptions.map((stay) => {
           const selected = activeStay?.id === stay.id;
           const highlighted = activeTargetId === stay.id;
@@ -196,7 +196,7 @@ export function StaysView({
               key={stay.id}
               ref={(el) => { cardRefs.current[stay.id] = el; }}
               onMouseEnter={() => onFocusMap(stay.id)}
-              className={`flex flex-col overflow-hidden rounded-[var(--radius-xl)] border bg-[var(--color-paper-raised)] transition-colors ${
+              className={`flex min-w-0 max-w-full flex-col overflow-hidden rounded-[var(--radius-xl)] border bg-[var(--color-paper-raised)] transition-colors ${
                 highlighted
                   ? 'border-[var(--color-accent)] ring-2 ring-[var(--color-accent)]/35 shadow-[var(--shadow-subtle)]'
                   : selected
@@ -223,15 +223,17 @@ export function StaysView({
                 </span>
               </div>
 
-              <div className="flex flex-1 flex-col p-4">
+              <div className="flex min-w-0 flex-1 flex-col p-4">
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h3 className="text-[1.05rem] font-semibold leading-snug text-[var(--color-ink)]">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="break-words text-[1.05rem] font-semibold leading-snug text-[var(--color-ink)]">
                       {stay.name}
                     </h3>
                     <p className="font-eyebrow mt-0.5 text-[0.6rem] text-[var(--color-muted)]">
                       {stay.style} · {stay.area}
-                      {stay.rating !== undefined && ` · ${stay.rating.toFixed(1)}/10`}
+                      {stay.rating !== undefined &&
+                        Number.isFinite(Number(stay.rating)) &&
+                        ` · ${Number(stay.rating).toFixed(1)}/5`}
                     </p>
                   </div>
                   <div className="shrink-0 text-right">
@@ -269,7 +271,7 @@ export function StaysView({
                   ))}
                 </div>
 
-                <div className="mt-auto flex items-center justify-between gap-2 border-t border-[var(--color-border)] pt-3.5 mt-4">
+                <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)] pt-3.5">
                   <div className="text-[0.75rem] text-[var(--color-ink-secondary)]">
                     <span className="font-meta font-medium text-[var(--color-ink)]">
                       {status === 'unavailable' ? 'Check link' : formatINR(totalPerPerson)}
@@ -315,7 +317,7 @@ export function StaysView({
       </div>
 
       {/* Review CTA */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]/70 px-4 py-3.5">
+      <div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]/70 px-4 py-3.5">
         <p className="text-[0.8125rem] text-[var(--color-ink-secondary)]">
           {isConfirmed
             ? `Approved sample preview reference ${bookingRef}. No payment was charged.`

@@ -257,7 +257,7 @@ export function detectBudgetConflict(
 
   alternatives.push({
     id: 'alt-bump-budget',
-    label: `Raise target to ₹${Math.ceil(breakdown.totalPerPerson / 100) * 100}/person`,
+    label: `Raise target to ${formatINR(Math.ceil(breakdown.totalPerPerson / 100) * 100)}/person`,
     detail: `Keep current transport, stay, and activities unchanged`,
     savingsPerPerson: 0,
     patch: { budgetPerPerson: Math.ceil(breakdown.totalPerPerson / 100) * 100 },
@@ -267,7 +267,7 @@ export function detectBudgetConflict(
     totalEstimatedPerPerson: breakdown.totalPerPerson,
     targetPerPerson: trip.budgetPerPerson,
     shortfallPerPerson: shortfall,
-    reason: `Current estimated plan sits ₹${shortfall.toLocaleString('en-IN')} per person above your ₹${trip.budgetPerPerson.toLocaleString('en-IN')} target (₹${(shortfall * trip.travellers).toLocaleString('en-IN')} over total for ${trip.travellers}).`,
+    reason: `Current estimated plan sits ${formatINR(shortfall)} per person above your ${formatINR(trip.budgetPerPerson)} target (${formatINR(shortfall * trip.travellers)} over total for ${trip.travellers}).`,
     alternatives: alternatives.filter(a => a.savingsPerPerson > 0 || a.patch.budgetPerPerson).slice(0, 3),
   };
 }
@@ -380,6 +380,10 @@ export function buildItinerary(
   });
 }
 
+const INR_FORMATTER = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 });
+
 export function formatINR(amount: number): string {
-  return `₹${Math.round(amount).toLocaleString('en-IN')}`;
+  const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
+  const formatted = INR_FORMATTER.format(Math.abs(safe));
+  return safe < 0 ? `-₹${formatted}` : `₹${formatted}`;
 }

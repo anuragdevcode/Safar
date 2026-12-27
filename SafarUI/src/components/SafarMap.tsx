@@ -381,14 +381,14 @@ export function SafarMap({
               maxZoom,
               animate: true,
               duration: 0.75,
-              paddingTopLeft: [36, 44],
+              paddingTopLeft: [40, showLegend ? 96 : 48],
               paddingBottomRight: [92, 48],
             });
           } else {
             map.fitBounds(bounds, {
               maxZoom,
               animate: false,
-              paddingTopLeft: [36, 44],
+              paddingTopLeft: [40, showLegend ? 96 : 48],
               paddingBottomRight: [92, 48],
             });
           }
@@ -516,83 +516,85 @@ export function SafarMap({
       {/* Leaflet Interactive Map Canvas */}
       <div ref={containerRef} className="relative z-10 h-full w-full" />
 
-      {/* Minimal frosted-glass coordinate stamp */}
-      <div className="safar-glass pointer-events-none absolute left-3 top-3 z-20 flex items-center gap-2 rounded-[var(--radius-full)] px-3 py-1.5">
-        <Compass className="h-3.5 w-3.5 text-[var(--color-ink)]" aria-hidden="true" />
-        <span className="font-meta text-[11px] font-medium text-[var(--color-ink)]">
-          {destination
-            ? destination.coordLabel
-            : candidateDestinations[0]
-              ? `${candidateDestinations.length} places mapped`
-              : 'World view'}
-        </span>
-      </div>
+      {/* Top-left stacked high-contrast map pills (never overlap each other when day pills wrap) */}
+      <div className="pointer-events-none absolute left-3 right-14 top-3 z-20 flex flex-col items-start gap-2">
+        <div className="safar-glass-strong inline-flex items-center gap-2 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)]/95 px-3 py-1.5 shadow-[var(--shadow-subtle)]">
+          <Compass className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" />
+          <span className="font-meta text-[11px] font-semibold text-[var(--color-ink)]">
+            {destination
+              ? destination.coordLabel
+              : candidateDestinations[0]
+                ? `${candidateDestinations.length} places mapped`
+                : 'World view'}
+          </span>
+        </div>
 
-      {/* Optional day filter pill strip for full Map view */}
-      {showLegend && destination && availableDays.length > 0 && onChangeDayFilter && (
-        <div className="safar-glass absolute left-3 top-14 z-20 flex flex-wrap items-center gap-1 rounded-[var(--radius-full)] p-1">
-          <button
-            type="button"
-            onClick={() => onChangeDayFilter('all')}
-            className={`h-6 rounded-[var(--radius-full)] px-2.5 font-eyebrow text-[0.58rem] transition-colors ${
-              dayFilter === 'all'
-                ? 'bg-[var(--color-ink)] text-[var(--color-paper-raised)]'
-                : 'text-[var(--color-ink-secondary)] hover:text-[var(--color-ink)]'
-            }`}
-          >
-            All days
-          </button>
-          {availableDays.map((d) => (
+        {/* Optional day filter pill strip for full Map view */}
+        {showLegend && destination && availableDays.length > 0 && onChangeDayFilter && (
+          <div className="safar-glass-strong pointer-events-auto flex max-w-full flex-wrap items-center gap-1 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)]/95 p-1 shadow-[var(--shadow-subtle)]">
             <button
-              key={d}
               type="button"
-              onClick={() => onChangeDayFilter(d)}
+              onClick={() => onChangeDayFilter('all')}
               className={`h-6 rounded-[var(--radius-full)] px-2.5 font-eyebrow text-[0.58rem] transition-colors ${
-                dayFilter === d
+                dayFilter === 'all'
                   ? 'bg-[var(--color-ink)] text-[var(--color-paper-raised)]'
-                  : 'text-[var(--color-ink-secondary)] hover:text-[var(--color-ink)]'
+                  : 'text-[var(--color-ink)]/80 hover:bg-[var(--color-surface)] hover:text-[var(--color-ink)]'
               }`}
             >
-              Day {String(d).padStart(2, '0')}
+              All days
             </button>
-          ))}
-        </div>
-      )}
+            {availableDays.map((d) => (
+              <button
+                key={d}
+                type="button"
+                onClick={() => onChangeDayFilter(d)}
+                className={`h-6 rounded-[var(--radius-full)] px-2.5 font-eyebrow text-[0.58rem] transition-colors ${
+                  dayFilter === d
+                    ? 'bg-[var(--color-ink)] text-[var(--color-paper-raised)]'
+                    : 'text-[var(--color-ink)]/80 hover:bg-[var(--color-surface)] hover:text-[var(--color-ink)]'
+                }`}
+              >
+                Day {String(d).padStart(2, '0')}
+              </button>
+            ))}
+          </div>
+        )}
 
-      {/* Optional compact saved / stay / route legend — positioned cleanly in upper band so CompanionDock never covers it */}
-      {showLegend && destination && (
-        <div className="safar-glass pointer-events-none absolute left-3 top-[6.25rem] z-20 hidden sm:flex items-center gap-3 rounded-[var(--radius-full)] px-3 py-1 text-[11px] text-[var(--color-ink-secondary)]">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full border-2 border-[var(--color-forest)] bg-[var(--color-paper-raised)]" />
-            Saved / in trip
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[var(--color-surface)] font-meta text-[9px] font-semibold text-[var(--color-ink)]">
-              S
+        {/* Optional compact saved / stay / route legend */}
+        {showLegend && destination && (
+          <div className="safar-glass-strong hidden sm:inline-flex items-center gap-3 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)]/95 px-3 py-1 text-[11px] font-medium text-[var(--color-ink)] shadow-[var(--shadow-subtle)]">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-full border-2 border-[var(--color-forest)] bg-[var(--color-paper-raised)]" />
+              Saved / in trip
             </span>
-            Stay
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-0.5 w-4 rounded-full bg-[var(--color-accent)] ring-1 ring-[var(--color-ink)]/50" />
-            Route
-          </span>
-        </div>
-      )}
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[var(--color-surface)] font-meta text-[9px] font-semibold text-[var(--color-ink)]">
+                S
+              </span>
+              Stay
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-0.5 w-4 rounded-full bg-[var(--color-accent)] ring-1 ring-[var(--color-ink)]/50" />
+              Route
+            </span>
+          </div>
+        )}
+      </div>
 
       {/* Offline tile transparency notice */}
       {tilesFailed && (
-        <div className="pointer-events-none absolute left-3 bottom-3 z-20 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-canvas)]/92 px-2.5 py-1 text-[11px] text-[var(--color-ink-secondary)]">
+        <div className="pointer-events-none absolute left-3 bottom-3 z-20 rounded-[var(--radius-sm)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)]/95 px-2.5 py-1 text-[11px] font-medium text-[var(--color-ink)] shadow-[var(--shadow-subtle)]">
           Offline contour view · pins & coordinates remain live
         </div>
       )}
 
-      {/* Frosted-glass map controls */}
+      {/* High-contrast frosted-glass map controls */}
       <div className="absolute right-3 top-3 z-20 flex flex-col gap-1.5">
         <button
           type="button"
           onClick={() => mapRef.current?.zoomIn()}
           aria-label="Zoom in"
-          className="safar-glass inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-accent)]"
+          className="safar-glass-strong inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)]/95 text-[var(--color-ink)] shadow-[var(--shadow-subtle)] transition-colors hover:bg-[var(--color-accent)]"
         >
           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
@@ -600,7 +602,7 @@ export function SafarMap({
           type="button"
           onClick={() => mapRef.current?.zoomOut()}
           aria-label="Zoom out"
-          className="safar-glass inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-accent)]"
+          className="safar-glass-strong inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)]/95 text-[var(--color-ink)] shadow-[var(--shadow-subtle)] transition-colors hover:bg-[var(--color-accent)]"
         >
           <Minus className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
@@ -609,19 +611,19 @@ export function SafarMap({
           onClick={handleRecenter}
           aria-label="Recenter map"
           title="Recenter map"
-          className="safar-glass inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-accent)]"
+          className="safar-glass-strong inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)]/95 text-[var(--color-ink)] shadow-[var(--shadow-subtle)] transition-colors hover:bg-[var(--color-accent)]"
         >
           <Layers className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
 
-      {/* Subtle frosted bottom-right scale context positioned cleanly above attribution */}
-      <div className="safar-glass pointer-events-none absolute bottom-7 right-3 z-20 flex items-center gap-2 rounded-[var(--radius-full)] px-3 py-1">
-        <span className="font-meta text-[11px] font-medium text-[var(--color-ink-secondary)]">{mapZoomLabel}</span>
+      {/* Subtle high-contrast bottom-right scale context positioned cleanly above attribution */}
+      <div className="safar-glass-strong pointer-events-none absolute bottom-7 right-3 z-20 flex max-w-[calc(100%-1.5rem)] items-center gap-2 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)]/95 px-3 py-1 shadow-[var(--shadow-subtle)]">
+        <span className="font-meta text-[11px] font-medium text-[var(--color-ink)]">{mapZoomLabel}</span>
         {showRoute && activeTransport && (
           <>
-            <span className="h-3 w-px bg-[var(--color-border-strong)]" aria-hidden="true" />
-            <span className="text-[11px] font-semibold text-[var(--color-ink)]">
+            <span className="h-3 w-px shrink-0 bg-[var(--color-border-strong)]" aria-hidden="true" />
+            <span className="truncate text-[11px] font-semibold text-[var(--color-ink)]">
               {activeTransport.originHub} to {destination?.name}
             </span>
           </>

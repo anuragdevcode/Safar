@@ -86,9 +86,9 @@ export function ContextualControls({
   };
 
   return (
-    <div className="relative z-30 space-y-2.5">
+    <div className="relative z-30 min-w-0 max-w-full space-y-2.5">
       {/* Compact inline trip context bar — only shows confirmed & relevant fields */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
         <button
           type="button"
           onClick={() => toggle('route')}
@@ -163,7 +163,7 @@ export function ContextualControls({
           <span>{t.preferences}</span>
         </button>
 
-        {canUndo && (
+        {canUndo && !trip.lastChange && (
           <button
             type="button"
             onClick={onUndo}
@@ -480,7 +480,7 @@ export function ContextualControls({
             transition={{ duration: 0.25 }}
             className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-[var(--color-accent)]/60 bg-[var(--color-accent-soft)] px-3.5 py-2 text-[0.8125rem]"
           >
-            <div className="min-w-0">
+            <div className="min-w-0 break-words">
               <span className="font-medium text-[var(--color-ink)]">{trip.lastChange.summary}</span>
               {trip.lastChange.details[0] && (
                 <span className="ml-2 text-[var(--color-ink-secondary)]">

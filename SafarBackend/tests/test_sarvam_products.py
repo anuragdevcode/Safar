@@ -1299,3 +1299,74 @@ def test_content_studio_workspace_cookie_isolation_without_auth_user():
             json={"voice_id": "svc-alpha", "text": "Steal"},
         ).status_code == 403
         assert client_b.delete("/api/content-studio/voices/svc-alpha").status_code == 403
+
+
+def test_cowork_uses_live_snapshot_budget_and_flags_contradictions():
+    live_snap = _sample_snapshot()
+    live_snap["trip"]["travellers"] = 4
+    live_snap["trip"]["budgetPerPerson"] = 6000
+    live_snap["budget"] = {
+        "transportPerPerson": 2400,
+        "stayPerPerson": 14336,
+        "activitiesPerPerson": 250,
+        "foodEstimatePerPerson": 1520,
+        "bufferPerPerson": 750,
+        "totalPerPerson": 19256,
+        "groupTotal": 77024,
+        "deltaFromTarget": -13256,
+        "isOverBudget": True,
+    }
+
+    split = sarvam_products.compute_split_bill(live_snap, 4)
+    assert split["source"] == "snapshot_live_budget"
+    assert split["per_person_inr"] == 19256
+    assert split["group_total_inr"] == 77024
+    assert split["breakdown_per_person_inr"]["stay"] == 14336
+    assert split["breakdown_per_person_inr"]["buffer"] == 750
+    assert split["target_per_person_inr"] == 6000
+    assert split["is_over_budget"] is True
+    assert split["math_verified"] is True
+
+    conflicts = sarvam_products.compute_packing_and_conflicts(live_snap)
+    assert any(
+        c["type"] == "budget_overrun" and "₹13,256" in c["message"]
+        for c in conflicts["conflicts"]
+    )
+
+    # Stale catalog amount (₹5,610) or false "within budget" claim MUST fail verification.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "chat.sarvamclaw.sarvam.ai":
+            return httpx.Response(503, json={"error": "down"})
+        if request.url.host == "api.sarvam.ai" and request.url.path == "/v2/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "Split is ₹5,610/person and well within your ₹6,000 budget."
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    app = FastAPI()
+    app.state.db = FakeStore({(SESSION_ID, _digest(WORKSPACE_TOKEN)): live_snap})
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=15.0)
+    app.include_router(sarvam_products_router.router)
+    with TestClient(app) as client:
+        client.cookies.set("safar_workspace", WORKSPACE_TOKEN)
+        resp = client.post(
+            "/api/cowork/brief",
+            json={"session_id": SESSION_ID, "travellers_count": 4, "language": "en-IN"},
+        )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["split_bill"]["per_person_inr"] == 19256
+    assert data["split_bill"]["group_total_inr"] == 77024
+    assert data["numeric_check"]["passed"] is False
+    assert 5610 in data["numeric_check"]["unverified_amounts"]
+    assert data["numeric_check"]["budget_contradiction"] is True
+

@@ -75,7 +75,7 @@ export function ItineraryPanel({
   const savesNight = trip.days >= 3 && isOvernightTransit(transport);
 
   return (
-    <div className="space-y-6 pb-2">
+    <div className="min-w-0 max-w-full space-y-6 pb-2">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--color-border)] pb-4">
         <div>
@@ -183,6 +183,11 @@ export function ItineraryPanel({
           <p className="text-[0.75rem] text-[var(--color-ink-secondary)]">
             {nights} {nights === 1 ? 'night' : 'nights'} / person
           </p>
+          {savesNight && (
+            <p className="mt-0.5 text-[0.7rem] font-medium text-[var(--color-forest-text)]">
+              Overnight bus saves 1 hotel night
+            </p>
+          )}
         </div>
       </div>
 

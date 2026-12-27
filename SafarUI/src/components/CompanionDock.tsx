@@ -159,7 +159,7 @@ export function CompanionDock({
     companionState === 'idle';
 
   return (
-    <div className="no-print relative z-[var(--z-dock)] shrink-0 bg-[var(--color-canvas)]">
+    <div className="no-print relative z-[var(--z-dock)] min-w-0 max-w-full shrink-0 bg-[var(--color-canvas)]">
       {/* Subtle seamless top fade mask where scrolling cards melt gently into the composer zone */}
       <div
         aria-hidden="true"
@@ -171,7 +171,7 @@ export function CompanionDock({
       />
 
       <div
-        className={`px-4 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6 ${
+        className={`min-w-0 max-w-full px-4 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6 ${
           centered ? 'mx-auto w-full max-w-[720px]' : 'w-full lg:px-7'
         }`}
       >
@@ -227,7 +227,7 @@ export function CompanionDock({
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.16 }}
-              className="mb-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 safar-scroll"
+              className="mb-2 flex min-w-0 max-w-full items-center gap-1.5 overflow-x-auto pb-0.5 safar-scroll"
             >
               {quickPrompts.slice(0, 3).map((prompt) => (
                 <button
@@ -249,7 +249,7 @@ export function CompanionDock({
             e.preventDefault();
             submitCurrent();
           }}
-          className="relative flex items-end gap-2 rounded-[28px] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-2 py-1.5 shadow-[var(--shadow-subtle)] transition-shadow focus-within:border-[var(--color-ink)] focus-within:shadow-[0_6px_22px_rgba(25,24,20,0.07)]"
+          className="relative flex min-w-0 max-w-full items-end gap-2 rounded-[28px] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-2 py-1.5 shadow-[var(--shadow-subtle)] transition-shadow focus-within:border-[var(--color-ink)] focus-within:shadow-[0_6px_22px_rgba(25,24,20,0.07)]"
         >
           {/* Single unmistakable Voice / Interrupt trigger — UNCHANGED glossy frosted-glass compass */}
           <motion.div layoutId="safar-voice-companion" className="shrink-0 pb-0.5">

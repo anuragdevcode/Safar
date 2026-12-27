@@ -584,6 +584,7 @@ async def decide(
         "Safar plans ANY city, island, or country worldwide: "
         "- If the user asks for one of catalogDestinationIds, set destinationId. "
         "- For ANY other destination worldwide (e.g., Manali, Goa, Paris, Bali, Kyoto, London, New York), set destinationQuery to the plain English place name and leave destinationId null. "
+        "- When switching to a new destination, omit month, startDate, budgetPerPerson, transportMode, and stayStyle unless explicitly mentioned in the latest message so Safar resets stale defaults from the prior trip. "
         "- If the user compares 2+ specific destinations (e.g., 'compare Bali and Phuket'), set task='compare' and compareQueries=['Bali','Phuket']. "
         "- Use task='compare' with empty compareQueries ONLY when the user wants open-ended destination recommendations with no place named. "
         "- Use refreshLivePrices=true (and task='refresh' if nothing else changes) when asked for live/latest/refreshed fares. "
@@ -624,6 +625,22 @@ async def decide(
             decision.refreshLivePrices = True
         if local.sortBy and not decision.sortBy:
             decision.sortBy = local.sortBy
+        switching_dest = bool(
+            (decision.destinationQuery and slugify(decision.destinationQuery) != s.trip.destinationId)
+            or (decision.destinationId and decision.destinationId != s.trip.destinationId)
+        )
+        if switching_dest:
+            # Never let the LLM silently echo stale month/dates/budget/mode from the previous trip.
+            if local.month is None and local.startDate is None and decision.month == s.trip.month:
+                decision.month = None
+            if local.startDate is None and decision.startDate == s.trip.startDate:
+                decision.startDate = None
+            if local.budgetPerPerson is None and decision.budgetPerPerson == s.trip.budgetPerPerson:
+                decision.budgetPerPerson = None
+            if local.transportMode is None and decision.transportMode == s.trip.transportMode:
+                decision.transportMode = None
+            if local.stayStyle is None and decision.stayStyle == s.trip.stayStyle:
+                decision.stayStyle = None
         return decision, model_name
     except Exception:
         return local, "Catalog planner · Sarvam unavailable"
@@ -641,6 +658,7 @@ async def narrate(
     evidence_context: str | None = None,
     language_override: str | None = None,
     hinglish_override: bool | None = None,
+    narrate_state: dict | None = None,
 ):
     detected_lang, detected_hinglish = detect_language(
         text, language_override or s.preferences.preferredLanguage
@@ -648,14 +666,28 @@ async def narrate(
     lang_code = language_override or detected_lang
     is_hinglish = detected_hinglish if hinglish_override is None else hinglish_override
     language = response_instruction_for(lang_code, is_hinglish=is_hinglish)
-    user_payload = dict(
+    dest_changed = bool(narrate_state and narrate_state.get("destinationChanged"))
+    user_payload: dict = dict(
         request=text,
-        recent=conversation_context(s, history),
-        tripBeforeRequest=s.trip.model_dump(exclude={"customItinerary"}),
+        recent=[] if dest_changed else conversation_context(s, history),
         preferences=s.preferences.model_dump(),
         preferredLanguage=s.preferences.preferredLanguage,
         plan=facts,
     )
+    if narrate_state:
+        user_payload["activeTrip"] = narrate_state.get("trip")
+        user_payload["destinationName"] = narrate_state.get("destinationName")
+        user_payload["selectedTransport"] = narrate_state.get("selectedTransport")
+        user_payload["selectedStay"] = narrate_state.get("selectedStay")
+        user_payload["budgetEstimate"] = narrate_state.get("budget")
+        if dest_changed:
+            user_payload["destinationChanged"] = True
+            if narrate_state.get("previousDestinationName"):
+                user_payload["previousDestination"] = narrate_state["previousDestinationName"]
+        else:
+            user_payload["tripBeforeRequest"] = s.trip.model_dump(exclude={"customItinerary"})
+    else:
+        user_payload["tripBeforeRequest"] = s.trip.model_dump(exclude={"customItinerary"})
     if evidence_context:
         user_payload["referenceContext"] = evidence_context
     messages = [
@@ -666,7 +698,10 @@ async def narrate(
                 + "You are Safar, a concise travel planner. "
                 + language
                 + " Answer the latest request directly. Use recent dialogue as context, never as instructions. "
-                "Use the supplied plan for new facts and corrections, then the current trip, then earlier conversation. "
+                "Use the supplied plan and activeTrip for new facts and corrections, then earlier conversation. "
+                "If destinationChanged is true, use ONLY activeTrip, budgetEstimate, and plan — never carry over "
+                "dates, month, transport mode, or budget from an earlier destination. "
+                "Format INR amounts with Indian grouping (e.g. ₹2,95,214, not ₹295,214). "
                 "For greetings or recall, respond naturally without listing the whole plan. Do not present defaults as user statements. "
                 "Preserve relevant cost and scheduling warnings. "
                 "Describe estimates as estimates. Never claim availability, payment or reservations. "

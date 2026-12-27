@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import re
 import time
 from datetime import UTC, datetime
@@ -26,6 +27,7 @@ from .planning import (
     preview,
 )
 from .providers import get_destination, register_destination
+from .providers.geo import slugify
 from .schemas import ApprovalRecord
 from .state_manager import StateManager
 from .tool_registry import (
@@ -55,7 +57,85 @@ def event(sid, turn, kind, **body):
 
 
 def money(value):
-    return f"₹{value:,}"
+    n = int(round(value))
+    sign = "-" if n < 0 else ""
+    digits = str(abs(n))
+    if len(digits) <= 3:
+        return f"{sign}₹{digits}"
+    last3 = digits[-3:]
+    rest = digits[:-3]
+    groups = []
+    while len(rest) > 2:
+        groups.append(rest[-2:])
+        rest = rest[:-2]
+    if rest:
+        groups.append(rest)
+    return f"{sign}₹{','.join(reversed(groups))},{last3}"
+
+
+def _clean_provenance(prov):
+    if not isinstance(prov, dict):
+        return None
+    cleaned = {k: v for k, v in prov.items() if v is not None}
+    if isinstance(cleaned.get("provider"), str):
+        cleaned["provider"] = cleaned["provider"][:120] or "Safar"
+    if isinstance(cleaned.get("source"), str):
+        cleaned["source"] = cleaned["source"][:240]
+    if isinstance(cleaned.get("retrievedAt"), str):
+        cleaned["retrievedAt"] = cleaned["retrievedAt"][:80]
+    if isinstance(cleaned.get("disclaimer"), str):
+        cleaned["disclaimer"] = cleaned["disclaimer"][:400]
+    if isinstance(cleaned.get("currencyOriginal"), str):
+        cleaned["currencyOriginal"] = cleaned["currencyOriginal"][:12]
+    if "priceOriginal" in cleaned:
+        val = cleaned["priceOriginal"]
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or val < 0:
+            cleaned.pop("priceOriginal", None)
+    if "fxRate" in cleaned:
+        val = cleaned["fxRate"]
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or val <= 0:
+            cleaned.pop("fxRate", None)
+    return cleaned
+
+
+def _sanitize_booking_preview(draft: dict) -> dict:
+    """Guarantee BookingPreview conforms to SafarUI Zod schema (no null optional provenance keys)."""
+    safe_amount = lambda v: max(0, int(round(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else 0  # noqa: E731
+    items = []
+    for raw_item in (draft.get("items") or [])[:30]:
+        item = {
+            **raw_item,
+            "id": str(raw_item.get("id") or uid())[:120],
+            "label": str(raw_item.get("label") or "Line item")[:160],
+            "detail": str(raw_item.get("detail") or "")[:240],
+            "amountPerPerson": safe_amount(raw_item.get("amountPerPerson")),
+        }
+        item_prov = _clean_provenance(item.get("provenance"))
+        if item_prov is not None:
+            item["provenance"] = item_prov
+        else:
+            item.pop("provenance", None)
+        items.append(item)
+    cleaned = {
+        **draft,
+        "id": str(draft.get("id") or uid())[:120],
+        "destinationName": str(draft.get("destinationName") or "Destination")[:120],
+        "origin": str(draft.get("origin") or "Delhi")[:120],
+        "datesLabel": str(draft.get("datesLabel") or "")[:120],
+        "travellers": max(1, min(20, int(draft.get("travellers") or 1))),
+        "items": items,
+        "totalPerPerson": safe_amount(draft.get("totalPerPerson")),
+        "groupTotal": safe_amount(draft.get("groupTotal")),
+        "currency": "INR",
+        "cancellationPolicy": str(draft.get("cancellationPolicy") or "")[:400],
+        "disclaimer": str(draft.get("disclaimer") or "")[:400],
+    }
+    top_prov = _clean_provenance(cleaned.get("provenance"))
+    if top_prov is not None:
+        cleaned["provenance"] = top_prov
+    else:
+        cleaned.pop("provenance", None)
+    return cleaned
 
 
 async def tool(name, **kwargs):
@@ -65,15 +145,44 @@ async def tool(name, **kwargs):
 
 
 def revise(s, d):
-    """Merge validated changes without erasing manual choices or unrelated preferences."""
+    """Merge validated changes without erasing manual choices or leaking stale trip defaults."""
     t = s.trip.model_copy(deep=True)
     pref = s.preferences.model_copy(deep=True)
     changing = bool(d.destinationId and d.destinationId != t.destinationId)
     if changing:
+        new_dest = get_destination(d.destinationId)
         t.destinationId = d.destinationId
-        t.days = get_destination(d.destinationId)["defaultDays"]
         t.selectedExperienceIds = []
         t.customItinerary = None
+        if new_dest:
+            t.days = new_dest["defaultDays"]
+            if d.startDate is None and d.month is None:
+                t.startDate = None
+                best_months = new_dest.get("bestMonths") or []
+                if best_months and t.month not in best_months:
+                    t.month = best_months[0]
+            if d.budgetPerPerson is None:
+                typical = int(new_dest.get("typicalWeekendBudget") or 5000)
+                t.budgetPerPerson = max(500, min(500000, typical))
+            if d.transportMode is None:
+                is_intl = (
+                    (new_dest.get("countryCode") or "").upper() not in ("", "IN")
+                    or (new_dest.get("country") or "India").lower() != "india"
+                )
+                avail_opts = [
+                    o
+                    for o in (new_dest.get("transportOptions") or [])
+                    if o.get("available", True) is not False
+                ]
+                flight_opt = next((o for o in avail_opts if o.get("mode") == "flight"), None)
+                if is_intl and flight_opt:
+                    t.transportMode = "flight"
+                elif avail_opts and not any(o.get("mode") == t.transportMode for o in avail_opts):
+                    t.transportMode = avail_opts[0]["mode"]
+            if d.stayStyle is None:
+                stay_opts = new_dest.get("stayOptions") or []
+                if stay_opts and not any(o.get("style") == t.stayStyle for o in stay_opts):
+                    t.stayStyle = stay_opts[0]["style"]
     if d.month and d.month != t.month:
         t.startDate = None
     for key, value in d.model_dump(exclude_none=True).items():
@@ -264,6 +373,7 @@ class Agent:
         self._last_has_sandbox: bool = False
         self._last_only_estimates: bool = False
         self._last_reply: str = ""
+        self._narrate_state: dict | None = None
         self.last_snapshot: dict | None = None
 
     async def _call_tool(self, name: str, **kwargs):
@@ -414,6 +524,7 @@ class Agent:
                     evidence_context=self._evidence_context,
                     language_override=self.voice_language,
                     hinglish_override=self.is_hinglish,
+                    narrate_state=self._narrate_state,
                 ):
                     if len(full) + len(chunk) > 1500:
                         break
@@ -465,13 +576,14 @@ class Agent:
                 dict(mode=t.transportMode, origin=t.origin),
             ),
         }
+        resolved_date = research.resolve_month_date(t.month, t.startDate)
         if not reuse_resolved:
             jobs["transit"] = (
                 "Transport options",
                 "search_transport",
                 dict(
                     origin=t.origin,
-                    start_date=t.startDate,
+                    start_date=resolved_date,
                     days=t.days,
                     travellers=t.travellers,
                 ),
@@ -479,7 +591,7 @@ class Agent:
             jobs["stay"] = (
                 "Stays",
                 "search_hotels",
-                dict(start_date=t.startDate, days=t.days, travellers=t.travellers),
+                dict(start_date=resolved_date, days=t.days, travellers=t.travellers),
             )
         steps = {
             k: dict(id=k, label=v[0], status="active", detail="Checking…") for k, v in jobs.items()
@@ -497,14 +609,14 @@ class Agent:
                 id="transit",
                 label="Transport options",
                 status="done",
-                detail=f"{tr_src} · {len(live_options)} {tr_tag} options",
+                detail=f"{len(live_options)} {tr_tag} options",
                 source=tr_src,
             )
             steps["stay"] = dict(
                 id="stay",
                 label="Stays",
                 status="done",
-                detail=f"{st_src} · {len(live_hotels)} {st_tag} stays",
+                detail=f"{len(live_hotels)} {st_tag} stays",
                 source=st_src,
             )
         await self.action(
@@ -550,7 +662,7 @@ class Agent:
                         weather=weather,
                     )
                     continue
-                detail = data["source"]
+                detail = ""
                 if key == "transit":
                     live_options = data["options"]
                     await self.action(
@@ -559,23 +671,26 @@ class Agent:
                         status="success",
                     )
                     tag = _provenance_tag(data["options"])
-                    detail += f" · {len(data['options'])} {tag} options"
+                    detail = f"{len(data['options'])} {tag} options"
                 elif key == "stay":
                     live_hotels = data["hotels"]
                     await self.action("showHotels", hotels=data["hotels"], status="success")
                     tag = _provenance_tag(data["hotels"])
-                    detail += f" · {len(data['hotels'])} {tag} stays"
+                    detail = f"{len(data['hotels'])} {tag} stays"
                 elif key == "activities":
                     await self.action(
                         "setExperienceResults",
                         experiences=data["activities"],
                         status="success",
                     )
-                    detail += f" · {len(data['activities'])} ideas"
+                    detail = f"{len(data['activities'])} ideas"
                 elif key == "weather":
                     weather = data["weather"]
-                    if weather:
-                        detail += f" · {weather['monthLabel']}, {weather['tempLow']}–{weather['tempHigh']}°C"
+                    detail = (
+                        f"{weather['monthLabel']}, {weather['tempLow']}–{weather['tempHigh']}°C"
+                        if weather
+                        else "Unavailable"
+                    )
                 elif key == "route":
                     await self.action(
                         "displayRoute",
@@ -583,8 +698,11 @@ class Agent:
                         routePoints=data["points"],
                         visible=bool(data["points"]),
                     )
-                    if "km" in data:
-                        detail += f" · ~{data['km']} km, {data['minutes']} min driving"
+                    detail = (
+                        f"~{data['km']} km, {data['minutes']} min driving"
+                        if "km" in data
+                        else ("Indicative corridor" if data["points"] else "No route corridor")
+                    )
                 steps[key] = {
                     **steps[key],
                     "status": "done",
@@ -623,20 +741,21 @@ class Agent:
 
     async def booking(self, t, *, transport_options=None, stay_options=None):
         is_dynamic = t.destinationId not in PLACES
+        resolved_date = research.resolve_month_date(t.month, t.startDate)
         if transport_options is None or stay_options is None:
             tr_res, st_res = await asyncio.gather(
                 self._call_tool(
                     "search_transport",
                     destination=t.destinationId,
                     origin=t.origin,
-                    start_date=t.startDate,
+                    start_date=resolved_date,
                     days=t.days,
                     travellers=t.travellers,
                 ),
                 self._call_tool(
                     "search_hotels",
                     destination=t.destinationId,
-                    start_date=t.startDate,
+                    start_date=resolved_date,
                     days=t.days,
                     travellers=t.travellers,
                 ),
@@ -657,6 +776,7 @@ class Agent:
                 f"Indicative estimate from {t.origin}. Verify current fares with operators before booking. "
                 "Approval saves a sample reference only."
             )
+        draft = _sanitize_booking_preview(draft)
         token = await self.db.issue(self.i.sessionId, t, draft)
         if self._progress is not None:
             await self.state_manager.commit_progress(
@@ -844,16 +964,23 @@ class Agent:
             if d.destinationId and not get_destination(d.destinationId)
             else None
         )
+        resolved_month_for_query = None
         if query_name:
             await self.status("researching", f"Researching {query_name} across services")
+            changing_query = (
+                not s.trip.destinationId or slugify(query_name) != s.trip.destinationId
+            )
+            resolved_month_for_query = d.month or (s.trip.month if not changing_query else s.trip.month)
+            raw_start = d.startDate if changing_query else (d.startDate or s.trip.startDate)
+            resolved_start = research.resolve_month_date(resolved_month_for_query, raw_start)
             resolved = await self._call_tool(
                 "resolve_destination",
                 query=query_name,
                 origin=d.origin or s.trip.origin,
-                start_date=d.startDate or s.trip.startDate,
+                start_date=resolved_start,
                 days=d.days or s.trip.days,
                 travellers=d.travellers or s.trip.travellers,
-                month=d.month or s.trip.month,
+                month=resolved_month_for_query,
             )
             profile = resolved.get("destination")
             if profile:
@@ -906,7 +1033,7 @@ class Agent:
                         "resolve_destination",
                         query=q,
                         origin=t.origin,
-                        start_date=t.startDate,
+                        start_date=research.resolve_month_date(t.month, t.startDate),
                         days=t.days,
                         travellers=t.travellers,
                         month=t.month,
@@ -1024,11 +1151,20 @@ class Agent:
         )
         # Fetch live/open/estimated options BEFORE finalizing itinerary & budget so UI stays fresh.
         if should_investigate:
+            month_matches_resolved = (
+                resolved_month_for_query is None or t.month == resolved_month_for_query
+            )
+            reuse_ok = (
+                just_resolved
+                and not d.refreshLivePrices
+                and not pricing_stale
+                and (month_matches_resolved or not research.live())
+            )
             weather, live_options, live_hotels = await self.investigate(
                 t,
                 pref,
                 bool(re.search("today|now|currently|आज", text, re.IGNORECASE)),
-                reuse_resolved=just_resolved and not d.refreshLivePrices and not pricing_stale,
+                reuse_resolved=reuse_ok,
             )
             if live_options:
                 live_options = _sort_transport_options(live_options, d.sortBy)
@@ -1054,6 +1190,15 @@ class Agent:
                     "patchDestinationMeta", **_meta_patch(dest, weather=weather, month=t.month)
                 )
         transit, stay, acts = choices(t, transport_options=live_options, stay_options=live_hotels)
+        live_patch = {}
+        if transit.get("available", True) is not False and transit.get("mode") and transit["mode"] != t.transportMode:
+            t.transportMode = transit["mode"]
+            live_patch["transportMode"] = transit["mode"]
+        if stay.get("style") and stay["style"] != t.stayStyle:
+            t.stayStyle = stay["style"]
+            live_patch["stayStyle"] = stay["style"]
+        if live_patch:
+            await self.action("updateTripDetails", **live_patch)
         cost = estimate_budget_with_live(
             t, transport_options=live_options, stay_options=live_hotels
         )
@@ -1065,6 +1210,15 @@ class Agent:
         self._last_target_budget = t.budgetPerPerson
         self._last_has_sandbox = bool(overall_prov.get("isSandbox"))
         self._last_only_estimates = not (is_truly_live(transit) or is_truly_live(stay))
+        self._narrate_state = {
+            "trip": t.model_dump(exclude={"customItinerary"}),
+            "destinationName": dest["name"],
+            "destinationChanged": changing,
+            "previousDestinationName": s.destinationName,
+            "selectedTransport": transit["label"],
+            "selectedStay": stay["name"],
+            "budget": cost,
+        }
         rebuild = (
             selected
             or bool(live_options or live_hotels)

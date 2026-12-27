@@ -260,6 +260,9 @@ export function JournalDocument({
   const selectedLangOption =
     SUPPORTED_LANGUAGES.find((l) => l.code === selectedLang) ?? SUPPORTED_LANGUAGES[0];
 
+  const displayedLang: LanguageCode =
+    translating || showTranslated ? selectedLang : 'en-IN';
+
   const handleLanguageChange = async (nextLang: LanguageCode) => {
     translateAbortRef.current?.abort();
     translateAbortRef.current = null;
@@ -551,7 +554,7 @@ export function JournalDocument({
                 )}
                 <span className="sr-only">Translate plan</span>
                 <select
-                  value={selectedLang}
+                  value={displayedLang}
                   onChange={(e) => void handleLanguageChange(e.target.value as LanguageCode)}
                   aria-label="Translate plan language"
                   className="bg-transparent pr-1 text-[0.8125rem] font-medium text-[var(--color-ink)] focus:outline-none"
