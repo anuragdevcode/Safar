@@ -22,6 +22,33 @@ mcp = FastMCP("Safar travel")
 mcp.tool()(estimate_budget)
 
 
+def resolve_month_date(month: str | None, start_date: str | None = None) -> str | None:
+    """Return a future ISO date matching ``month`` when ``start_date`` is missing, stale, or mismatched."""
+    today = date.today()
+    months = list(calendar.month_name)
+    valid_month = month if month in months[1:] else None
+    if start_date:
+        try:
+            parsed = date.fromisoformat(start_date)
+            if parsed >= today and (valid_month is None or months[parsed.month] == valid_month):
+                return parsed.isoformat()
+        except ValueError:
+            pass
+    if not valid_month:
+        return None
+    m_idx = months.index(valid_month)
+    last_day = calendar.monthrange(today.year, m_idx)[1]
+    if m_idx == today.month:
+        if today.day + 14 <= last_day:
+            return date(today.year, m_idx, today.day + 14).isoformat()
+        year = today.year + 1
+    elif m_idx > today.month:
+        year = today.year
+    else:
+        year = today.year + 1
+    return date(year, m_idx, min(15, calendar.monthrange(year, m_idx)[1])).isoformat()
+
+
 def live() -> bool:
     return live_research_enabled()
 
@@ -104,10 +131,11 @@ async def resolve_destination(
     for key, dest in PLACES.items():
         if dest["name"].lower() == low:
             return source("Safar catalog", destination=PLACES[key], isDynamic=False)
+    resolved_date = resolve_month_date(month, start_date)
     profile = await pool.build_destination_profile(
         clean,
         origin=origin,
-        start_date=start_date,
+        start_date=resolved_date,
         days=days,
         travellers=travellers,
         month=month,
@@ -165,11 +193,13 @@ async def search_hotels(
     start_date: str | None = None,
     days: int = 3,
     travellers: int = 2,
+    month: str | None = None,
 ) -> dict:
     """Return live hotel quotes when configured (SerpApi / LiteAPI), else OSM or catalog stays."""
     d = get_destination(destination)
     if not d:
         return source("Unknown destination", hotels=[])
+    resolved_date = resolve_month_date(month, start_date)
     url = "https://www.booking.com/searchresults.html?ss=" + quote_plus(d["name"])
     live_hotels = [p for p in pool.providers_for("hotels") if p.tier == "live_priced"]
     if live() and live_hotels:
@@ -180,7 +210,7 @@ async def search_hotels(
             dest_coords=d["coords"],
             dest_country=d.get("country", "India"),
             dest_country_code=d.get("countryCode") or resolve_country_code(d.get("country")),
-            start_date=start_date,
+            start_date=resolved_date,
             days=days,
             travellers=travellers,
             default_image=d.get("heroImage", "/images/destination-default.svg"),
@@ -224,8 +254,10 @@ async def search_flights(
     start_date: str | None = None,
     days: int = 3,
     travellers: int = 2,
+    month: str | None = None,
 ) -> dict:
     """Search live flights (Duffel -> SerpApi Google Flights) or indicative estimate."""
+    resolved_date = resolve_month_date(month, start_date)
     d = get_destination(destination)
     dest_geo = (
         {
@@ -254,7 +286,7 @@ async def search_flights(
         dest_country=dest_geo["country"],
         dest_country_code=dest_geo.get("countryCode")
         or resolve_country_code(dest_geo.get("country")),
-        start_date=start_date,
+        start_date=resolved_date,
         days=days,
         travellers=travellers,
     )
@@ -278,8 +310,10 @@ async def search_transport(
     start_date: str | None = None,
     days: int = 3,
     travellers: int = 2,
+    month: str | None = None,
 ) -> dict:
     """Return live/sandbox transport fares where configured, seamlessly backed by catalog or estimates."""
+    resolved_date = resolve_month_date(month, start_date)
     d = get_destination(destination)
     is_india = (d.get("countryCode") or resolve_country_code((d or {}).get("country"))) == "IN"
     links = (
@@ -322,7 +356,7 @@ async def search_transport(
                 dest_coords=d["coords"],
                 dest_country=d.get("country", "India"),
                 dest_country_code=d.get("countryCode") or resolve_country_code(d.get("country")),
-                start_date=start_date,
+                start_date=resolved_date,
                 days=days,
                 travellers=travellers,
                 mode=mode,

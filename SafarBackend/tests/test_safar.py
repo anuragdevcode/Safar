@@ -584,3 +584,89 @@ def test_dynamic_parsing_provenance_and_ui_actions(client):
             )
     finally:
         clear_dynamic_destinations()
+
+
+def test_money_indian_grouping_and_switch_resets_stale_defaults(client):
+    from safar.agent.orchestrator import _sanitize_booking_preview, money
+
+    assert money(295214) == "₹2,95,214"
+    assert money(77024) == "₹77,024"
+    assert money(12345678) == "₹1,23,45,678"
+    assert money(-13256) == "-₹13,256"
+
+    # Booking preview sanitizer strips null optional keys in provenance (Zod compatibility).
+    sanitized = _sanitize_booking_preview(
+        {
+            "id": "p1",
+            "destinationName": "Rishikesh",
+            "origin": "Delhi",
+            "datesLabel": "February, 3 days",
+            "travellers": 2,
+            "items": [
+                {
+                    "id": "transport",
+                    "kind": "transport",
+                    "label": "Train",
+                    "detail": "Round trip",
+                    "amountPerPerson": 1200,
+                    "confidence": "estimated",
+                    "provenance": {
+                        "status": "estimate",
+                        "provider": "Safar",
+                        "source": "Catalog",
+                        "isSandbox": False,
+                        "retrievedAt": "2026-12-27T00:00:00Z",
+                        "disclaimer": None,
+                    },
+                }
+            ],
+            "totalPerPerson": 1200,
+            "groupTotal": 2400,
+            "currency": "INR",
+            "confidence": "estimated",
+            "cancellationPolicy": "Check terms.",
+            "disclaimer": "Sample only.",
+            "provenance": {
+                "status": "estimate",
+                "provider": "Safar",
+                "source": "Catalog",
+                "isSandbox": False,
+                "retrievedAt": "2026-12-27T00:00:00Z",
+                "disclaimer": None,
+            },
+        }
+    )
+    assert "disclaimer" not in sanitized["provenance"]
+    assert "disclaimer" not in sanitized["items"][0]["provenance"]
+
+    # Switching from Rishikesh (Feb, train, ₹6,000) to Japan (no month/mode/budget given)
+    # resets stale budget/mode/month defaults cleanly and avoids duplicate ResearchStrip source labels.
+    s = session(
+        client,
+        destinationId="rishikesh",
+        month="February",
+        startDate="2027-02-14",
+        transportMode="train",
+        budgetPerPerson=6000,
+    )
+    events = send(client, s, text="Plan a 4-day trip to Japan from Delhi")
+    patch = action(events, "updateTripDetails")
+    assert patch["transportMode"] == "flight"
+    assert patch["budgetPerPerson"] == PLACES["japan"]["typicalWeekendBudget"]
+    assert patch["month"] == PLACES["japan"]["bestMonths"][0]
+    assert patch["startDate"] is None
+    reply = next(e["text"] for e in events if e["type"] == "agent.message.complete")
+    assert "₹6,000" not in reply
+    assert "train" not in reply.lower()
+    assert "February" not in reply
+    steps = action(events, "setResearchProgress")["steps"]
+    for step in steps:
+        if step.get("source"):
+            assert not step["detail"].startswith(step["source"])
+
+    # resolve_month_date returns a future ISO date matching the requested month.
+    resolved = research.resolve_month_date("April", "2025-02-10")
+    assert resolved is not None and resolved.endswith("-04-15")
+    assert research.resolve_month_date("March", "2027-02-14").endswith("-03-15")
+    assert research.resolve_month_date("March", "2027-03-22") == "2027-03-22"
+

@@ -578,3 +578,55 @@ def test_recap_audio_llm_failure_falls_back_to_english_template(tmp_path, monkey
         assert res.headers["x-safar-recap-language"] == "en-IN"
         assert tts_stub.calls[0]["language_code"] == "en-IN"
         assert "Jaipur" in unquote(res.headers["x-safar-recap-script"])
+
+
+def test_translate_hindi_infers_en_source_and_retries_hinglish_output(tmp_path, monkeypatch):
+    _base_env(tmp_path, monkeypatch, sarvam_on=True)
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode())
+        seen_payloads.append(payload)
+        if payload["model"] == "mayura:v1":
+            return httpx.Response(
+                200,
+                json={
+                    "translated_text": "Rishikesh में three days और drop bags रखिए",
+                    "source_language_code": "en-IN",
+                },
+            )
+        assert payload["model"] == "sarvam-translate:v1"
+        assert payload["mode"] == "formal"
+        return httpx.Response(
+            200,
+            json={
+                "translated_text": "ऋषिकेश में तीन दिन और बैग रखिए",
+                "source_language_code": "en-IN",
+            },
+        )
+
+    with TestClient(app) as client:
+        _create_session(client)
+        app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        res = client.post(
+            "/api/journal/translate",
+            json={
+                "targetLanguage": "hi-IN",
+                "sourceLanguage": "auto",
+                "mode": "modern-colloquial",
+                "title": "Three days in Rishikesh and drop bags",
+            },
+        )
+    assert res.status_code == 200
+    data = res.json()
+    assert seen_payloads[0]["source_language_code"] == "auto"
+    assert seen_payloads[0]["mode"] == "formal"
+    assert seen_payloads[0]["enable_preprocessing"] is True
+    assert seen_payloads[1]["source_language_code"] == "en-IN"
+    assert seen_payloads[1]["model"] == "sarvam-translate:v1"
+    assert seen_payloads[1]["mode"] == "formal"
+    assert data["title"] == "ऋषिकेश में तीन दिन और बैग रखिए"
+    assert data["model"] == "sarvam-translate:v1"
+    assert data["sarvamTrace"]["fallback"] is True
+    assert data["apiCalls"] == 2
+

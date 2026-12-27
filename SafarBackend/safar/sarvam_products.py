@@ -33,7 +33,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from .agent import estimate_budget, get_destination, itinerary
+from .agent import estimate_budget_with_live, get_destination, itinerary
 from .config import llm_model, sarvam_ready, stt_model, tts_model, vision_model
 from .languages import LANGUAGE_BY_CODE, LANGUAGE_CODES, normalize_language_code
 from .models import Trip
@@ -502,31 +502,157 @@ def _resolve_stops(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], list
     return [], []
 
 
+def _format_inr(amount: int | float) -> str:
+    """Format an INR integer using Indian en-IN digit grouping (e.g. ``₹2,95,214``)."""
+    n = int(round(amount))
+    sign = "-" if n < 0 else ""
+    digits = str(abs(n))
+    if len(digits) <= 3:
+        return f"{sign}₹{digits}"
+    last3 = digits[-3:]
+    rest = digits[:-3]
+    groups: list[str] = []
+    while len(rest) > 2:
+        groups.append(rest[-2:])
+        rest = rest[:-2]
+    if rest:
+        groups.append(rest)
+    return f"{sign}₹{','.join(reversed(groups))},{last3}"
+
+
+def _live_options_from_snapshot(
+    snapshot: dict[str, Any],
+) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+    """Extract live/dynamic option lists when present on a snapshot or embedded profile."""
+    profile = snapshot.get("destinationProfile") if isinstance(snapshot.get("destinationProfile"), dict) else {}
+    tr = snapshot.get("transportOptions") or profile.get("transportOptions")
+    st = snapshot.get("stayOptions") or profile.get("stayOptions")
+    ex = snapshot.get("experiences") or profile.get("experiences")
+    return (
+        tr if isinstance(tr, list) and tr else None,
+        st if isinstance(st, list) and st else None,
+        ex if isinstance(ex, list) and ex else None,
+    )
+
+
+def _valid_embedded_budget(embedded: Any) -> dict[str, int | bool] | None:
+    """Return normalized embedded snapshot budget when components sum cleanly to totalPerPerson."""
+    if not isinstance(embedded, dict):
+        return None
+    keys = (
+        "transportPerPerson",
+        "stayPerPerson",
+        "activitiesPerPerson",
+        "foodEstimatePerPerson",
+        "bufferPerPerson",
+    )
+    vals: dict[str, int] = {}
+    for key in keys:
+        raw = embedded.get(key)
+        if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+            return None
+        ival = int(round(raw))
+        if ival < 0:
+            return None
+        vals[key] = ival
+    raw_total = embedded.get("totalPerPerson")
+    if not isinstance(raw_total, (int, float)) or isinstance(raw_total, bool):
+        return None
+    total = int(round(raw_total))
+    if total <= 0 or sum(vals.values()) != total:
+        return None
+    raw_group = embedded.get("groupTotal")
+    group_total = (
+        int(round(raw_group))
+        if isinstance(raw_group, (int, float)) and not isinstance(raw_group, bool) and raw_group >= 0
+        else 0
+    )
+    raw_delta = embedded.get("deltaFromTarget")
+    delta = (
+        int(round(raw_delta))
+        if isinstance(raw_delta, (int, float)) and not isinstance(raw_delta, bool)
+        else 0
+    )
+    return {
+        **vals,
+        "totalPerPerson": total,
+        "groupTotal": group_total,
+        "deltaFromTarget": delta,
+        "isOverBudget": bool(embedded.get("isOverBudget", False)),
+    }
+
+
 def compute_budget_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Compute authoritative INR budget breakdown for a session snapshot."""
+    """Compute authoritative INR budget breakdown for a session snapshot.
+
+    Prefers live/consistent ``snapshot['budget']`` (which reflects live Stays/Tickets
+    quotes synced by the active session UI) or live options via ``estimate_budget_with_live``,
+    never reverting to stale static catalog rates when live session pricing exists.
+    """
     trip = _trip_from_snapshot(snapshot)
+    dest_label = (
+        snapshot.get("destinationName")
+        or (trip.destinationName if trip else None)
+        or (trip.destinationId if trip else None)
+    )
+    target = trip.budgetPerPerson if trip else 0
+    travellers = trip.travellers if trip else 2
+    embedded = _valid_embedded_budget(snapshot.get("budget"))
+    if embedded is not None:
+        total = int(embedded["totalPerPerson"])
+        group_total = int(embedded["groupTotal"]) or (total * travellers)
+        if trip and total > 0 and group_total != total * travellers:
+            group_total = total * travellers
+        delta = (target - total) if target > 0 else int(embedded["deltaFromTarget"])
+        is_over = (total > target) if target > 0 else bool(embedded["isOverBudget"])
+        return {
+            **embedded,
+            "groupTotal": group_total,
+            "deltaFromTarget": delta,
+            "isOverBudget": is_over,
+            "destination": dest_label,
+            "origin": trip.origin if trip else None,
+            "days": trip.days if trip else None,
+            "travellers": travellers,
+            "targetPerPerson": target,
+            "source": "snapshot_live_budget",
+        }
     if trip and trip.destinationId and get_destination(trip.destinationId):
-        budget = estimate_budget(trip)
+        tr_opts, st_opts, ex_opts = _live_options_from_snapshot(snapshot)
+        budget = estimate_budget_with_live(
+            trip,
+            transport_options=tr_opts,
+            stay_options=st_opts,
+            experiences=ex_opts,
+        )
         return {
             **budget,
-            "destination": snapshot.get("destinationName") or trip.destinationName or trip.destinationId,
+            "destination": dest_label,
             "origin": trip.origin,
             "days": trip.days,
             "travellers": trip.travellers,
             "targetPerPerson": trip.budgetPerPerson,
-            "source": "deterministic_planner",
+            "source": "live_options_planner" if (tr_opts or st_opts) else "deterministic_planner",
         }
-    embedded = snapshot.get("budget") if isinstance(snapshot.get("budget"), dict) else {}
+    raw_embedded = snapshot.get("budget") if isinstance(snapshot.get("budget"), dict) else {}
+    total = int(raw_embedded.get("totalPerPerson", 0) or 0)
+    delta = (target - total) if (target > 0 and total > 0) else int(raw_embedded.get("deltaFromTarget", 0) or 0)
+    is_over = (total > target) if (target > 0 and total > 0) else bool(raw_embedded.get("isOverBudget", False))
     return {
-        "transportPerPerson": int(embedded.get("transportPerPerson", 0) or 0),
-        "stayPerPerson": int(embedded.get("stayPerPerson", 0) or 0),
-        "activitiesPerPerson": int(embedded.get("activitiesPerPerson", 0) or 0),
-        "foodEstimatePerPerson": int(embedded.get("foodEstimatePerPerson", 0) or 0),
-        "bufferPerPerson": int(embedded.get("bufferPerPerson", 0) or 0),
-        "totalPerPerson": int(embedded.get("totalPerPerson", 0) or 0),
-        "groupTotal": int(embedded.get("groupTotal", 0) or 0),
-        "deltaFromTarget": int(embedded.get("deltaFromTarget", 0) or 0),
-        "isOverBudget": bool(embedded.get("isOverBudget", False)),
+        "transportPerPerson": int(raw_embedded.get("transportPerPerson", 0) or 0),
+        "stayPerPerson": int(raw_embedded.get("stayPerPerson", 0) or 0),
+        "activitiesPerPerson": int(raw_embedded.get("activitiesPerPerson", 0) or 0),
+        "foodEstimatePerPerson": int(raw_embedded.get("foodEstimatePerPerson", 0) or 0),
+        "bufferPerPerson": int(raw_embedded.get("bufferPerPerson", 0) or 0),
+        "totalPerPerson": total,
+        "groupTotal": int(raw_embedded.get("groupTotal", 0) or 0),
+        "deltaFromTarget": delta,
+        "isOverBudget": is_over,
+        "destination": dest_label,
+        "origin": trip.origin if trip else None,
+        "days": trip.days if trip else None,
+        "travellers": travellers,
+        "targetPerPerson": target,
         "source": "snapshot_budget",
     }
 
@@ -543,21 +669,36 @@ def compute_split_bill(snapshot: dict[str, Any], travellers_count: int | None = 
     if travellers_count and travellers_count > 0 and per_person_base > 0:
         # Fixed per-person costs scale cleanly when group size changes.
         group_total = per_person_base * count
+    elif base_travellers > 0 and per_person_base > 0 and group_total != per_person_base * base_travellers:
+        group_total = per_person_base * base_travellers
     share, remainder = divmod(group_total, count)
+    breakdown = {
+        "transport": int(budget.get("transportPerPerson", 0) or 0),
+        "stay": int(budget.get("stayPerPerson", 0) or 0),
+        "activities": int(budget.get("activitiesPerPerson", 0) or 0),
+        "food": int(budget.get("foodEstimatePerPerson", 0) or 0),
+        "buffer": int(budget.get("bufferPerPerson", 0) or 0),
+    }
+    target_per_person = int(budget.get("targetPerPerson", 0) or 0)
+    is_over_budget = (
+        (per_person_base > target_per_person)
+        if (target_per_person > 0 and per_person_base > 0)
+        else bool(budget.get("isOverBudget", False))
+    )
+    math_verified = (
+        (share * count + remainder == group_total)
+        and (per_person_base == 0 or sum(breakdown.values()) == per_person_base)
+    )
     return {
         "travellers": count,
         "group_total_inr": group_total,
         "per_person_inr": share,
         "remainder_inr": remainder,
-        "breakdown_per_person_inr": {
-            "transport": int(budget.get("transportPerPerson", 0) or 0),
-            "stay": int(budget.get("stayPerPerson", 0) or 0),
-            "activities": int(budget.get("activitiesPerPerson", 0) or 0),
-            "food": int(budget.get("foodEstimatePerPerson", 0) or 0),
-            "buffer": int(budget.get("bufferPerPerson", 0) or 0),
-        },
-        "target_per_person_inr": int(budget.get("targetPerPerson", 0) or 0),
-        "is_over_budget": bool(budget.get("isOverBudget", False)),
+        "breakdown_per_person_inr": breakdown,
+        "target_per_person_inr": target_per_person,
+        "is_over_budget": is_over_budget,
+        "math_verified": math_verified,
+        "source": str(budget.get("source") or "snapshot_budget"),
     }
 
 
@@ -595,7 +736,7 @@ def compute_packing_and_conflicts(snapshot: dict[str, Any]) -> dict[str, Any]:
             {
                 "type": "budget_overrun",
                 "severity": "warning",
-                "message": f"Estimated spend is ₹{over_by} per person over target budget.",
+                "message": f"Estimated spend is {_format_inr(over_by)} per person over target budget.",
             }
         )
     for skipped_title in skipped:
@@ -1936,7 +2077,10 @@ async def get_dubbing_job_status(client: httpx.AsyncClient, job_id: str) -> dict
 COWORK_INSTRUCTIONS = (
     "You are Safar Cowork, a group-trip coordination agent. Before drafting any brief, "
     "ALWAYS call get_trip_state, compute_split_bill, and check_packing_and_conflicts. "
-    "Never invent rupee amounts, dates, or bookings; copy exact INR numbers returned by tools. "
+    "Never invent rupee amounts, dates, or bookings; copy exact INR numbers returned by tools "
+    "using Indian digit grouping (e.g. ₹19,256, ₹77,024, ₹2,95,214). "
+    "State clearly if per_person_inr exceeds target_per_person_inr — never claim within or under budget "
+    "when is_over_budget is true. "
     "Respond concisely with a Markdown group brief and a short WhatsApp-ready shareable message."
 )
 
@@ -2119,6 +2263,7 @@ def _execute_cowork_tool(
     if name == "get_trip_state":
         stops, skipped = _resolve_stops(snapshot)
         trip = _trip_from_snapshot(snapshot)
+        budget = compute_budget_summary(snapshot)
         return {
             "destination": snapshot.get("destinationName")
             or (trip.destinationName if trip else None)
@@ -2128,7 +2273,14 @@ def _execute_cowork_tool(
             "month": trip.month if trip else None,
             "startDate": trip.startDate if trip else None,
             "travellers": default_travellers or (trip.travellers if trip else 2),
+            "transportMode": trip.transportMode if trip else None,
+            "stayStyle": trip.stayStyle if trip else None,
             "budgetPerPerson": trip.budgetPerPerson if trip else None,
+            "totalPerPerson": budget.get("totalPerPerson"),
+            "groupTotal": budget.get("groupTotal"),
+            "isOverBudget": bool(budget.get("isOverBudget", False)),
+            "deltaFromTarget": budget.get("deltaFromTarget"),
+            "budgetSource": budget.get("source"),
             "stops": stops[:20],
             "skipped": skipped,
         }
@@ -2160,10 +2312,23 @@ def _deterministic_cowork_brief(
     lines = [
         f"## {days}-Day {dest} Group Brief ({when})",
         f"- **Travellers:** {split_bill['travellers']}",
-        f"- **Group Total:** ₹{split_bill['group_total_inr']:,}",
-        f"- **Per Person:** ₹{split_bill['per_person_inr']:,}"
-        + (f" (+₹{split_bill['remainder_inr']} rounding remainder)" if split_bill["remainder_inr"] else ""),
+        f"- **Group Total:** {_format_inr(split_bill['group_total_inr'])}",
+        f"- **Per Person:** {_format_inr(split_bill['per_person_inr'])}"
+        + (
+            f" (+{_format_inr(split_bill['remainder_inr'])} rounding remainder)"
+            if split_bill["remainder_inr"]
+            else ""
+        ),
     ]
+    target = int(split_bill.get("target_per_person_inr", 0) or 0)
+    if target > 0 and split_bill["per_person_inr"] > 0:
+        if split_bill["is_over_budget"]:
+            diff = split_bill["per_person_inr"] - target
+            lines.append(
+                f"- **Budget Status:** Over {_format_inr(target)}/person target by {_format_inr(diff)}/person"
+            )
+        else:
+            lines.append(f"- **Budget Status:** Within {_format_inr(target)}/person target")
     if goal:
         lines.append(f"- **Goal:** {goal.strip()[:200]}")
     if conflicts_info["conflicts"]:
@@ -2178,8 +2343,8 @@ def _deterministic_cowork_brief(
 
     whatsapp = (
         f"Safar brief for {days}-day {dest} ({when}): "
-        f"{split_bill['travellers']} travellers, total ₹{split_bill['group_total_inr']:,}, "
-        f"₹{split_bill['per_person_inr']:,} per person. "
+        f"{split_bill['travellers']} travellers, total {_format_inr(split_bill['group_total_inr'])}, "
+        f"{_format_inr(split_bill['per_person_inr'])} per person. "
         f"{conflicts_info['conflict_count']} conflict(s) flagged."
     )
     return "\n".join(lines), whatsapp
@@ -2666,6 +2831,20 @@ async def run_cowork_trip_brief(
     whatsapp_draft = det_whatsapp
 
     numeric_check = verify_numbers_against_trip(brief_markdown, allowed_nums)
+    budget_contradiction = bool(
+        split_bill.get("is_over_budget")
+        and re.search(
+            r"(?<!not\s)(?<!isn't\s)(?<!aren't\s)\b(?:within|under|fits?\s+in)\b.{0,28}\bbudget\b",
+            brief_markdown,
+            re.IGNORECASE,
+        )
+    )
+    if budget_contradiction:
+        numeric_check["passed"] = False
+        numeric_check["budget_contradiction"] = True
+    if not split_bill.get("math_verified", True):
+        numeric_check["passed"] = False
+        numeric_check["split_math_mismatch"] = True
     return {
         "brief_markdown": brief_markdown,
         "split_bill": split_bill,
