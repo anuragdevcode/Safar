@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { Minus, Plus, Route as RouteIcon, ShieldCheck, Utensils, Sun } from 'lucide-react';
+import { Minus, Plus, Route as RouteIcon, ShieldCheck, Sparkles, Utensils, Sun } from 'lucide-react';
 import type { BudgetBreakdown, DestinationProfile, Provenance, TripState, WeatherProfile } from '../types/trip';
 import { TravellerFigure, WeatherGlyph } from './DimensionalIcons';
 import { PriceSourceBadge } from './PriceSourceBadge';
@@ -11,6 +11,8 @@ interface LiveJourneyBoardProps {
   weather: WeatherProfile | null;
   budget: BudgetBreakdown;
   pricingProvenance?: Provenance;
+  savesNight?: boolean;
+  nights?: number;
   onChangeTravellers: (count: number) => void;
   onOpenBudgetControl: () => void;
 }
@@ -29,6 +31,8 @@ export function LiveJourneyBoard({
   weather,
   budget,
   pricingProvenance,
+  savesNight = false,
+  nights,
   onChangeTravellers,
   onOpenBudgetControl,
 }: LiveJourneyBoardProps) {
@@ -48,16 +52,16 @@ export function LiveJourneyBoard({
   ];
 
   return (
-    <div className="space-y-3">
+    <div className="min-w-0 max-w-full space-y-3">
       {/* Dynamic Visual Facts Strip */}
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="grid min-w-0 max-w-full gap-3 sm:grid-cols-3">
         {/* 1. Dynamic Traveller Crew Symbol Builder */}
         <motion.div
           layout
           initial={{ opacity: 0, y: 10, scale: 0.98 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
-          className="flex flex-col justify-between rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] p-3.5"
+          className="flex min-w-0 flex-col justify-between rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] p-3.5"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-[0.75rem] font-medium text-[var(--color-ink-secondary)]">
@@ -217,6 +221,15 @@ export function LiveJourneyBoard({
 
       {/* Glanceable high-signal travel essentials strip */}
       <div className="flex flex-wrap items-center gap-2 text-[0.75rem]">
+        {savesNight && (
+          <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-accent)]/70 bg-[var(--color-accent-soft)] px-2.5 py-1 font-medium text-[var(--color-ink)]">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent-text)]" aria-hidden="true" />
+            <span>
+              Overnight bus saves 1 hotel night
+              {nights !== undefined ? ` (${nights} ${nights === 1 ? 'night' : 'nights'} budgeted)` : ''}
+            </span>
+          </span>
+        )}
         <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)]/70 px-2.5 py-1 text-[var(--color-ink-secondary)]">
           <Sun className="h-3.5 w-3.5 text-[var(--color-accent)]" aria-hidden="true" />
           <span>{destination.bestMonths.join(' · ')}</span>

@@ -11,10 +11,11 @@ import {
   Mountain,
 } from 'lucide-react';
 import type { ExperienceCategory, ExperienceItem } from '../types/trip';
-import { PriceSourceBadge, SafeImage } from './PriceSourceBadge';
+import { DEFAULT_DESTINATION_IMAGE, PriceSourceBadge, SafeImage } from './PriceSourceBadge';
 
 interface ExperienceCardsProps {
   experiences: ExperienceItem[];
+  fallbackImage?: string;
   selectedIds: string[];
   savedIds: string[];
   dismissedIds: string[];
@@ -41,6 +42,7 @@ const CAT_LABELS: Record<ExperienceCategory | 'all', string> = {
 
 export function ExperienceCards({
   experiences,
+  fallbackImage,
   selectedIds,
   savedIds,
   dismissedIds,
@@ -73,11 +75,13 @@ export function ExperienceCards({
   });
 
   const comparedItems = experiences.filter((e) => compareIds.includes(e.id));
+  const defaultFallback =
+    (fallbackImage && fallbackImage.trim()) || DEFAULT_DESTINATION_IMAGE;
 
   return (
-    <div className="space-y-4">
+    <div className="w-full min-w-0 max-w-full space-y-4 overflow-x-clip">
       {/* Subtle inline filter row */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -136,7 +140,7 @@ export function ExperienceCards({
             initial={{ opacity: 0, y: -6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
-            className="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--color-forest)]/40 bg-[var(--color-paper-raised)] p-4"
+            className="w-full min-w-0 max-w-full overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--color-forest)]/40 bg-[var(--color-paper-raised)] p-4"
           >
             <div className="mb-3 flex items-center justify-between">
               <h4 className="text-[0.875rem] font-semibold text-[var(--color-ink)]">
@@ -207,13 +211,14 @@ export function ExperienceCards({
           </button>
         </div>
       ) : (
-        <div className="flex gap-4 overflow-x-auto pb-2 safar-snap-row sm:grid sm:grid-cols-2 sm:overflow-visible sm:pb-0">
+        <div className="flex w-full min-w-0 max-w-full gap-3 overflow-x-auto pb-2 safar-snap-row safar-scroll sm:grid sm:grid-cols-2 sm:gap-4 sm:overflow-visible sm:pb-0">
           {visible.map((exp, idx) => {
             const selected = selectedIds.includes(exp.id);
             const saved = savedIds.includes(exp.id);
             const comparing = compareIds.includes(exp.id);
             const changed = changedIds.includes(exp.id);
             const highlighted = activeTargetId === exp.id;
+            const cardImage = (exp.image && exp.image.trim()) || defaultFallback;
 
             return (
               <motion.article
@@ -222,7 +227,7 @@ export function ExperienceCards({
                 layout
                 onMouseEnter={(e) => onHover(exp.id, e)}
                 onMouseLeave={() => onHover(null)}
-                className={`safar-snap-card flex w-[84vw] max-w-[360px] shrink-0 flex-col overflow-hidden rounded-[var(--radius-lg)] border bg-[var(--color-paper-raised)] transition-colors sm:w-auto sm:max-w-none ${
+                className={`safar-snap-card flex min-w-0 w-[calc(100%-24px)] max-w-[330px] shrink-0 flex-col overflow-hidden rounded-[var(--radius-lg)] border bg-[var(--color-paper-raised)] transition-colors sm:w-auto sm:max-w-none ${
                   changed
                     ? 'border-[var(--color-accent)]'
                     : highlighted
@@ -234,10 +239,12 @@ export function ExperienceCards({
               >
                 <div className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--color-surface)]">
                   <SafeImage
-                    src={exp.image}
+                    src={cardImage}
+                    fallbackSrc={defaultFallback}
                     alt={exp.title}
                     className="h-full w-full object-cover"
-                    loading={idx < 2 ? 'eager' : 'lazy'}
+                    loading="eager"
+                    decoding="async"
                   />
                   <span className="absolute left-3 top-3 inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-[var(--color-canvas)]/92 px-1.5 font-meta text-[0.7rem] font-medium text-[var(--color-ink)]">
                     {idx + 1}
@@ -305,7 +312,7 @@ export function ExperienceCards({
                     )}
                   </div>
 
-                  <div className="mt-auto pt-4 flex items-center justify-between gap-2 border-t border-[var(--color-border)]/70 mt-4">
+                  <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)]/70 pt-4">
                     <div className="flex items-center gap-1">
                       <button
                         type="button"

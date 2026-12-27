@@ -87,7 +87,7 @@ export function ArrivalCanvas({
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -16, scale: 0.985 }}
       transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
-      className="safar-sunwash relative flex min-h-[100dvh] w-full flex-col items-center justify-center overflow-hidden px-5 pb-14 pt-8"
+      className="safar-sunwash relative flex min-h-[100dvh] w-full min-w-0 max-w-full flex-col items-center justify-center overflow-hidden overflow-x-clip px-5 pb-14 pt-8"
     >
       {/* Delicate hairline compass rings & editorial dashed arc inspired by Safar brand mockups */}
       <svg
@@ -120,20 +120,20 @@ export function ArrivalCanvas({
       {/* Subtle corner editorial index marks removed for a cleaner Arrival canvas */}
 
       {/* Top-right compact language & concierge bar */}
-      <div className="no-print absolute right-4 top-3.5 z-20 flex items-center gap-2">
+      <div className="no-print absolute right-3.5 top-3.5 z-20 flex max-w-[calc(100vw-4.75rem)] items-center gap-1.5 sm:right-4 sm:gap-2">
         <VoiceConciergeButton
           sessionId={sessionId}
           language={language}
           onStartDualBrainVoice={onToggleMic}
           compact
         />
-        <label className="safar-glass inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] px-2.5 text-[0.72rem] font-medium text-[var(--color-ink)]">
-          <Globe className="h-3.5 w-3.5 text-[var(--color-ink-secondary)]" aria-hidden="true" />
+        <label className="safar-glass inline-flex h-8 min-w-0 items-center gap-1.5 rounded-[var(--radius-full)] px-2.5 text-[0.72rem] font-medium text-[var(--color-ink)]">
+          <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink-secondary)]" aria-hidden="true" />
           <select
             value={language}
             onChange={(e) => onChangeLanguage(e.target.value as LanguageCode)}
             aria-label="Interface language"
-            className="bg-transparent pr-0.5 text-[0.72rem] font-medium text-[var(--color-ink)] focus:outline-none"
+            className="max-w-[148px] truncate bg-transparent pr-0.5 text-[0.72rem] font-medium text-[var(--color-ink)] focus:outline-none sm:max-w-none"
           >
             {SUPPORTED_LANGUAGES.map((lang) => (
               <option key={lang.code} value={lang.code}>
@@ -307,10 +307,6 @@ export function ArrivalCanvas({
             <Send className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </form>
-
-        <p className="mt-2 text-[0.7rem] text-[var(--color-muted)]">
-          {t.heicHint}
-        </p>
 
         {/* Quiet editorial starters */}
         <div className="mt-4 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[0.8125rem] text-[var(--color-ink)]/80">

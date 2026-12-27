@@ -23,6 +23,7 @@ import {
   computeBudget,
   detectBudgetConflict,
   getDestination,
+  getNights,
   getSelectedStay,
   getSelectedTransport,
   isOvernightTransit,
@@ -31,6 +32,7 @@ import {
 import { matchInspiration } from './services/nlu';
 import { analyzeInspirationImage, isVoiceRecognitionSupported } from './services/sarvam';
 import {
+  computeReadinessSummary,
   fetchSarvamHealth,
   type ExtractedBooking,
   type SarvamHealthPayload,
@@ -135,6 +137,12 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
   const [sarvamDrawerOpen, setSarvamDrawerOpen] = useState(false);
   const [docImportOpen, setDocImportOpen] = useState(false);
   const inspirationReqRef = useRef(0);
+  const coworkScrollCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    coworkScrollCleanupRef.current?.();
+    coworkScrollCleanupRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (initialHealth) {
@@ -635,7 +643,10 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
   );
 
   const handleOpenCoworkBrief = useCallback(() => {
-    const nextDest = destination ?? candidateDestinations[0];
+    const nextDest =
+      destination ??
+      candidateDestinations[0] ??
+      Object.values(destinationCatalog)[0];
     if (!destination && nextDest) {
       void runUiAction('setDestination', {
         destinationId: nextDest.id,
@@ -648,13 +659,45 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
       void runUiAction('generateItineraryView', { view: 'journal', phase: 'journal' }, 'user');
     }
     patchMap({ mobilePane: 'canvas' });
-    window.setTimeout(() => {
-      document.getElementById('cowork-brief-panel')?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'start',
+
+    coworkScrollCleanupRef.current?.();
+    let done = false;
+    let rafId = 0;
+    let timeoutId = 0;
+    let observer: MutationObserver | null = null;
+
+    const cleanup = () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (timeoutId) window.clearTimeout(timeoutId);
+      observer?.disconnect();
+      observer = null;
+      if (coworkScrollCleanupRef.current === cleanup) {
+        coworkScrollCleanupRef.current = null;
+      }
+    };
+
+    const tryScroll = () => {
+      if (done) return true;
+      const el = document.getElementById('cowork-brief-panel');
+      if (!el) return false;
+      done = true;
+      cleanup();
+      rafId = window.requestAnimationFrame(() => {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
-    }, 350);
-  }, [destination, candidateDestinations, patchMap]);
+      return true;
+    };
+
+    coworkScrollCleanupRef.current = cleanup;
+    rafId = window.requestAnimationFrame(() => {
+      if (tryScroll()) return;
+      observer = new MutationObserver(() => {
+        tryScroll();
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      timeoutId = window.setTimeout(cleanup, 6000);
+    });
+  }, [destination, candidateDestinations, destinationCatalog, patchMap]);
 
   const handleImportBooking = useCallback(
     (bookingItem: ExtractedBooking) => {
@@ -755,11 +798,25 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
     />
   );
 
+  const sarvamSummary = useMemo(
+    () => computeReadinessSummary(sarvamHealth),
+    [sarvamHealth]
+  );
+  const sarvamCompactDotClass = !sarvamHealth?.products
+    ? 'bg-[var(--color-muted)]'
+    : sarvamSummary.readyCount === sarvamSummary.total
+      ? 'bg-[var(--color-forest)]'
+      : sarvamSummary.readyCount > 0
+        ? 'bg-[var(--color-accent)] ring-1 ring-[var(--color-ink)]/30'
+        : 'bg-[var(--color-danger)]';
+  const savesNight = trip.days >= 3 && isOvernightTransit(activeTransport);
+  const budgetedNights = getNights(trip, activeTransport);
+
   return (
     <MotionConfig reducedMotion="user">
       <LayoutGroup>
         <div
-          className={`safar-paper-surface flex w-full flex-col text-[var(--color-ink)] lg:flex-row ${
+          className={`safar-paper-surface flex w-full max-w-full flex-col overflow-x-clip text-[var(--color-ink)] lg:flex-row ${
             showWorkspaceChrome ? 'h-[100dvh] overflow-hidden' : 'min-h-[100dvh]'
           }`}
         >
@@ -791,7 +848,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
           />
 
           {/* Right Continuous Content Column */}
-          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="relative flex min-h-0 min-w-0 max-w-full flex-1 flex-col overflow-x-clip">
             {/* Mobile-only floating menu button on Arrival (no top nav bar) */}
             {!showWorkspaceChrome && (
               <button
@@ -807,14 +864,14 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
             {/* Slim Mobile-Only Workspace Bar to open Sidebar drawer & toggle Map */}
             {showWorkspaceChrome && (
               <header
-                className="no-print sticky top-0 z-[var(--z-header)] flex h-[54px] items-center justify-between gap-2 border-b border-[var(--color-border)] px-3.5 lg:hidden"
+                className="no-print sticky top-0 z-[var(--z-header)] flex h-[54px] w-full min-w-0 max-w-full items-center justify-between gap-2 overflow-x-clip border-b border-[var(--color-border)] px-3 lg:hidden"
                 style={{
                   backgroundColor: 'var(--glass-bg)',
                   backdropFilter: 'blur(18px) saturate(140%)',
                   WebkitBackdropFilter: 'blur(18px) saturate(140%)',
                 }}
               >
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
                   <button
                     type="button"
                     onClick={() => setSidebarMobileOpen(true)}
@@ -829,14 +886,25 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                       handleInterrupt();
                       resetTrip();
                     }}
-                    className="inline-flex items-center text-[var(--color-ink)]"
+                    className="inline-flex shrink-0 items-center text-[var(--color-ink)]"
                     aria-label="Safar home"
                   >
                     <SafarLogo size="sm" />
                   </button>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSarvamDrawerOpen(true)}
+                    aria-label={`Open Sarvam stack readiness (${sarvamSummary.label})`}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-2 text-[0.72rem] font-medium text-[var(--color-ink)] shadow-[var(--shadow-subtle)] sm:hidden"
+                  >
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${sarvamCompactDotClass}`} aria-hidden="true" />
+                    <span className="font-meta whitespace-nowrap">
+                      {sarvamHealth?.products ? `${sarvamSummary.readyCount}/${sarvamSummary.total}` : '…'}
+                    </span>
+                  </button>
                   <SarvamStackPill
                     health={sarvamHealth}
                     onClick={() => setSarvamDrawerOpen(true)}
@@ -850,19 +918,23 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                   />
                   <button
                     type="button"
-                    onClick={() =>
-                      patchMap({
-                        mobilePane: mapState.mobilePane === 'map' ? 'canvas' : 'map',
-                      })
-                    }
-                    className={`inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-full)] border px-3 text-[0.75rem] font-medium ${
+                    onClick={() => {
+                      if (mapState.mobilePane === 'map') {
+                        if (trip.view === 'map') handleSelectView('explore');
+                        else patchMap({ mobilePane: 'canvas' });
+                      } else {
+                        patchMap({ mobilePane: 'map' });
+                      }
+                    }}
+                    aria-pressed={mapState.mobilePane === 'map'}
+                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[var(--radius-full)] border px-2.5 text-[0.75rem] font-medium sm:px-3 ${
                       mapState.mobilePane === 'map'
                         ? 'border-[var(--color-ink)] bg-[var(--color-ink)] text-[var(--color-paper-raised)]'
                         : 'border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] text-[var(--color-ink)]'
                     }`}
                   >
                     <MapIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                    {mapState.mobilePane === 'map' ? 'Canvas' : 'Map'}
+                    {mapState.mobilePane === 'map' ? 'Explore' : 'Map'}
                   </button>
                 </div>
               </header>
@@ -902,7 +974,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
 
             <AnimatePresence mode="wait">
               {trip.phase === 'arrival' ? (
-                <main key="arrival-main" className="relative z-[var(--z-canvas)] w-full flex-1">
+                <main key="arrival-main" className="relative z-[var(--z-canvas)] w-full min-w-0 max-w-full flex-1 overflow-x-clip">
                   <ArrivalCanvas
                     companionState={voiceStatus ?? agent.status}
                     amplitude={agent.amplitude}
@@ -933,7 +1005,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -8 }}
                   transition={{ duration: 0.34, ease: [0.22, 1, 0.36, 1] }}
-                  className="relative z-[var(--z-canvas)] flex min-h-0 flex-1 flex-col overflow-hidden"
+                  className="relative z-[var(--z-canvas)] flex min-h-0 w-full min-w-0 max-w-full flex-1 flex-col overflow-hidden overflow-x-clip"
                 >
                   {/* Unified Non-Occluding Split Workspace:
                       - Content pane scrolls independently ABOVE the docked CompanionDock (zero overlap).
@@ -942,27 +1014,27 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                   <div
                     className={
                       trip.view === 'map'
-                        ? 'flex min-h-0 flex-1 flex-col'
+                        ? 'flex min-h-0 w-full min-w-0 max-w-full flex-1 flex-col overflow-x-clip'
                         : trip.view === 'journal'
-                          ? 'flex min-h-0 flex-1 flex-col lg:grid lg:grid-cols-[minmax(0,1fr)_380px]'
-                          : 'flex min-h-0 flex-1 flex-col lg:grid lg:grid-cols-[minmax(0,1.22fr)_minmax(0,0.78fr)]'
+                          ? 'flex min-h-0 w-full min-w-0 max-w-full flex-1 flex-col overflow-x-clip lg:grid lg:grid-cols-[minmax(0,1fr)_380px]'
+                          : 'flex min-h-0 w-full min-w-0 max-w-full flex-1 flex-col overflow-x-clip lg:grid lg:grid-cols-[minmax(0,1.22fr)_minmax(0,0.78fr)]'
                     }
                   >
-                    {/* Pane 1: Scrollable content column + docked composer footer (or top controls bar on Map view) */}
+                    {/* Pane 1: Scrollable content column + docked composer footer (or compact top controls bar on Map view) */}
                     <div
                       className={
                         trip.view === 'map'
-                          ? 'shrink-0 px-4 pt-4 pb-2 sm:px-6 lg:px-7'
+                          ? 'min-w-0 max-w-full shrink-0 max-h-[28vh] overflow-y-auto overflow-x-clip safar-scroll px-4 pt-3 pb-2 sm:px-6 lg:max-h-[210px] lg:px-7'
                           : `${
                               mapState.mobilePane === 'map' ? 'hidden lg:flex' : 'flex'
-                            } min-h-0 min-w-0 flex-1 flex-col`
+                            } min-h-0 min-w-0 max-w-full flex-1 flex-col overflow-x-clip`
                       }
                     >
                       <div
                         className={
                           trip.view === 'map'
-                            ? 'space-y-3'
-                            : 'flex-1 overflow-y-auto safar-scroll space-y-5 px-4 pt-5 pb-10 sm:px-6 lg:px-7'
+                            ? 'min-w-0 max-w-full space-y-2'
+                            : 'min-w-0 max-w-full flex-1 overflow-y-auto overflow-x-clip safar-scroll space-y-5 px-4 pt-5 pb-10 sm:px-6 lg:px-7'
                         }
                       >
                         {trip.view === 'explore' && destination && (
@@ -1283,6 +1355,8 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                               weather={weather}
                               budget={budget}
                               pricingProvenance={pricingProvenance}
+                              savesNight={savesNight}
+                              nights={budgetedNights}
                               onChangeTravellers={(count) =>
                                 handleUpdateTripDetails({ travellers: count }, `Group size: ${count}`)
                               }
@@ -1348,6 +1422,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                             >
                               <ExperienceCards
                                 experiences={activeExperiences}
+                                fallbackImage={destination.heroImage || undefined}
                                 selectedIds={trip.selectedExperienceIds}
                                 savedIds={trip.savedExperienceIds}
                                 dismissedIds={trip.dismissedExperienceIds}
@@ -1413,16 +1488,16 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                     <aside
                       className={`no-print ${
                         trip.view === 'map'
-                          ? 'flex min-h-0 flex-1 flex-col'
+                          ? 'flex min-h-[340px] flex-1 flex-col lg:min-h-[420px]'
                           : mapState.mobilePane === 'map'
                             ? 'flex min-h-0 flex-1 flex-col lg:flex'
                             : 'hidden lg:flex lg:min-h-0 lg:flex-col'
-                      } min-w-0`}
+                      } min-w-0 max-w-full overflow-x-clip`}
                     >
                       <div
                         className={
                           trip.view === 'map'
-                            ? 'min-h-0 flex-1 px-4 pt-2 pb-3 sm:px-6 lg:px-7'
+                            ? 'min-h-[340px] flex-1 px-4 pt-2 pb-2 sm:px-6 lg:min-h-[420px] lg:px-7'
                             : 'min-h-0 flex-1 p-4 lg:p-5 lg:pl-0'
                         }
                       >

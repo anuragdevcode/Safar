@@ -49,10 +49,12 @@ export function SafarLogo({
   return (
     <span className={`inline-flex flex-col items-center select-none leading-none ${className}`}>
       <span
+        role="img"
+        aria-label="SAFAR"
         className={`font-brand-serif inline-flex items-baseline leading-none text-current ${s.word}`}
         style={{ letterSpacing: '0.03em' }}
       >
-        <span>SAF</span>
+        <span aria-hidden="true">SAF</span>
         {/* Signature barless Didone peak Λ optically matched to Bodoni Moda capitals */}
         <svg
           viewBox="0 0 42 40"
@@ -73,7 +75,7 @@ export function SafarLogo({
           <rect x="0.8" y="38.2" width="10.2" height="1.4" />
           <rect x="28.6" y="38.2" width="12.6" height="1.4" />
         </svg>
-        <span>R</span>
+        <span aria-hidden="true">R</span>
       </span>
 
       {tagline && (
