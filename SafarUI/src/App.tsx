@@ -905,11 +905,12 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                       {sarvamHealth?.products ? `${sarvamSummary.readyCount}/${sarvamSummary.total}` : '…'}
                     </span>
                   </button>
-                  <SarvamStackPill
-                    health={sarvamHealth}
-                    onClick={() => setSarvamDrawerOpen(true)}
-                    className="hidden sm:inline-flex"
-                  />
+                  <div className="hidden shrink-0 sm:inline-flex">
+                    <SarvamStackPill
+                      health={sarvamHealth}
+                      onClick={() => setSarvamDrawerOpen(true)}
+                    />
+                  </div>
                   <VoiceConciergeButton
                     sessionId={agent.sessionId}
                     language={preferences.profile.preferredLanguage}
