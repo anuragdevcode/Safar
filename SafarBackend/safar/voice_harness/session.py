@@ -11,6 +11,8 @@ from uuid import uuid4
 
 import httpx
 
+from ..agent.guardrails import redact_secrets
+from ..agent.tracing import TurnTrace, get_default_trace_store
 from ..languages import detect_language, normalize_language_code, response_instruction_for
 from .asr import StreamingAsrAdapter
 from .backchannel import generate_backchannel
@@ -129,6 +131,7 @@ class VoiceHarnessSession:
         self._last_backchannel_at = -10_000.0
         self._live_partial = ""
         self._recent_assistant: list[tuple[str, float]] = []
+        self._recent_job_notes: list[str] = []
         self._pending_utterance = ""
         self._history: list[dict[str, str]] = []
         self._injection_queue: list[dict[str, Any]] = []
@@ -178,10 +181,15 @@ class VoiceHarnessSession:
             "travellers": trip.get("travellers"),
             "when": trip.get("startDate") or trip.get("month"),
             "budgetPerPerson": trip.get("budgetPerPerson"),
+            "transportMode": trip.get("transportMode"),
+            "stayStyle": trip.get("stayStyle"),
             "totalPerPerson": budget.get("totalPerPerson"),
+            "isOverBudget": budget.get("isOverBudget"),
+            "deltaFromTarget": budget.get("deltaFromTarget"),
             "pricingStatus": pricing_status,
             "pendingConfirmation": bool(snap.get("pendingConfirmationId")),
             "activeJobCount": active_jobs,
+            "recentJobNotes": list(self._recent_job_notes[-3:]),
         }
 
     async def init(self) -> None:
@@ -258,6 +266,7 @@ class VoiceHarnessSession:
             self._pending_utterance = ""
             self._live_partial = ""
             self._recent_assistant.clear()
+            self._recent_job_notes.clear()
             self._history.clear()
             self._injection_queue.clear()
             self._jobs.clear()
@@ -354,11 +363,13 @@ class VoiceHarnessSession:
         if self._closed:
             return
         note = (
-            f"[Background job {job['jobId']} completed] {job['result']['summary']}"
+            f"Job {job['jobId']} completed: {job['result']['summary']}"
             if job.get("status") == "completed" and job.get("result")
-            else f"[Background job {job['jobId']} failed] {job.get('error') or 'Unknown error'}"
+            else f"Job {job['jobId']} failed: {job.get('error') or 'Unknown error'}"
         )
-        self._history.append({"role": "system", "content": note})
+        # Keep system-level job notes out of mid-conversation role='system' messages.
+        self._recent_job_notes.append(redact_secrets(note[:220])[0])
+        self._recent_job_notes = self._recent_job_notes[-4:]
         self._injection_queue.append(job)
         await self._emit_telemetry()
         self._schedule_idle_injection()
@@ -908,6 +919,8 @@ class VoiceHarnessSession:
         ttfa_ms: int | None = None
         tts_first_byte_ms: int | None = None
         tts_warm_hit = False
+        tts_error_count = 0
+        spec_fallback = False
         seq = 0
         full_text = ""
         total_audio_ms = 0.0
@@ -915,7 +928,7 @@ class VoiceHarnessSession:
         tts_queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue()
 
         async def _tts_worker() -> None:
-            nonlocal ttfa_ms, tts_first_byte_ms, tts_warm_hit, total_audio_ms
+            nonlocal ttfa_ms, tts_first_byte_ms, tts_warm_hit, total_audio_ms, tts_error_count
             while True:
                 item = await tts_queue.get()
                 if item is None:
@@ -928,21 +941,28 @@ class VoiceHarnessSession:
                     if idx == 0:
                         tts_warm_hit = warm
 
-                async for frame in self._tts_fn(sentence, my_seq, _meta):
-                    if self._closed or self._active_turn_id != turn_id:
-                        return
-                    if tts_first_byte_ms is None:
-                        tts_first_byte_ms = round((perf_counter() - tts_started) * 1000)
-                    if ttfa_ms is None:
-                        ttfa_ms = round((perf_counter() - started) * 1000)
-                        self._last_ttfa_ms = ttfa_ms
-                        self._playback_started_at = monotonic()
-                        await self._set_state("SPEAKING", f"Streaming PCM chunk #{my_seq}")
-                    total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
-                    for pkt in split_and_encode_pcm_frames(
-                        turn_id, my_seq, frame.sample_rate, frame.pcm
-                    ):
-                        await self._send_binary(pkt)
+                try:
+                    async for frame in self._tts_fn(sentence, my_seq, _meta):
+                        if self._closed or self._active_turn_id != turn_id:
+                            return
+                        if tts_first_byte_ms is None:
+                            tts_first_byte_ms = round((perf_counter() - tts_started) * 1000)
+                        if ttfa_ms is None:
+                            ttfa_ms = round((perf_counter() - started) * 1000)
+                            self._last_ttfa_ms = ttfa_ms
+                            self._playback_started_at = monotonic()
+                            await self._set_state("SPEAKING", f"Streaming PCM chunk #{my_seq}")
+                        total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
+                        for pkt in split_and_encode_pcm_frames(
+                            turn_id, my_seq, frame.sample_rate, frame.pcm
+                        ):
+                            await self._send_binary(pkt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # Isolate single-sentence TTS glitches so text streaming still finishes cleanly.
+                    tts_error_count += 1
+                    logger.warning("Voice TTS chunk %d failed (%s)", my_seq, type(exc).__name__)
 
         tts_worker = asyncio.create_task(_tts_worker())
         completed_normally = False
@@ -974,17 +994,28 @@ class VoiceHarnessSession:
                     if delta is None:
                         break
                     if isinstance(delta, Exception):
-                        raise delta
+                        if full_text:
+                            raise delta
+                        # Speculative stream failed before emitting text; fall back once cleanly.
+                        spec_fallback = True
+                        break
                     if ttft_ms is None:
                         ttft_ms = round((perf_counter() - started) * 1000)
                         self._last_ttft_ms = ttft_ms
-                    full_text += delta
+                    safe_delta, _ = redact_secrets(delta)
+                    full_text += safe_delta
                     await self._send_json(
-                        {"type": "llm_delta", "turnId": turn_id, "delta": delta, "text": full_text}
+                        {
+                            "type": "llm_delta",
+                            "turnId": turn_id,
+                            "delta": safe_delta,
+                            "text": full_text,
+                        }
                     )
-                    for sentence in chunker.push(delta):
+                    for sentence in chunker.push(safe_delta):
                         await _enqueue(sentence)
-            else:
+
+            if spec_queue is None or spec_fallback:
                 lang_hint = response_instruction_for(self._language, is_hinglish=self._is_hinglish)
                 system_prompt = build_fast_voice_system_prompt(
                     lang_hint, self._voice_context(), extra_note
@@ -999,11 +1030,17 @@ class VoiceHarnessSession:
                     if ttft_ms is None:
                         ttft_ms = round((perf_counter() - started) * 1000)
                         self._last_ttft_ms = ttft_ms
-                    full_text += delta
+                    safe_delta, _ = redact_secrets(delta)
+                    full_text += safe_delta
                     await self._send_json(
-                        {"type": "llm_delta", "turnId": turn_id, "delta": delta, "text": full_text}
+                        {
+                            "type": "llm_delta",
+                            "turnId": turn_id,
+                            "delta": safe_delta,
+                            "text": full_text,
+                        }
                     )
-                    for sentence in chunker.push(delta):
+                    for sentence in chunker.push(safe_delta):
                         await _enqueue(sentence)
 
             for sentence in chunker.flush():
@@ -1019,18 +1056,43 @@ class VoiceHarnessSession:
                 "turnId": turn_id,
                 "mode": mode,
                 "gateMs": gate_ms,
-                "speculativeLlmUsed": spec_queue is not None,
+                "speculativeLlmUsed": spec_queue is not None and not spec_fallback,
+                "speculativeFallback": spec_fallback,
                 "llmTtftMs": ttft_ms,
                 "ttsFirstByteMs": tts_first_byte_ms,
                 "ttsWarmHit": tts_warm_hit,
+                "ttsErrorCount": tts_error_count,
                 "phraseCacheHit": False,
                 "ttfaMs": ttfa_ms,
                 "sentenceCount": seq,
             }
             self._last_waterfall = waterfall
-            cleaned = full_text.strip()
+            cleaned, _ = redact_secrets(full_text.strip())
             if cleaned:
                 self._history.append({"role": "assistant", "content": cleaned})
+            if self._user:
+                get_default_trace_store().record(
+                    self._user,
+                    self.session_id,
+                    TurnTrace(
+                        sessionId=self.session_id,
+                        turnId=f"vf_{turn_id}",
+                        channel="voice_fast",
+                        model=voice_settings.fast_llm_model,
+                        fallbackUsed=spec_fallback or tts_error_count > 0,
+                        durationMs=round((perf_counter() - started) * 1000),
+                        outcome="completed",
+                        metadata={
+                            "mode": mode,
+                            "gateMs": gate_ms,
+                            "ttftMs": ttft_ms,
+                            "ttfaMs": ttfa_ms,
+                            "language": self._language,
+                            "speculativeFallback": spec_fallback,
+                            "ttsErrorCount": tts_error_count,
+                        },
+                    ),
+                )
             await self._send_json(
                 {
                     "type": "assistant_complete",

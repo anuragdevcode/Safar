@@ -1,9 +1,12 @@
-"""Runtime-enforced tool registry supporting FastMCP tools and internal Python handlers.
+"""Runtime-enforced tool registry supporting FastMCP tools, Python handlers, and lifecycle hooks.
 
 Markdown documentation (``TOOLS.md``) is descriptive only — every permission check,
-confirmation requirement, Pydantic argument validation, timeout, retry, idempotency
-deduplication, and stale-revision check executes here in Python at runtime.
+confirmation requirement, taint gate, PreToolUse/PostToolUse hook, Pydantic argument
+validation, timeout, transient-only retry, idempotency deduplication, secret redaction,
+and stale-revision check executes here in Python at runtime.
 """
+
+from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -14,17 +17,20 @@ from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Literal
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..models import Category, Decision, Mode, Trip
 from . import research
+from .compaction import prune_tool_output
+from .guardrails import redact_secrets
 from .schemas import ToolExecutionRecord, ToolPermission
 
 logger = logging.getLogger("safar.agent.tools")
 
 
 class ToolAuthorizationError(PermissionError):
-    """Raised when a tool call lacks required permissions or explicit confirmation."""
+    """Raised when a tool call lacks required permissions, confirmation, or PreToolUse approval."""
 
 
 class ToolExecutionError(RuntimeError):
@@ -130,6 +136,9 @@ class ToolContext:
     )
     confirmed: bool = False
     current_revision_fn: Callable[[], int] | None = None
+    # True once untrusted external data entered the turn (enforced in PreToolUse taint checks).
+    tainted: bool = False
+    turn_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -145,6 +154,33 @@ class ToolSpec:
     timeout_sec: float = 12.0
     max_retries: int = 1
     categories: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class HookDecision:
+    allow: bool = True
+    reason: str = ""
+    modified_args: dict[str, Any] | None = None
+    modified_result: dict[str, Any] | None = None
+
+
+PreToolHook = Callable[[ToolSpec, dict[str, Any], ToolContext], Awaitable[HookDecision | None]]
+PostToolHook = Callable[
+    [ToolSpec, dict[str, Any], dict[str, Any], ToolContext],
+    Awaitable[HookDecision | None],
+]
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """Retry only transient network/timeout/rate-limit/5xx errors — never deterministic bugs."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return code == 429 or code >= 500
+    return False
 
 
 def canonical_args_hash(args: dict[str, Any]) -> str:
@@ -170,14 +206,22 @@ def _make_mcp_handler(name: str) -> Callable[..., Awaitable[dict[str, Any]]]:
 
 
 class ToolRegistry:
-    """Allowlisted runtime registry enforcing permissions, confirmation, retries & idempotency."""
+    """Allowlisted runtime registry enforcing permissions, hooks, retries & idempotency."""
 
     def __init__(self, db: Any = None) -> None:
         self._db = db
         self._tools: dict[str, ToolSpec] = {}
+        self._pre_hooks: list[PreToolHook] = []
+        self._post_hooks: list[PostToolHook] = []
 
     def register(self, spec: ToolSpec) -> None:
         self._tools[spec.name] = spec
+
+    def register_pre_hook(self, hook: PreToolHook) -> None:
+        self._pre_hooks.append(hook)
+
+    def register_post_hook(self, hook: PostToolHook) -> None:
+        self._post_hooks.append(hook)
 
     def names(self) -> list[str]:
         return sorted(self._tools.keys())
@@ -227,21 +271,47 @@ class ToolRegistry:
             )
 
         if spec.requires_confirmation and not ctx.confirmed:
-            await self._persist_denial(spec, raw_args, ctx, "Explicit user confirmation required")
+            reason = (
+                "Tainted session requires explicit manual user confirmation"
+                if ctx.tainted
+                else "Explicit user confirmation required"
+            )
+            await self._persist_denial(spec, raw_args, ctx, reason)
             raise ToolAuthorizationError(
                 f"Tool '{name}' denied: explicit manual user confirmation is required."
             )
 
+        # Validate input schema before PreToolUse hooks receive normalized args.
         try:
             validated = spec.input_model.model_validate(raw_args)
         except ValidationError as exc:
             raise ToolExecutionError(f"Invalid arguments for '{name}': {exc}") from exc
 
         args_dict = validated.model_dump(exclude_none=False)
+
+        # Run composable PreToolUse hooks (policy guards, argument transforms, loop breakers).
+        for hook in self._pre_hooks:
+            decision = await hook(spec, args_dict, ctx)
+            if decision is None:
+                continue
+            if not decision.allow:
+                reason = redact_secrets(decision.reason or "Blocked by PreToolUse hook")[0]
+                await self._persist_denial(spec, args_dict, ctx, reason)
+                raise ToolAuthorizationError(f"Tool '{name}' blocked by policy hook: {reason}")
+            if decision.modified_args is not None:
+                try:
+                    args_dict = spec.input_model.model_validate(decision.modified_args).model_dump(
+                        exclude_none=False
+                    )
+                except ValidationError as exc:
+                    raise ToolExecutionError(
+                        f"PreToolUse hook produced invalid arguments for '{name}': {exc}"
+                    ) from exc
+
         args_hash = canonical_args_hash(args_dict)
         idem_key = compute_idempotency_key(ctx, name, args_hash)
 
-        # Prevent duplicate execution of side-effecting operations (or identical revision reads).
+        # Prevent duplicate execution of side-effecting operations.
         if self._db is not None and spec.side_effect:
             prior = await self._db.get_tool_execution(idem_key)
             if prior and prior.get("status") == "succeeded":
@@ -263,12 +333,15 @@ class ToolRegistry:
                 raise
             except Exception as exc:
                 last_exc = exc
-                if attempt + 1 < attempts:
+                if attempt + 1 < attempts and _is_transient_error(exc):
                     await asyncio.sleep(0.15 * (2**attempt))
+                else:
+                    break
 
         duration_ms = round((perf_counter() - started) * 1000)
 
         if last_exc is not None:
+            safe_err = redact_secrets(f"{type(last_exc).__name__}: {str(last_exc)[:300]}")[0]
             record = ToolExecutionRecord(
                 idempotencyKey=idem_key,
                 toolName=name,
@@ -276,7 +349,7 @@ class ToolRegistry:
                 status="failed",
                 revision=ctx.revision,
                 durationMs=duration_ms,
-                error=f"{type(last_exc).__name__}: {str(last_exc)[:300]}",
+                error=safe_err[:400],
             )
             if self._db is not None:
                 await self._db.save_tool_execution(
@@ -292,6 +365,18 @@ class ToolRegistry:
             raise ToolExecutionError(
                 f"Tool '{name}' failed: {type(last_exc).__name__}"
             ) from last_exc
+
+        # Run composable PostToolUse hooks (output sanitization, provenance checks, telemetry).
+        for hook in self._post_hooks:
+            decision = await hook(spec, args_dict, result, ctx)
+            if decision is None:
+                continue
+            if not decision.allow:
+                reason = redact_secrets(decision.reason or "Rejected by PostToolUse hook")[0]
+                await self._persist_denial(spec, args_dict, ctx, reason)
+                raise ToolAuthorizationError(f"Tool '{name}' output blocked by hook: {reason}")
+            if decision.modified_result is not None:
+                result = decision.modified_result
 
         # Reject stale results when trip revision advanced during tool execution.
         if ctx.current_revision_fn is not None and ctx.revision < ctx.current_revision_fn():
@@ -317,7 +402,8 @@ class ToolRegistry:
                 )
             return {}, record, False
 
-        summary = str(result.get("source") or name)[:200]
+        pruned_summary, _facts = prune_tool_output(name, result, max_tokens=160)
+        summary = redact_secrets(pruned_summary or str(result.get("source") or name))[0][:600]
         record = ToolExecutionRecord(
             idempotencyKey=idem_key,
             toolName=name,
@@ -355,7 +441,7 @@ class ToolRegistry:
             argumentsHash=args_hash,
             status="denied",
             revision=ctx.revision,
-            error=reason[:300],
+            error=redact_secrets(reason[:300])[0],
         )
         await self._db.save_tool_execution(
             idem_key,

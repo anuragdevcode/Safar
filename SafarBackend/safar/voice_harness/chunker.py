@@ -62,13 +62,39 @@ class SentenceChunker:
         self._buffer = ""
         self._emitted_count = 0
 
-    @staticmethod
-    def _find_sentence_boundary(text: str) -> int:
+    _ABBREVIATIONS = (
+        "dr.",
+        "mr.",
+        "mrs.",
+        "ms.",
+        "prof.",
+        "st.",
+        "rs.",
+        "inr.",
+        "approx.",
+        "etc.",
+        "vs.",
+        "e.g.",
+        "i.e.",
+    )
+
+    @classmethod
+    def _find_sentence_boundary(cls, text: str) -> int:
         length = len(text)
         for i, ch in enumerate(text):
-            if ch in (".", "?", "!", "।"):
+            if ch in (".", "?", "!", "।", "॥"):
                 nxt = text[i + 1] if i + 1 < length else None
                 if ch == "." and i > 0 and text[i - 1].isdigit() and nxt and nxt.isdigit():
+                    continue
+                if ch == ".":
+                    prefix = text[: i + 1].lower()
+                    if any(
+                        prefix.endswith(abbr)
+                        and (len(prefix) == len(abbr) or not prefix[-len(abbr) - 1].isalpha())
+                        for abbr in cls._ABBREVIATIONS
+                    ):
+                        continue
+                if ch == "।" and nxt == "।":
                     continue
                 if nxt is None or nxt.isspace():
                     return i

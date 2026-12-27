@@ -472,3 +472,94 @@ def test_job_manager_emits_agent_error_on_failure():
         await session.close()
 
     asyncio.run(run())
+
+
+def test_multilingual_router_chunker_abbreviations_and_job_notes():
+    from safar.voice_harness.fast_llm import build_fast_voice_system_prompt
+
+    # Hinglish and Indic script trip commands promote cleanly to DELEGATE_DEEP_WORK.
+    for utt in (
+        "Manali jana hai sasta hotel dikhao",
+        "ऋषिकेश के लिए बस और होटल दिखाओ",
+        "গোয়ার আবহাওয়া কেমন?",
+        "சென்னைக்கு ரயில் டிக்கெட்",
+        "ଜୟପୁର ପାଣିପାଗ ଦେଖାଅ",
+    ):
+        assert mock_route_utterance(utt)["decision"] == "DELEGATE_DEEP_WORK", utt
+
+    # Chunker must not split mid-sentence on Rs., Dr., or Devanagari double danda.
+    chunker = SentenceChunker(clause_word_threshold=12, first_clause_word_threshold=5)
+    parts = chunker.push("Budget is Rs. 5,000 with Dr. Rao. Enjoy your trip!")
+    parts.extend(chunker.flush())
+    assert parts == ["Budget is Rs. 5,000 with Dr. Rao.", "Enjoy your trip!"]
+
+    prompt = build_fast_voice_system_prompt(
+        "Respond in English.",
+        {
+            "view": "itinerary",
+            "destination": "Goa",
+            "transportMode": "flight",
+            "stayStyle": "guesthouse",
+            "isOverBudget": True,
+            "deltaFromTarget": -2500,
+            "recentJobNotes": ["Job job_1 completed: Added Goa beaches."],
+        },
+    )
+    assert "transport=flight" in prompt
+    assert "over_budget_by=INR 2500" in prompt
+    assert "Job job_1 completed: Added Goa beaches." in prompt
+
+
+def test_speculative_fallback_tts_isolation_and_no_mid_history_system():
+    async def run():
+        events: list[dict] = []
+        calls = 0
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        async def flaky_fast(messages, _http, mode, mock_text_override=None):
+            nonlocal calls
+            calls += 1
+            # Ensure background job notes are NOT injected as mid-history role="system" messages.
+            assert all(m["role"] != "system" for m in messages[1:])
+            if calls == 1:
+                raise RuntimeError("speculative hiccup")
+            fake_sk = "sk_" + "ZzYyXx9876543210WwVv"
+            yield f"Recovered reply. Secret {fake_sk}."
+
+        async def failing_tts(_sentence, _seq, _on_meta):
+            raise RuntimeError("tts glitch")
+            yield PcmFrame(pcm=b"", sample_rate=22_050)  # pragma: no cover
+
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            user="u_voice_test",
+            fast_fn=flaky_fast,
+            tts_fn=failing_tts,
+        )
+        await session.init()
+        await session._on_job_complete(
+            {
+                "jobId": "job_42",
+                "status": "completed",
+                "result": {"summary": "Updated Rishikesh stays."},
+            }
+        )
+        await session.handle_final_utterance("Hi there how are you doing today")
+        for _ in range(40):
+            if any(e.get("type") == "assistant_complete" for e in events):
+                break
+            await asyncio.sleep(0.02)
+        done = next(e for e in events if e.get("type") == "assistant_complete")
+        assert done["waterfall"]["speculativeFallback"] is True
+        assert done["waterfall"]["ttsErrorCount"] >= 1
+        assert "sk_" not in done["text"]
+        assert "Recovered reply." in done["text"]
+        await session.close()
+
+    asyncio.run(run())

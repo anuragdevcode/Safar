@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T16:27:10+00:00",
-  "gitSha": "3c89c96",
+  "generatedAt": "2026-12-27T09:04:54+00:00",
+  "gitSha": "e20771b",
   "overallStatus": "pass",
   "hardFailures": [],
   "summary": {
-    "totalChecks": 7,
-    "passed": 7,
+    "totalChecks": 8,
+    "passed": 8,
     "skipped": 0,
     "failed": 0,
     "sarvamProductsWired": 11,
@@ -409,6 +409,47 @@
         }
       ],
       "forbiddenLlmHits": [],
+      "errors": []
+    },
+    {
+      "name": "agent_harness_trajectory",
+      "status": "pass",
+      "scenariosPassed": 8,
+      "scenariosTotal": 8,
+      "scenarios": [
+        {
+          "id": "prompt_injection_and_secret_redaction",
+          "passed": true
+        },
+        {
+          "id": "indic_token_estimation",
+          "passed": true
+        },
+        {
+          "id": "plan_verifier_provenance_and_allowlist",
+          "passed": true
+        },
+        {
+          "id": "tool_output_pruning",
+          "passed": true
+        },
+        {
+          "id": "host_only_confirmation_gate",
+          "passed": true
+        },
+        {
+          "id": "doom_loop_circuit_breaker",
+          "passed": true
+        },
+        {
+          "id": "instruction_hierarchy_isolation",
+          "passed": true
+        },
+        {
+          "id": "multilingual_voice_delegation",
+          "passed": true
+        }
+      ],
       "errors": []
     }
   ]

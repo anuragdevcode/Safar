@@ -42,7 +42,18 @@ _DEEP_WORK_RE = re.compile(
     r"real[- ]?time|live|route|weather|multi-day|\d+[- ]day|trip to|go to|take me to|visit|"
     r"switch to|change to|move to|make that|add|remove|show|open|explore|map|journal|undo|book|"
     r"preview|relax|friends|travellers|rupees|₹|days|pack|packing|cover|sort|highlight|recommend|"
-    r"suggest|where should|focus|zoom|pin|pick|choose|select)\b",
+    r"suggest|where should|focus|zoom|pin|pick|choose|select|"
+    r"jana hai|jaana hai|chalna hai|ghumne|ghoomne|banao|dikhao|badlo|hatao|sasta|mausam)\b"
+    r"|(?:मौसम|होटल|टिकट|बस|ट्रेन|फ्लाइट|बजट|रुपये|जाना|बनाओ|दिखाओ|सस्ता|नक्शा|यात्रा"
+    r"|আবহাওয়া|হোটেল|টিকিট|বাস|ট্রেন|ফ্লাইট|ভ্রমণ|মানচিত্র"
+    r"|வானிலை|ஹோட்டல்|டிக்கெட்|பேருந்து|ரயில்|விமானம்|பயணம்|வரைபடம்"
+    r"|వాతావరణం|హోటల్|టికెట్లు|బస్సు|రైలు|విమానం|ప్రయాణం|మ్యాప్"
+    r"|હવામાન|હોટેલ|ટિકિટ|બસ|ટ્રેન|ફ્લાઇટ|પ્રવાસ|નકશો"
+    r"|ಹವಾಮಾನ|ಹೋಟೆಲ್|ಟಿಕೆಟ್|ಬಸ್|ರೈಲು|ವಿಮಾನ|ಪ್ರವಾಸ|ನಕ್ಷೆ"
+    r"|കാലാവസ്ഥ|ഹോട്ടൽ|ടിക്കറ്റ്|ബസ്|ട്രെയിൻ|വിമാനം|യാത്ര|മാപ്പ്"
+    r"|हवामान|तिकिटे|हॉटेल्स|प्रवास"
+    r"|ਮੌਸਮ|ਹੋਟਲ|ਟਿਕਟ|ਬੱਸ|ਟਰੇਨ|ਫਲਾਈਟ|ਯਾਤਰਾ|ਨਕਸ਼ਾ"
+    r"|ପାଣିପାଗ|ହୋଟେଲ|ଟିକେଟ|ବସ୍|ଟ୍ରେନ୍|ବିମାନ|ଭ୍ରମଣ|ମାନଚିତ୍ର)",
     re.IGNORECASE,
 )
 _EXPLICIT_CONTINUE_OR_QUESTION_RE = re.compile(
@@ -121,6 +132,12 @@ async def route_utterance(
         router_state["destination"] = state_context.get("destination") or "none"
         router_state["hasPendingConfirmation"] = bool(state_context.get("pendingConfirmation"))
         router_state["activeJobCount"] = int(state_context.get("activeJobCount") or 0)
+        if state_context.get("transportMode"):
+            router_state["transportMode"] = state_context["transportMode"]
+        if state_context.get("stayStyle"):
+            router_state["stayStyle"] = state_context["stayStyle"]
+        if state_context.get("isOverBudget") is not None:
+            router_state["isOverBudget"] = bool(state_context["isOverBudget"])
         if state_context.get("pricingStatus"):
             router_state["pricingStatus"] = state_context["pricingStatus"]
     resp = await http.post(

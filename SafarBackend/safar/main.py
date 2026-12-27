@@ -32,7 +32,15 @@ from pydantic import ValidationError
 from sarvamai import AsyncSarvamAI
 
 from . import mcp_server, sarvam_products, sarvam_products_router
-from .agent import Agent, StateManager, event, get_destination, pool, register_destination
+from .agent import (
+    Agent,
+    StateManager,
+    event,
+    get_default_trace_store,
+    get_destination,
+    pool,
+    register_destination,
+)
 from .auth import (
     AuthStore,
     auth_settings,
@@ -150,6 +158,7 @@ async def lifespan(app):
         register_destination(profile)
     app.state.active = {}
     app.state.calls = defaultdict(deque)
+    app.state.traces = get_default_trace_store()
     key = os.getenv("SARVAM_API_KEY", "").strip()
     async with httpx.AsyncClient(timeout=15) as client:
         app.state.http = client
@@ -421,11 +430,12 @@ async def remove_trip(key: str, user: Owner):
 
 @app.get("/api/sessions/{sid}/agent-state")
 async def get_agent_state(sid: str, user: Owner):
-    """Return owner-isolated dynamically rendered USER.md, GOAL.md, and PROGRESS.md."""
+    """Return owner-isolated dynamically rendered USER.md, GOAL.md, PROGRESS.md, and redacted traces."""
     raw = await check(sid, user)
     snap = Snapshot.model_validate(raw)
     mgr = StateManager(app.state.db)
     state = await mgr.load_authoritative_state(user, snap)
+    traces = getattr(app.state, "traces", get_default_trace_store())
     return {
         "sessionId": sid,
         "tripId": snap.trip.id,
@@ -433,6 +443,7 @@ async def get_agent_state(sid: str, user: Owner):
         "documents": mgr.render_markdown_bundle(state),
         "toolExecutionCount": len(state.toolExecutions),
         "evidenceCount": len(state.evidence),
+        "recentTraces": traces.recent(user, sid, limit=10),
     }
 
 
@@ -647,8 +658,7 @@ async def voice_socket(ws: WebSocket, sessionId: str):
                     raise ValueError()
                 if data.get("type") == "sync_snapshot" and isinstance(data.get("snapshot"), dict):
                     snap = Snapshot.model_validate(data["snapshot"])
-                    if snap.sessionId == sessionId:
-                        await app.state.db.sync(snap)
+                    if snap.sessionId == sessionId and await app.state.db.sync(snap):
                         harness.update_snapshot(snap.model_dump())
                     continue
                 await harness.handle_client_message(data)

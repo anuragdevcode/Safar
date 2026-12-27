@@ -13,6 +13,8 @@ class ToolCallRequest:
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
     call_id: str = ""
+    # Kept strictly for backward dataclass compatibility; AgentHarness NEVER trusts this field
+    # for authorization — explicit confirmation comes solely from trusted host state.
     confirmed: bool = False
 
 

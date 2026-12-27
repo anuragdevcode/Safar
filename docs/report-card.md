@@ -1,6 +1,6 @@
 # Safar Evaluation Report Card
 
-> Generated deterministically by `evals/run_offline_evals.py` on commit `3c89c96` (2026-12-26T16:27:10+00:00).
+> Generated deterministically by `evals/run_offline_evals.py` on commit `e20771b` (2026-12-27T09:04:54+00:00).
 > **Honesty rule:** Every offline check runs with zero API keys. Live Sarvam measurements stay labeled **Not yet live-measured** until `evals/probe_live.py` produces `evals/results/live.json`.
 
 ## Offline Suite Summary
@@ -14,6 +14,7 @@
 | Curated Destinations Sanity | `PASS` | 7 places, 13 transport options, 11 stays, 21 experiences |
 | UI Action Registry Parity | `PASS` | 21 registered handlers ↔ 21 Zod schemas in `events.ts` |
 | Sarvam Endpoint Static Check | `PASS` | **11/11** products wired in this checkout; 0 forbidden external LLM hits |
+| Agent Harness Trajectory Evals | `PASS` | 8/8 deterministic scenarios passed (injection isolation, secret redaction, Indic tokens, hooks, doom-loop breaker, provenance verifier, voice routing) |
 
 ## 11-Language Offline Matrix
 

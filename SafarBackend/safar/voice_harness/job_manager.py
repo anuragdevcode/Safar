@@ -102,8 +102,14 @@ class JobManager:
             job["canvasMessageSent"] = canvas_sent
             job["result"] = {"summary": summary}
         except asyncio.CancelledError:
+            # Keep JobStatus wire-compatible while marking superseded cancellations cleanly.
             job["status"] = "failed"
-            job["error"] = "Cancelled"
+            job["cancelled"] = True
+            job["completedAt"] = datetime.now(UTC).isoformat()
+            job["durationMs"] = round((perf_counter() - started) * 1000)
+            job["error"] = "Superseded by newer request"
+            if not self._closed:
+                await self._on_update(dict(job))
             raise
         except Exception as exc:
             logger.warning("Voice deep job %s failed (%s)", job_id, type(exc).__name__)

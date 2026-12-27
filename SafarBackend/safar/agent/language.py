@@ -532,6 +532,7 @@ async def decide(
     history=None,
     *,
     system_prefix: str | None = None,
+    evidence_context: str | None = None,
     voice_language: str | None = None,
 ):
     local = parse(text, s, history)
@@ -566,6 +567,9 @@ async def decide(
         servicePool=service_caps,
         message=text,
     )
+    if evidence_context:
+        # Untrusted/supplementary context stays strictly in the user-side payload, never role=system.
+        context["referenceContext"] = evidence_context
     system = ((system_prefix + "\n\n") if system_prefix else "") + (
         "Extract structured trip & UI changes from the latest Safar request in any of Safar's 11 "
         "supported languages (en-IN, hi-IN, bn-IN, ta-IN, te-IN, gu-IN, kn-IN, ml-IN, mr-IN, "
@@ -634,6 +638,7 @@ async def narrate(
     *,
     voice=False,
     system_prefix: str | None = None,
+    evidence_context: str | None = None,
     language_override: str | None = None,
     hinglish_override: bool | None = None,
 ):
@@ -643,6 +648,16 @@ async def narrate(
     lang_code = language_override or detected_lang
     is_hinglish = detected_hinglish if hinglish_override is None else hinglish_override
     language = response_instruction_for(lang_code, is_hinglish=is_hinglish)
+    user_payload = dict(
+        request=text,
+        recent=conversation_context(s, history),
+        tripBeforeRequest=s.trip.model_dump(exclude={"customItinerary"}),
+        preferences=s.preferences.model_dump(),
+        preferredLanguage=s.preferences.preferredLanguage,
+        plan=facts,
+    )
+    if evidence_context:
+        user_payload["referenceContext"] = evidence_context
     messages = [
         dict(
             role="system",
@@ -666,17 +681,7 @@ async def narrate(
         ),
         dict(
             role="user",
-            content=json.dumps(
-                dict(
-                    request=text,
-                    recent=conversation_context(s, history),
-                    tripBeforeRequest=s.trip.model_dump(exclude={"customItinerary"}),
-                    preferences=s.preferences.model_dump(),
-                    preferredLanguage=s.preferences.preferredLanguage,
-                    plan=facts,
-                ),
-                ensure_ascii=False,
-            ),
+            content=json.dumps(user_payload, ensure_ascii=False),
         ),
     ]
     response = await ai.chat.completions(

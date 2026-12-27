@@ -22,11 +22,13 @@ No LangChain, LangGraph, or vector database is used — everything runs cleanly 
 | `llm_provider.py` | Python | Replaceable `LLMProvider` protocol, `SarvamLLMProvider`, and `NullLLMProvider` |
 | `state_manager.py` | Python | Authoritative CRUD against PostgreSQL/SQLite, stale-evidence rejection, interruption/resume support, and dynamic `USER.md` / `GOAL.md` / `PROGRESS.md` rendering |
 | `memory_manager.py` | Python | Supplementary-only summaries/notes with conflict detection against authoritative state and safe summary deletion |
-| `compaction.py` | Python | Deterministic token estimator, deduplication helpers, and bounded conversation compaction |
-| `tool_registry.py` | Python | Runtime-enforced authorization, confirmation gates, Pydantic validation, idempotency, timeouts, read-only retries, and stale-revision checks for MCP + Python tools |
-| `context_builder.py` | Python | Token-budgeted, priority-ordered context assembly with mtime-cached static Markdown docs |
-| `agent_loop.py` | Python | Bounded 12-step execution harness (`AgentHarness`) wrapping any `LLMProvider` |
-| `orchestrator.py` | Python | Production turn orchestrator (`Agent`) integrating the harness with Safar's deterministic planner, FastMCP tools, and event stream |
+| `compaction.py` | Python | Script-aware token estimator (English + 10 Indian scripts), `prune_tool_output()`, deduplication, and pinned-signal bounded conversation compaction |
+| `guardrails.py` | Python | Indirect prompt-injection sanitization, XML delimiter escaping (`<untrusted_data>`), secret redaction, `LoopDetector` doom-loop circuit breaker, and deterministic `PlanVerifier` |
+| `tracing.py` | Python | Secret-redacted, owner-scoped bounded `TraceStore` recording `TurnTrace` trajectories across text, voice, fast voice, and harness runs |
+| `tool_registry.py` | Python | Runtime-enforced authorization, host-only confirmation gates, taint checks, composable `PreToolUse`/`PostToolUse` hooks, Pydantic validation, idempotency, timeouts, transient-only retries, and stale-revision checks for MCP + Python tools |
+| `context_builder.py` | Python | Cache-friendly (static-prefix-first), instruction-hierarchy-safe, script-aware token-budgeted context assembly keeping untrusted data outside `role="system"` |
+| `agent_loop.py` | Python | Bounded 12-step execution harness (`AgentHarness`) with `LoopDetector`, taint tracking, real pruned tool observations, wall-clock/call budgets, checkpointing, `PlanVerifier`, and `TurnTrace` |
+| `orchestrator.py` | Python | Production turn orchestrator (`Agent`) with isolated partial-failure research, `LoopDetector`, taint tracking, `PlanVerifier`, `TurnTrace`, FastMCP tools, and event stream |
 | `language.py` | Python | Sarvam 105B structured `decide()` / streaming `narrate()` with `system_prefix` injection and EN/HI/Hinglish local fallback parser |
 | `planning.py` | Python | Deterministic INR budgeting, transfer-aware scheduling, and itemized booking preview builder |
 | `research.py` | Python | FastMCP server exposing 13 read-only travel tools backed by `providers/` |
@@ -78,34 +80,38 @@ On cancellation (`asyncio.CancelledError`), `StateManager.mark_interrupted()` pe
 
 ---
 
-## 4. Context Assembly Strategy
+## 4. Context Assembly, Instruction Hierarchy & Guardrails
 
-`ContextBuilder` enforces `CONTEXT_POLICY.md`:
+`ContextBuilder` enforces `CONTEXT_POLICY.md` with prompt-prefix caching and strict instruction-data separation:
 
 - **Total budget:** `6000` tokens (text) / `3600` tokens (voice), reserving `response_reserve_tokens` + `tool_call_reserve_tokens` up front.
-- **Always included (Priority 1):** `ROLE.md` core, `RULES.md` core, rendered `GOAL.md`, rendered `PROGRESS.md`.
-- **Conditionally included (Priority 2–6):** `PERSONALITY.md` (channel-adapted), rendered `USER.md`, compacted recent conversation (`compaction.py`), intent-filtered tool definitions (`ToolRegistry.select_schemas()`), deduplicated non-stale `ResearchEvidence`, and supplementary memories labeled non-authoritative.
+- **Script-aware counting:** `compaction.estimate_tokens()` accounts for dense Indic scripts (Devanagari through Malayalam at ~1.7 chars/token vs ASCII ~4 chars/token) so all 11 languages fit accurately.
+- **Stable prefix & authority order (`role="system"`):** `ROLE.md` → `RULES.md` → `PERSONALITY.md` → intent-filtered `tool_schemas` → authoritative `GOAL.md`, `PROGRESS.md`, `workspace_state`, and `USER.md`.
+- **Untrusted quarantine (`untrusted_context` / user-side payload):** Deduplicated non-stale `ResearchEvidence`, compacted recent conversation, and supplementary memories are sanitized (`guardrails.sanitize_untrusted_text()`), stripped of invisible smuggling chars, scrubbed for leaked credentials, and wrapped in XML delimiters (`<untrusted_data>` / `<supplementary_memory>`) outside `role="system"`.
 
 ---
 
-## 5. Tool Execution Lifecycle
+## 5. Tool Execution, Hooks & Verification Lifecycle
 
 Markdown (`TOOLS.md`) **never** enforces authorization. `ToolRegistry.execute()` checks in order:
 
 1. **Allowlist lookup** — rejects unknown tool names with `ToolAuthorizationError`.
 2. **Permission check** — verifies `spec.permission in ctx.granted_permissions`.
-3. **Confirmation gate** — rejects `requires_confirmation=True` tools (`confirm_sample_booking`) unless `ctx.confirmed=True`.
+3. **Host-only confirmation & taint gate** — rejects `requires_confirmation=True` tools (`confirm_sample_booking`) unless trusted host `ctx.confirmed=True` (LLM-supplied `call.confirmed` is never trusted).
 4. **Pydantic validation** — validates arguments against `spec.input_model`.
-5. **Idempotency** — for `side_effect=True` tools, checks `agent_tool_executions` by `(owner, session, trip, revision, tool, canonical_args_hash)` so duplicate calls replay the stored result without re-executing.
-6. **Bounded timeout & retry** — wraps execution in `asyncio.timeout`; retries transient errors only on read-only tools.
-7. **Stale-revision guard** — skips committing results if `ctx.revision < ctx.current_revision_fn()`.
-8. **Audit persistence** — writes `succeeded`, `failed`, `denied`, or `skipped` record to `agent_tool_executions`.
+5. **`PreToolUse` hooks** — composable async policy/argument/taint hooks before execution.
+6. **Idempotency** — for `side_effect=True` tools, checks `agent_tool_executions` by `(owner, session, trip, revision, tool, canonical_args_hash)` so duplicate calls replay the stored result without re-executing.
+7. **Bounded timeout & transient-only retry** — wraps execution in `asyncio.timeout`; retries only transient network/timeout/429/5xx errors on read-only tools.
+8. **`PostToolUse` hooks & stale-revision guard** — runs output hooks and skips committing results if `ctx.revision < ctx.current_revision_fn()`.
+9. **Pruned audit persistence** — stores compact `prune_tool_output()` summary and redacted error fields in `agent_tool_executions`.
+
+Per turn, `AgentHarness` and `orchestrator.Agent` also enforce `LoopDetector` (doom-loop circuit breaker on repeated identical calls, repeated failures, and total call caps), isolated partial-failure research (one failing provider marks only that step interrupted instead of aborting sibling lookups), deterministic `PlanVerifier` checks (INR math invariants, non-overlapping itinerary stops, 21-action allowlist, sandbox provenance honesty, outbound secret redaction), and bounded redacted `TurnTrace` capture.
 
 ---
 
 ## 6. Integration with Voice, API & Frontend
 
 - **REST / WebSocket:** `safar/main.py` passes `owner=digest(cookie)` to every `Agent` invocation on `POST /api/intents` and `WS /ws/safar`.
-- **Inspection endpoint:** `GET /api/sessions/{sid}/agent-state` returns the authenticated owner's dynamically rendered `USER.md`, `GOAL.md`, `PROGRESS.md`, `revision`, `toolExecutionCount`, and `evidenceCount`.
-- **Voice Harness (`safar/voice_harness/`):** `saaras:v4` ASR, `sarvam-prism` gate, speculative `sarvam-105b-conversations`, and warm `bulbul:v4-flash` binary PCM TTS run in the low-latency loop. On trip-mutating intents, `JobManager` invokes the real `Agent` with `owner=self._user`, streaming live `AgentEvent` JSON frames into `SafarUI`'s `dispatchAgentEvent()`.
+- **Inspection endpoint:** `GET /api/sessions/{sid}/agent-state` returns the authenticated owner's dynamically rendered `USER.md`, `GOAL.md`, `PROGRESS.md`, `revision`, `toolExecutionCount`, `evidenceCount`, and bounded redacted `recentTraces`.
+- **Voice Harness (`safar/voice_harness/`):** `saaras:v4` ASR, `sarvam-prism` gate (with Hinglish & 10-Indic-language delegation guards), speculative `sarvam-105b-conversations` (with clean non-speculative fallback and abbreviation/double-danda-safe `SentenceChunker`), and warm `bulbul:v4-flash` binary PCM TTS (with per-sentence error isolation) run in the low-latency loop. Background job notes stay in the leading system workspace block (never mid-history `role="system"` messages), stale `sync_snapshot` frames are rejected before updating voice state, and outbound replies pass secret redaction. On trip-mutating intents, `JobManager` invokes the real `Agent` with `owner=self._user`, streaming live `AgentEvent` JSON frames into `SafarUI`'s `dispatchAgentEvent()`.
 - **Frontend contracts:** Zero breaking changes — all emitted events conform verbatim to `SafarUI/src/schemas/events.ts`.

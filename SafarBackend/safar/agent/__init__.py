@@ -1,8 +1,22 @@
-"""Safar AI agent package: harness, identity docs, language, planning, MCP tools, and service pool."""
+"""Safar AI agent package: harness, guardrails, tracing, identity docs, language, planning, MCP tools, and service pool."""
 
 from .agent_loop import AgentHarness, HarnessRequest, HarnessResult
-from .compaction import compact_conversation, deduplicate_evidence, estimate_tokens
+from .compaction import (
+    compact_conversation,
+    deduplicate_evidence,
+    estimate_tokens,
+    prune_tool_output,
+)
 from .context_builder import ContextBudget, ContextBuilder
+from .guardrails import (
+    ALLOWED_UI_ACTIONS,
+    LoopDetector,
+    PlanVerifier,
+    VerificationReport,
+    redact_secrets,
+    sanitize_untrusted_text,
+    wrap_untrusted_data,
+)
 from .language import MODEL, decide, narrate, parse
 from .llm_provider import LLMProvider, NullLLMProvider, SarvamLLMProvider
 from .memory_manager import MemoryManager
@@ -30,14 +44,17 @@ from .schemas import (
 )
 from .state_manager import StateManager
 from .tool_registry import (
+    HookDecision,
     ToolAuthorizationError,
     ToolContext,
     ToolExecutionError,
     ToolRegistry,
     build_default_tool_registry,
 )
+from .tracing import TraceStore, TurnTrace, get_default_trace_store
 
 __all__ = [
+    "ALLOWED_UI_ACTIONS",
     "Agent",
     "AgentHarness",
     "AuthoritativeState",
@@ -46,11 +63,14 @@ __all__ = [
     "GoalState",
     "HarnessRequest",
     "HarnessResult",
+    "HookDecision",
     "LLMProvider",
+    "LoopDetector",
     "MODEL",
     "MemoryEntry",
     "MemoryManager",
     "NullLLMProvider",
+    "PlanVerifier",
     "ProgressState",
     "ResearchEvidence",
     "SarvamLLMProvider",
@@ -60,7 +80,10 @@ __all__ = [
     "ToolExecutionError",
     "ToolExecutionRecord",
     "ToolRegistry",
+    "TraceStore",
+    "TurnTrace",
     "UserMemoryState",
+    "VerificationReport",
     "build_default_tool_registry",
     "choices",
     "clear_dynamic_destinations",
@@ -71,6 +94,7 @@ __all__ = [
     "estimate_budget_with_live",
     "estimate_tokens",
     "event",
+    "get_default_trace_store",
     "get_destination",
     "is_known_destination",
     "itinerary",
@@ -79,8 +103,12 @@ __all__ = [
     "parse",
     "pool",
     "preview",
+    "prune_tool_output",
+    "redact_secrets",
     "register_destination",
     "render_goal_md",
     "render_progress_md",
     "render_user_md",
+    "sanitize_untrusted_text",
+    "wrap_untrusted_data",
 ]

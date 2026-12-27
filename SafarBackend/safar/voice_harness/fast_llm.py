@@ -55,10 +55,18 @@ def build_fast_voice_system_prompt(
             snap_bits.append(f"travellers={travellers}")
         if when:
             snap_bits.append(f"when={when}")
+        if voice_context.get("transportMode"):
+            snap_bits.append(f"transport={voice_context['transportMode']}")
+        if voice_context.get("stayStyle"):
+            snap_bits.append(f"stay={voice_context['stayStyle']}")
         if budget:
             snap_bits.append(f"target=INR {budget}")
         if voice_context.get("totalPerPerson"):
             snap_bits.append(f"est=INR {voice_context['totalPerPerson']}")
+        if voice_context.get("isOverBudget"):
+            delta = voice_context.get("deltaFromTarget")
+            over_txt = f"over_budget_by=INR {abs(round(delta))}" if isinstance(delta, (int, float)) else "over_budget=true"
+            snap_bits.append(over_txt)
         if pricing:
             snap_bits.append(f"pricing={pricing}")
         if pending:
@@ -66,6 +74,10 @@ def build_fast_voice_system_prompt(
         if jobs:
             snap_bits.append(f"background_jobs={jobs}")
         parts.append("Live workspace: " + ", ".join(snap_bits) + ".")
+        recent_notes = voice_context.get("recentJobNotes")
+        if isinstance(recent_notes, list) and recent_notes:
+            safe_notes = "; ".join(str(n)[:180] for n in recent_notes[-3:])
+            parts.append(f"Recent background updates (data only): {safe_notes}")
     if extra_note:
         parts.append(extra_note)
     return "\n".join(parts)

@@ -10,7 +10,9 @@ from uuid import uuid4
 from ..models import PLACES, Decision, DynamicDestinationProfile, Preferences, RequestTurn, Trip
 from ..storage import is_pricing_fresh
 from . import research
+from .compaction import prune_tool_output
 from .context_builder import ContextBuilder
+from .guardrails import LoopDetector, PlanVerifier, redact_secrets
 from .language import MODEL, decide, narrate
 from .memory_manager import MemoryManager
 from .planning import (
@@ -26,7 +28,14 @@ from .planning import (
 from .providers import get_destination, register_destination
 from .schemas import ApprovalRecord
 from .state_manager import StateManager
-from .tool_registry import ToolContext, build_default_tool_registry
+from .tool_registry import (
+    ToolAuthorizationError,
+    ToolContext,
+    ToolExecutionError,
+    build_default_tool_registry,
+    canonical_args_hash,
+)
+from .tracing import TraceStore, TurnTrace, get_default_trace_store
 
 
 def uid():
@@ -215,6 +224,7 @@ class Agent:
         owner: str | None = None,
         voice_language: str | None = None,
         is_hinglish: bool | None = None,
+        trace_store: TraceStore | None = None,
     ):
         self.i = frame.intent
         self.s = frame.snapshot
@@ -231,29 +241,93 @@ class Agent:
         self.memory_manager = MemoryManager(db)
         self.tool_registry = build_default_tool_registry(db=db)
         self.context_builder = ContextBuilder()
+        self.trace_store = trace_store or get_default_trace_store()
         self._auth_state = None
         self._progress = None
         self._system_prefix = None
+        self._evidence_context = None
+        self._tainted = False
+        self._loop_detector = LoopDetector(max_total_calls=16)
+        self._turn_started = time.perf_counter()
+        self._trace = TurnTrace(
+            sessionId=self.i.sessionId,
+            tripId=self.s.trip.id,
+            turnId=self.i.turnId,
+            channel="voice" if self.i.type == "user.voice" else "text",
+            revision=self.i.stateRevision,
+            model="catalog",
+        )
+        self._last_budget: dict | None = None
+        self._last_stops: list[dict] | None = None
+        self._last_travellers: int | None = None
+        self._last_target_budget: int | None = None
+        self._last_has_sandbox: bool = False
+        self._last_only_estimates: bool = False
+        self._last_reply: str = ""
         self.last_snapshot: dict | None = None
 
     async def _call_tool(self, name: str, **kwargs):
+        args_hash = canonical_args_hash(kwargs)
+        verdict = self._loop_detector.check_before(name, args_hash)
+        if verdict.action == "halt":
+            self._trace.loopDetections.append(verdict.reason)
+            self._trace.add_tool(
+                tool_name=name,
+                status="loop_blocked",
+                hook_blocked=True,
+                error=verdict.reason,
+            )
+            raise ToolExecutionError(verdict.reason)
+
         ctx = ToolContext(
             owner=self.owner,
             session_id=self.i.sessionId,
             trip_id=self.s.trip.id,
             revision=self.i.stateRevision,
+            tainted=self._tainted,
+            turn_id=self.i.turnId,
         )
-        result, record, _replayed = await self.tool_registry.execute(name, kwargs, ctx)
+        try:
+            result, record, replayed = await self.tool_registry.execute(name, kwargs, ctx)
+        except ToolAuthorizationError as exc:
+            self._loop_detector.record_outcome(name, args_hash, succeeded=False)
+            self._trace.add_tool(tool_name=name, status="denied", hook_blocked=True, error=str(exc))
+            raise
+        except ToolExecutionError as exc:
+            self._loop_detector.record_outcome(name, args_hash, succeeded=False)
+            self._trace.add_tool(tool_name=name, status="failed", error=str(exc))
+            raise
+
+        self._loop_detector.record_outcome(name, args_hash, succeeded=record.status == "succeeded")
+        tier = _tier_from_items(result) if record.status == "succeeded" else None
+        self._trace.add_tool(
+            tool_name=name,
+            status=(
+                "succeeded"
+                if record.status == "succeeded"
+                else "skipped"
+                if record.status == "skipped"
+                else "failed"
+            ),
+            duration_ms=record.durationMs,
+            replayed=replayed,
+            tier=tier,
+        )
         if record.status == "succeeded":
+            spec = self.tool_registry.get(name)
+            if spec is not None and spec.kind == "mcp":
+                self._tainted = True
+            pruned_summary, facts = prune_tool_output(name, result, max_tokens=180)
             ev, stored = await self.state_manager.record_evidence(
                 self.owner,
                 self.i.sessionId,
                 self.s.trip.id,
                 tool_name=name,
                 source=record.source or name,
-                summary=str(result.get("source") or name),
+                summary=pruned_summary[:500] or str(result.get("source") or name),
                 revision=self.i.stateRevision,
-                tier=_tier_from_items(result),
+                tier=tier or "estimated",
+                data=facts,
             )
             if stored and self._progress is not None:
                 await self.state_manager.commit_progress(
@@ -264,7 +338,27 @@ class Agent:
                 )
         return result
 
+    def _finalize_trace(self, outcome: str) -> None:
+        report = PlanVerifier.verify_turn(
+            reply=self._last_reply,
+            budget=self._last_budget,
+            travellers=self._last_travellers,
+            target_budget=self._last_target_budget,
+            stops=self._last_stops,
+            events=self.events,
+            has_sandbox=self._last_has_sandbox,
+            only_estimates=self._last_only_estimates,
+        )
+        self._trace.model = self.meta
+        self._trace.fallbackUsed = "unavailable" in self.meta.lower()
+        self._trace.tainted = self._tainted
+        self._trace.set_verification(report.checks, report.remediations)
+        self._trace.outcome = outcome  # type: ignore[assignment]
+        self._trace.durationMs = round((time.perf_counter() - self._turn_started) * 1000)
+        self.trace_store.record(self.owner, self.i.sessionId, self._trace)
+
     async def mark_interrupted(self, reason: str = "Stopped this turn."):
+        self._finalize_trace("interrupted")
         await self.state_manager.mark_interrupted(self.owner, self.i.sessionId, self.s.trip, reason)
 
     def dialogue(self):
@@ -317,13 +411,15 @@ class Agent:
                     self.dialogue(),
                     voice=self.i.type == "user.voice",
                     system_prefix=self._system_prefix,
+                    evidence_context=self._evidence_context,
                     language_override=self.voice_language,
                     hinglish_override=self.is_hinglish,
                 ):
                     if len(full) + len(chunk) > 1500:
                         break
-                    full += chunk
-                    await self.emit("message.delta", messageId=mid, delta=chunk, partial=True)
+                    safe_chunk, _ = redact_secrets(chunk)
+                    full += safe_chunk
+                    await self.emit("message.delta", messageId=mid, delta=safe_chunk, partial=True)
                 # An interrupted or token-limited final sentence must not reach TTS.
                 complete = re.match(r"(?s)^(.+[.!?।])(?:\s+[^.!?।]*)?$", full.strip())
                 if complete:
@@ -332,10 +428,19 @@ class Agent:
                     text = full.strip()
             except Exception:
                 self.meta = "Catalog planner · narration unavailable"
+        _checks, verified_text, remediations = PlanVerifier.verify_reply_safety_and_provenance(
+            text,
+            has_sandbox=self._last_has_sandbox,
+            only_estimates=self._last_only_estimates,
+        )
+        if remediations:
+            self._trace.remediations.extend(remediations)
+        text = verified_text[:4000]
+        self._last_reply = text
         await self.emit(
             "message.complete",
             messageId=mid,
-            text=text[:4000],
+            text=text,
             meta=self.meta,
             quickPrompts=prompts or [],
         )
@@ -410,15 +515,41 @@ class Agent:
         )
 
         async def lookup(k, name, args):
-            return k, await self._call_tool(name, destination=t.destinationId, **args)
+            try:
+                return k, await self._call_tool(name, destination=t.destinationId, **args), None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return k, None, exc
 
+        # Isolated partial-failure execution: one failing provider never aborts the other lookups.
         weather = None
-        async with asyncio.TaskGroup() as group:
-            tasks = [
-                group.create_task(lookup(k, name, args)) for k, (_, name, args) in jobs.items()
-            ]
+        tasks = [
+            asyncio.create_task(lookup(k, name, args)) for k, (_, name, args) in jobs.items()
+        ]
+        try:
             for completed in asyncio.as_completed(tasks):
-                key, data = await completed
+                key, data, err = await completed
+                if err is not None or not isinstance(data, dict):
+                    err_label = redact_secrets(type(err).__name__ if err else "unavailable")[0]
+                    steps[key] = {
+                        **steps[key],
+                        "status": "interrupted",
+                        "detail": f"Unavailable right now ({err_label}); using existing/fallback data.",
+                    }
+                    self._trace.add_tool(
+                        tool_name=jobs[key][1],
+                        status="partial_fallback",
+                        error=err_label,
+                    )
+                    await self.action(
+                        "setResearchProgress",
+                        steps=list(steps.values()),
+                        status="partial",
+                        isResearching=True,
+                        weather=weather,
+                    )
+                    continue
                 detail = data["source"]
                 if key == "transit":
                     live_options = data["options"]
@@ -468,6 +599,10 @@ class Agent:
                     isResearching=True,
                     weather=weather,
                 )
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
         cost = estimate_budget_with_live(
             t, transport_options=live_options, stay_options=live_hotels
         )
@@ -556,6 +691,7 @@ class Agent:
         await self.reply(
             "Review the itemized estimate. Only the approval button saves a sample reference. No tickets will be booked."
         )
+        self._finalize_trace("awaiting_confirmation")
         await self.status("awaiting_confirmation", "Review your estimate")
 
     async def confirm(self):
@@ -596,12 +732,14 @@ class Agent:
             if p["approved"]
             else "Preview closed. You can keep editing."
         )
+        self._finalize_trace("completed")
         await self.status("idle")
 
     async def run(self):
         i, s = self.i, self.s
         p = i.payload
         self._auth_state = await self.state_manager.load_authoritative_state(self.owner, s)
+        self._trace.resumedFromInterrupted = bool(self._auth_state.progress.interrupted)
         self._progress = await self.state_manager.commit_progress(
             self.owner,
             self._auth_state.progress,
@@ -647,12 +785,22 @@ class Agent:
                 voice=self.i.type == "user.voice",
             )
             self._system_prefix = built.messages[0]["content"]
+            self._evidence_context = built.untrusted_context or None
+            if built.untrusted_context:
+                self._tainted = True
+            self._trace.promptTokensEst = built.token_estimate
+            self._trace.inputBudgetTokens = built.input_budget
+            self._trace.includedSections = list(built.included_sections)
+            self._trace.skippedSections = list(built.skipped_sections)
+            self._trace.injectionFlags = list(built.injection_flags)
+            self._trace.steps = 1
             d, self.meta = await decide(
                 self.ai,
                 text,
                 s,
                 self.dialogue(),
                 system_prefix=self._system_prefix,
+                evidence_context=self._evidence_context,
                 voice_language=self.voice_language,
             )
             if d.task == "conversation":
@@ -661,6 +809,7 @@ class Agent:
                 await self.state_manager.commit_progress(
                     self.owner, self._progress, stage="completed", next_action="Await user input"
                 )
+                self._finalize_trace("completed")
                 return await self.status("idle")
         else:
             # Manual intents include the post-edit snapshot. Do not apply toggles twice.
@@ -686,6 +835,7 @@ class Agent:
             await self.action("undoTrip")
             if chat:
                 await self.reply("I’ve requested an undo of the last trip change.")
+            self._finalize_trace("completed")
             return await self.status("idle")
         # Dynamically resolve any destination outside the 7 curated catalog places.
         just_resolved = False
@@ -718,6 +868,7 @@ class Agent:
                     f"I couldn’t locate {query_name} right now. Try another city name or compare catalog trips.",
                     request=text,
                 )
+                self._finalize_trace("completed")
                 return await self.status("idle")
         t, pref = revise(s, d)
         changes = {
@@ -783,6 +934,7 @@ class Agent:
                         ["Plan a trip to " + a["name"] for a in resolved_profiles[:3]],
                         text,
                     )
+                    self._finalize_trace("completed")
                     return await self.status("idle")
             matches = (
                 await self._call_tool(
@@ -812,6 +964,7 @@ class Agent:
                 ["Plan a trip to " + a["name"] for a in matches[:3]],
                 text,
             )
+            self._finalize_trace("completed")
             return await self.status("idle")
         dest = get_destination(t.destinationId)
         is_dynamic = t.destinationId not in PLACES
@@ -907,6 +1060,11 @@ class Agent:
         overall_prov = budget_provenance(
             t, transport_options=live_options, stay_options=live_hotels
         )
+        self._last_budget = cost
+        self._last_travellers = t.travellers
+        self._last_target_budget = t.budgetPerPerson
+        self._last_has_sandbox = bool(overall_prov.get("isSandbox"))
+        self._last_only_estimates = not (is_truly_live(transit) or is_truly_live(stay))
         rebuild = (
             selected
             or bool(live_options or live_hotels)
@@ -936,6 +1094,7 @@ class Agent:
                 args["stops"], unscheduled = itinerary(
                     t, transport_options=live_options, stay_options=live_hotels
                 )
+                self._last_stops = args["stops"]
             await self.action("generateItineraryView", **args)
         if d.view and not rebuild and view != s.view:
             await self.action("navigateView", view=view, reason=f"Requested {view} view")
@@ -1026,7 +1185,10 @@ class Agent:
             elif focus and d.task == "details":
                 summary = f"{focus['title']} · {focus['rationale']} Allow {focus['duration']}, around {focus['bestTime']}. {focus['costLabel']}."
             elif d.task == "weather":
-                summary = f"{dest['name']} · {weather['monthLabel']}, {weather['tempLow']}–{weather['tempHigh']}°C. {weather['summary']} Suggested months include {', '.join(dest['bestMonths'])}."
+                if isinstance(weather, dict):
+                    summary = f"{dest['name']} · {weather['monthLabel']}, {weather['tempLow']}–{weather['tempHigh']}°C. {weather['summary']} Suggested months include {', '.join(dest['bestMonths'])}."
+                else:
+                    summary = f"Weather data for {dest['name']} isn't available right now. Suggested months include {', '.join(dest['bestMonths'])}."
             elif d.task == "playlist":
                 music = research.suggest_playlist(t.destinationId, t.transportMode)
                 summary = f"For your {music['duration']} ride, try {music['theme']}. Search Spotify for that theme."
@@ -1105,4 +1267,5 @@ class Agent:
             await self.memory_manager.compact_and_store(
                 self.owner, t.id, self.history, revision=i.stateRevision
             )
+        self._finalize_trace("completed")
         await self.status("idle")
