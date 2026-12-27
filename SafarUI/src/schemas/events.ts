@@ -39,25 +39,47 @@ export const LatLngSchema = z.object({
 
 export const DataConfidenceSchema = z.enum(['estimated', 'sample', 'verified']);
 export const ProvenanceStatusSchema = z.enum(['live', 'sandbox', 'open', 'estimate', 'unavailable']);
-export const ProvenanceSchema = z.object({
-  status: ProvenanceStatusSchema,
-  provider: z.string().min(1).max(120),
-  source: z.string().max(240),
-  isSandbox: z.boolean().default(false),
-  retrievedAt: z.string().max(80),
-  currencyOriginal: z.string().max(12).optional(),
-  priceOriginal: z.number().finite().nonnegative().optional(),
-  fxRate: z.number().finite().positive().optional(),
-  disclaimer: z.string().max(400).optional(),
-});
-export const CapabilityPricingSummarySchema = z.object({
-  status: ProvenanceStatusSchema,
-  provider: z.string().min(1).max(120),
-  isSandbox: z.boolean().optional(),
-  retrievedAt: z.string().max(80).optional(),
-  configured: z.boolean().optional(),
-  disclaimer: z.string().max(400).optional(),
-});
+export const ProvenanceSchema = z
+  .object({
+    status: ProvenanceStatusSchema,
+    provider: z.string().min(1).max(120),
+    source: z.string().max(240),
+    isSandbox: z.boolean().default(false),
+    retrievedAt: z.string().max(80),
+    currencyOriginal: z.string().max(12).nullish(),
+    priceOriginal: z.number().finite().nonnegative().nullish(),
+    fxRate: z.number().finite().positive().nullish(),
+    disclaimer: z.string().max(400).nullish(),
+  })
+  .transform((p) => ({
+    status: p.status,
+    provider: p.provider,
+    source: p.source,
+    isSandbox: p.isSandbox,
+    retrievedAt: p.retrievedAt,
+    ...(p.currencyOriginal != null ? { currencyOriginal: p.currencyOriginal } : {}),
+    ...(p.priceOriginal != null ? { priceOriginal: p.priceOriginal } : {}),
+    ...(p.fxRate != null ? { fxRate: p.fxRate } : {}),
+    ...(p.disclaimer != null ? { disclaimer: p.disclaimer } : {}),
+  })) as unknown as z.ZodType<Provenance>;
+
+export const CapabilityPricingSummarySchema = z
+  .object({
+    status: ProvenanceStatusSchema,
+    provider: z.string().min(1).max(120),
+    isSandbox: z.boolean().optional(),
+    retrievedAt: z.string().max(80).nullish(),
+    configured: z.boolean().optional(),
+    disclaimer: z.string().max(400).nullish(),
+  })
+  .transform((c) => ({
+    status: c.status,
+    provider: c.provider,
+    ...(c.isSandbox !== undefined ? { isSandbox: c.isSandbox } : {}),
+    ...(c.retrievedAt != null ? { retrievedAt: c.retrievedAt } : {}),
+    ...(c.configured !== undefined ? { configured: c.configured } : {}),
+    ...(c.disclaimer != null ? { disclaimer: c.disclaimer } : {}),
+  })) as unknown as z.ZodType<CapabilityPricingSummary>;
 export const ExperienceCategorySchema = z.enum(['trek', 'food', 'adventure', 'culture', 'calm']);
 export const TransportModeSchema = z.enum(['bus', 'train', 'cab', 'flight']);
 export const StayStyleSchema = z.enum(['hostel', 'guesthouse', 'camp']);

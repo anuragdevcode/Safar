@@ -23,6 +23,14 @@ export class SafarApiClient {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly retries: number;
+  private readonly snapshotInFlight = new Set<string>();
+  private readonly pendingSnapshots = new Map<
+    string,
+    {
+      snapshot: WorkspaceStateSnapshot;
+      waiters: Array<(res: ApiResponse<{ accepted: boolean }>) => void>;
+    }
+  >();
 
   constructor(config: ApiClientConfig) {
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
@@ -116,11 +124,61 @@ export class SafarApiClient {
     return res;
   }
 
-  async syncSnapshot(snapshot: WorkspaceStateSnapshot): Promise<ApiResponse<{ accepted: boolean }>> {
-    return this.request(`/api/sessions/${encodeURIComponent(snapshot.sessionId)}/snapshot`, {
-      method: 'PUT',
-      body: JSON.stringify(snapshot),
+  syncSnapshot(snapshot: WorkspaceStateSnapshot): Promise<ApiResponse<{ accepted: boolean }>> {
+    const sid = snapshot.sessionId;
+    return new Promise((resolve) => {
+      const queued = this.pendingSnapshots.get(sid);
+      if (this.snapshotInFlight.has(sid)) {
+        if (!queued) {
+          this.pendingSnapshots.set(sid, { snapshot, waiters: [resolve] });
+          return;
+        }
+        // Only overwrite the queued snapshot if it is at least as new.
+        if (snapshot.stateRevision >= queued.snapshot.stateRevision) {
+          queued.snapshot = snapshot;
+        }
+        queued.waiters.push(resolve);
+        return;
+      }
+
+      void this.flushSnapshot(sid, snapshot, [resolve]);
     });
+  }
+
+  private async flushSnapshot(
+    sid: string,
+    initial: WorkspaceStateSnapshot,
+    initialWaiters: Array<(res: ApiResponse<{ accepted: boolean }>) => void>
+  ): Promise<void> {
+    this.snapshotInFlight.add(sid);
+    let current = initial;
+    let waiters = initialWaiters;
+
+    try {
+      while (true) {
+        const res = await this.request<{ accepted: boolean }>(
+          `/api/sessions/${encodeURIComponent(sid)}/snapshot`,
+          {
+            method: 'PUT',
+            body: JSON.stringify(current),
+          }
+        );
+        for (const resolve of waiters) resolve(res);
+
+        const next = this.pendingSnapshots.get(sid);
+        if (!next) break;
+        this.pendingSnapshots.delete(sid);
+        current = next.snapshot;
+        waiters = next.waiters;
+      }
+    } finally {
+      this.snapshotInFlight.delete(sid);
+      const stray = this.pendingSnapshots.get(sid);
+      if (stray) {
+        this.pendingSnapshots.delete(sid);
+        void this.flushSnapshot(sid, stray.snapshot, stray.waiters);
+      }
+    }
   }
 
   async cancelTurn(sessionId: string, turnId: string): Promise<ApiResponse<{ cancelled: boolean }>> {

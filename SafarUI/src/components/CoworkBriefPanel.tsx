@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -37,15 +37,39 @@ export function CoworkBriefPanel({
   language,
   destinationName,
 }: CoworkBriefPanelProps) {
-  const [goal, setGoal] = useState(
-    `Align our group of ${travellersCount} on ${destinationName} with clear split costs & action items.`,
-  );
+  const defaultGoal = `Align our group of ${travellersCount} on ${destinationName} with clear split costs & action items.`;
+  const [goal, setGoal] = useState(defaultGoal);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<CoworkBriefResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedWa, setCopiedWa] = useState(false);
+  const requestSeqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    requestSeqRef.current += 1;
+    setLoading(false);
+    setResult(null);
+    setError(null);
+    setCopiedWa(false);
+    setGoal(defaultGoal);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, [sessionId, destinationName, travellersCount, defaultGoal]);
+
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleGenerate = async () => {
+    const reqId = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
     const res = await generateCoworkBrief({
@@ -54,6 +78,7 @@ export function CoworkBriefPanel({
       language,
       goal: goal.trim() || undefined,
     });
+    if (reqId !== requestSeqRef.current) return;
     setLoading(false);
     if (!res.ok) {
       setError(res.error);
@@ -67,7 +92,8 @@ export function CoworkBriefPanel({
     try {
       await navigator.clipboard.writeText(result.whatsapp_draft);
       setCopiedWa(true);
-      window.setTimeout(() => setCopiedWa(false), 2000);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedWa(false), 2000);
     } catch {
       setCopiedWa(false);
     }

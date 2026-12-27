@@ -11,8 +11,6 @@ import {
 } from 'lucide-react';
 import type { LanguageCode } from '../constants/languages';
 import {
-  DOC_AI_RATE_ADVANCED_INR,
-  DOC_AI_RATE_BASIC_INR,
   importTravelDocument,
   normalizeExtractedBookings,
   type DocumentImportResult,
@@ -36,7 +34,7 @@ const ACCEPTED_DOCS =
 
 /**
  * Sarvam Document AI modal for importing flight/train/hotel confirmations,
- * receipts, and visa PDFs. Supports Basic (₹1/pg) vs Advanced (₹2.50/pg) mode,
+ * receipts, and visa PDFs. Supports Basic vs Advanced extraction modes,
  * displays PII-masked notice, structured booking cards, and "Add to Trip".
  */
 export function DocumentImportModal({
@@ -156,7 +154,7 @@ export function DocumentImportModal({
                           : 'text-[var(--color-ink-secondary)] hover:text-[var(--color-ink)]'
                       }`}
                     >
-                      Basic · ₹{DOC_AI_RATE_BASIC_INR}/pg
+                      Basic
                     </button>
                     <button
                       type="button"
@@ -167,7 +165,7 @@ export function DocumentImportModal({
                           : 'text-[var(--color-ink-secondary)] hover:text-[var(--color-ink)]'
                       }`}
                     >
-                      Advanced · ₹{DOC_AI_RATE_ADVANCED_INR.toFixed(2)}/pg
+                      Advanced
                     </button>
                   </div>
                 </div>
@@ -296,7 +294,7 @@ export function DocumentImportModal({
                       {result.pii_redacted_count === 1 ? 'item' : 'items'} redacted
                     </span>
                     <span className="font-meta text-[0.7rem]">
-                      {result.strategy} · est. ₹{Number(result.cost_estimate_inr ?? 0).toFixed(2)}
+                      {result.strategy}
                     </span>
                   </div>
 

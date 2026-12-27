@@ -30,12 +30,47 @@ const KNOWN_HUB_CODES: Record<string, string> = {
   'Udaipur City': 'UDZ',
 };
 
-function codeOf(label: string, fallback: string): string {
-  const iataMatch = label.match(/\(([A-Z]{3})\)/);
-  if (iataMatch) return iataMatch[1];
-  if (KNOWN_HUB_CODES[label]) return KNOWN_HUB_CODES[label];
-  const clean = (label || fallback).replace(/[^A-Za-z]/g, '');
-  return (clean.slice(0, 3) || fallback.slice(0, 3) || 'SRC').toUpperCase();
+const KNOWN_CODE_VALUES = new Set(Object.values(KNOWN_HUB_CODES));
+
+export interface DisplayEndpoint {
+  primary: string;
+  secondary: string | null;
+  isCode: boolean;
+}
+
+export function resolveDisplayEndpoint(
+  hubLabel: string,
+  fallbackCity: string,
+  mode?: TransportMode
+): DisplayEndpoint {
+  const hub = (hubLabel || '').trim();
+  const city = (fallbackCity || '').trim();
+  const iataMatch = hub.match(/\(([A-Z]{3})\)/);
+  if (iataMatch) {
+    return { primary: iataMatch[1], secondary: hub, isCode: true };
+  }
+  if (KNOWN_HUB_CODES[hub]) {
+    return { primary: KNOWN_HUB_CODES[hub], secondary: hub, isCode: true };
+  }
+  if (KNOWN_CODE_VALUES.has(hub)) {
+    return {
+      primary: hub,
+      secondary: city && city.toLowerCase() !== hub.toLowerCase() ? city : null,
+      isCode: true,
+    };
+  }
+  if (mode === 'flight' && /^[A-Z]{3}$/.test(hub) && hub !== 'RSH') {
+    return {
+      primary: hub,
+      secondary: city && city.toLowerCase() !== hub.toLowerCase() ? city : null,
+      isCode: true,
+    };
+  }
+  const looksLikeFakeCode = /^[A-Z]{3}$/.test(hub) && Boolean(city) && city.length > 3;
+  const primary = looksLikeFakeCode ? city : city || hub || 'Origin';
+  const secondary =
+    !looksLikeFakeCode && hub && hub.toLowerCase() !== primary.toLowerCase() ? hub : null;
+  return { primary, secondary, isCode: false };
 }
 
 /** Deterministic crisp barcode bars (sample pass visual) */
@@ -93,8 +128,8 @@ export function TransitTicket({
   const isHighlighted = highlightChanged || activeTargetId === transport.id;
   const provStatus = resolveProvenanceStatus(transport);
   const isUnavailable = provStatus === 'unavailable';
-  const originCode = codeOf(transport.originHub, originName);
-  const destCode = codeOf(transport.destinationHub, destName);
+  const originEndpoint = resolveDisplayEndpoint(transport.originHub, originName, transport.mode);
+  const destEndpoint = resolveDisplayEndpoint(transport.destinationHub, destName, transport.mode);
 
   useEffect(() => {
     if (activeTargetId === transport.id) {
@@ -169,7 +204,7 @@ export function TransitTicket({
   };
 
   return (
-    <div className="space-y-2.5">
+    <div className="min-w-0 max-w-full space-y-2.5">
       {/* Compact mode selector cards so travellers compare at a glance */}
       {options.length > 1 && (
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -221,7 +256,7 @@ export function TransitTicket({
         initial={{ opacity: 0, y: 8, scale: 0.99 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-        className={`relative overflow-hidden rounded-[var(--radius-lg)] border bg-[var(--color-paper-raised)] shadow-[var(--shadow-subtle)] ${
+        className={`relative min-w-0 max-w-full overflow-hidden rounded-[var(--radius-lg)] border bg-[var(--color-paper-raised)] shadow-[var(--shadow-subtle)] ${
           isHighlighted
             ? 'border-[var(--color-accent)] ring-2 ring-[var(--color-accent)]/35'
             : 'border-[var(--color-border-strong)]'
@@ -260,21 +295,29 @@ export function TransitTicket({
         </div>
 
         {/* Main Ticket Grid + Stub Split */}
-        <div className="grid md:grid-cols-[1fr_188px]">
+        <div className="grid min-w-0 md:grid-cols-[1fr_188px]">
           {/* Left primary glanceable route area */}
-          <div className="p-4 sm:p-5 space-y-4">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p className="font-meta text-[1.75rem] sm:text-[2.1rem] font-medium leading-none tracking-tight text-[var(--color-ink)]">
-                  {originCode}
+          <div className="min-w-0 space-y-4 p-4 sm:p-5">
+            <div className="flex items-center justify-between gap-2 sm:gap-3">
+              <div className="min-w-0 max-w-[38%]">
+                <p
+                  className={`font-meta font-medium leading-tight tracking-tight text-[var(--color-ink)] break-words ${
+                    originEndpoint.isCode
+                      ? 'text-[1.6rem] sm:text-[2.1rem] leading-none'
+                      : 'text-[1.05rem] sm:text-[1.3rem]'
+                  }`}
+                >
+                  {originEndpoint.primary}
                 </p>
-                <p className="mt-1 text-[0.75rem] text-[var(--color-ink-secondary)]">
-                  {transport.originHub}
-                </p>
+                {originEndpoint.secondary && (
+                  <p className="mt-1 break-words text-[0.75rem] text-[var(--color-ink-secondary)]">
+                    {originEndpoint.secondary}
+                  </p>
+                )}
               </div>
 
-              <div className="flex flex-1 flex-col items-center px-2">
-                <span className="font-meta text-[0.7rem] text-[var(--color-ink-secondary)] mb-1">
+              <div className="flex min-w-0 flex-1 flex-col items-center px-1 sm:px-2">
+                <span className="font-meta mb-1 text-center text-[0.7rem] text-[var(--color-ink-secondary)]">
                   {transport.duration}
                 </span>
                 <div className="relative flex w-full items-center">
@@ -292,38 +335,46 @@ export function TransitTicket({
                   />
                   <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" />
                 </div>
-                <span className="mt-1 font-meta text-[0.6875rem] text-[var(--color-muted)]">
+                <span className="mt-1 text-center font-meta text-[0.6875rem] text-[var(--color-muted)]">
                   {transport.departure} to {transport.arrival}
                 </span>
               </div>
 
-              <div className="text-right">
-                <p className="font-meta text-[1.75rem] sm:text-[2.1rem] font-medium leading-none tracking-tight text-[var(--color-ink)]">
-                  {destCode}
+              <div className="min-w-0 max-w-[38%] text-right">
+                <p
+                  className={`font-meta font-medium leading-tight tracking-tight text-[var(--color-ink)] break-words ${
+                    destEndpoint.isCode
+                      ? 'text-[1.6rem] sm:text-[2.1rem] leading-none'
+                      : 'text-[1.05rem] sm:text-[1.3rem]'
+                  }`}
+                >
+                  {destEndpoint.primary}
                 </p>
-                <p className="mt-1 text-[0.75rem] text-[var(--color-ink-secondary)]">
-                  {transport.destinationHub}
-                </p>
+                {destEndpoint.secondary && (
+                  <p className="mt-1 break-words text-[0.75rem] text-[var(--color-ink-secondary)]">
+                    {destEndpoint.secondary}
+                  </p>
+                )}
               </div>
             </div>
 
             {/* Structured Flighty/Wallet label-above-value grid */}
-            <div className="grid grid-cols-3 gap-3 border-t border-[var(--color-border)] pt-3">
-              <div>
+            <div className="grid grid-cols-3 gap-2 sm:gap-3 border-t border-[var(--color-border)] pt-3">
+              <div className="min-w-0">
                 <p className="text-[0.6875rem] text-[var(--color-muted)]">{theme.refLabel}</p>
-                <p className="mt-0.5 font-meta text-[0.8125rem] font-medium text-[var(--color-ink)]">
+                <p className="mt-0.5 break-words font-meta text-[0.8125rem] font-medium text-[var(--color-ink)]">
                   {theme.refVal}
                 </p>
               </div>
-              <div>
+              <div className="min-w-0">
                 <p className="text-[0.6875rem] text-[var(--color-muted)]">{theme.slotLabel}</p>
-                <p className="mt-0.5 font-meta text-[0.8125rem] font-medium text-[var(--color-ink)]">
+                <p className="mt-0.5 break-words font-meta text-[0.8125rem] font-medium text-[var(--color-ink)]">
                   {theme.slotVal}
                 </p>
               </div>
-              <div>
+              <div className="min-w-0">
                 <p className="text-[0.6875rem] text-[var(--color-muted)]">{theme.seatLabel}</p>
-                <p className="mt-0.5 font-meta text-[0.8125rem] font-medium text-[var(--color-ink)]">
+                <p className="mt-0.5 break-words font-meta text-[0.8125rem] font-medium text-[var(--color-ink)]">
                   {theme.seatVal}
                 </p>
               </div>

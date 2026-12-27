@@ -119,7 +119,7 @@ export function PriceSourceBadge({
   return (
     <span
       title={titleParts.length > 0 ? titleParts.join(' — ') : meta.label}
-      className={`inline-flex items-center gap-1 rounded-[var(--radius-full)] border font-meta whitespace-nowrap ${
+      className={`inline-flex max-w-full flex-wrap items-center gap-1 rounded-[var(--radius-full)] border font-meta ${
         compact ? 'px-2 py-0.5 text-[0.65rem]' : 'px-2.5 py-0.5 text-[0.6875rem]'
       } font-medium ${
         inverted
@@ -181,31 +181,50 @@ export function buildStaySearchUrl(params: {
   return `https://www.booking.com/searchresults.html?${query.toString()}`;
 }
 
+export const DEFAULT_IMAGE_TIMEOUT_MS = 6000;
+
 interface SafeImageProps extends Omit<ImgHTMLAttributes<HTMLImageElement>, 'src'> {
   src?: string | null;
   fallbackSrc?: string;
+  timeoutMs?: number;
 }
 
 export function SafeImage({
   src,
   fallbackSrc = DEFAULT_DESTINATION_IMAGE,
+  timeoutMs = DEFAULT_IMAGE_TIMEOUT_MS,
   alt,
   className = '',
   onLoad,
   onError,
   ...rest
 }: SafeImageProps) {
-  const [resolved, setResolved] = useState(src || fallbackSrc);
+  const targetSrc = src?.trim() || fallbackSrc;
+  const [resolved, setResolved] = useState(targetSrc);
   const [loaded, setLoaded] = useState(false);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
-    const next = src || fallbackSrc;
-    setResolved(next);
+    setResolved(targetSrc);
+  }, [targetSrc]);
+
+  useEffect(() => {
     // Avoid shimmer flash for images already decoded in the browser cache.
     const el = imgRef.current;
-    setLoaded(Boolean(el && el.complete && el.naturalWidth > 0 && el.getAttribute('src') === next));
-  }, [src, fallbackSrc]);
+    setLoaded(Boolean(el && el.complete && el.naturalWidth > 0 && el.getAttribute('src') === resolved));
+  }, [resolved]);
+
+  useEffect(() => {
+    if (loaded) return;
+    const timer = window.setTimeout(() => {
+      if (resolved !== fallbackSrc) {
+        setResolved(fallbackSrc);
+      } else {
+        setLoaded(true);
+      }
+    }, timeoutMs);
+    return () => window.clearTimeout(timer);
+  }, [loaded, resolved, fallbackSrc, timeoutMs]);
 
   return (
     <span className="relative block h-full w-full overflow-hidden">
