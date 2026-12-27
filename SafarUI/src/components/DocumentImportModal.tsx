@@ -19,6 +19,7 @@ import {
   type ExtractedBooking,
 } from '../services/sarvamProducts';
 import { formatINR } from '../services/budget';
+import { DocumentImportSkeleton } from './Skeleton';
 
 interface DocumentImportModalProps {
   open: boolean;
@@ -282,6 +283,8 @@ export function DocumentImportModal({
                   {error}
                 </p>
               )}
+
+              {submitting && !result && <DocumentImportSkeleton />}
 
               {result && (
                 <div className="space-y-3 border-t border-[var(--color-border)] pt-4">

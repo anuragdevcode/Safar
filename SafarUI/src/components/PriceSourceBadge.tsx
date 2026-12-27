@@ -1,4 +1,4 @@
-import { useEffect, useState, type ImgHTMLAttributes } from 'react';
+import { useEffect, useRef, useState, type ImgHTMLAttributes } from 'react';
 import type { DataConfidence, Provenance, ProvenanceStatus } from '../types/trip';
 
 export const DEFAULT_DESTINATION_IMAGE = '/images/destination-default.svg';
@@ -190,26 +190,47 @@ export function SafeImage({
   src,
   fallbackSrc = DEFAULT_DESTINATION_IMAGE,
   alt,
+  className = '',
+  onLoad,
   onError,
   ...rest
 }: SafeImageProps) {
   const [resolved, setResolved] = useState(src || fallbackSrc);
+  const [loaded, setLoaded] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
-    setResolved(src || fallbackSrc);
+    const next = src || fallbackSrc;
+    setResolved(next);
+    // Avoid shimmer flash for images already decoded in the browser cache.
+    const el = imgRef.current;
+    setLoaded(Boolean(el && el.complete && el.naturalWidth > 0 && el.getAttribute('src') === next));
   }, [src, fallbackSrc]);
 
   return (
-    <img
-      {...rest}
-      src={resolved}
-      alt={alt}
-      onError={(e) => {
-        if (resolved !== fallbackSrc) {
-          setResolved(fallbackSrc);
-        }
-        onError?.(e);
-      }}
-    />
+    <span className="relative block h-full w-full overflow-hidden">
+      {!loaded && (
+        <span aria-hidden="true" className="safar-skeleton absolute inset-0" />
+      )}
+      <img
+        {...rest}
+        ref={imgRef}
+        src={resolved}
+        alt={alt}
+        className={`${className} safar-img-fade ${loaded ? 'opacity-100 scale-100' : 'opacity-0 scale-[1.015]'}`}
+        onLoad={(e) => {
+          setLoaded(true);
+          onLoad?.(e);
+        }}
+        onError={(e) => {
+          if (resolved !== fallbackSrc) {
+            setResolved(fallbackSrc);
+          } else {
+            setLoaded(true);
+          }
+          onError?.(e);
+        }}
+      />
+    </span>
   );
 }

@@ -55,6 +55,16 @@ import { LiveJourneyBoard } from './components/LiveJourneyBoard';
 import { TransitTicket } from './components/TransitTicket';
 import { BookingPreviewPanel } from './components/BookingPreviewPanel';
 import { AsyncStateBoundary } from './components/AsyncStateBoundary';
+import {
+  ExperienceCardsSkeleton,
+  ItineraryViewSkeleton,
+  JournalViewSkeleton,
+  MapSkeleton,
+  PhotoMatchBannerSkeleton,
+  StaysViewSkeleton,
+  TicketsViewSkeleton,
+  TransitTicketSkeleton,
+} from './components/Skeleton';
 import { SidebarNav } from './components/SidebarNav';
 import { DrawerSheet } from './components/DrawerSheet';
 import { SarvamStackDrawer, SarvamStackPill } from './components/SarvamStackDrawer';
@@ -77,15 +87,6 @@ const TicketsView = lazy(() =>
 const StaysView = lazy(() =>
   import('./components/StaysView').then((m) => ({ default: m.StaysView })),
 );
-
-function ViewChunkFallback({ label = 'Loading view…' }: { label?: string }) {
-  return (
-    <div className="flex min-h-[220px] items-center justify-center rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-paper-raised)]/80 px-6 py-10 text-[0.8125rem] text-[var(--color-ink-secondary)]">
-      <Loader2 className="mr-2 h-4 w-4 animate-spin text-[var(--color-accent-text)]" aria-hidden="true" />
-      <span>{label}</span>
-    </div>
-  );
-}
 
 const IS_DEV = Boolean(
   (import.meta as ImportMeta & { env?: { DEV?: boolean } }).env?.DEV
@@ -1013,7 +1014,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                           </p>
                         )}
                         {trip.view === 'tickets' ? (
-                          <Suspense fallback={<ViewChunkFallback label="Loading tickets…" />}>
+                          <Suspense fallback={<TicketsViewSkeleton />}>
                             <TicketsView
                               trip={trip}
                               destination={destination}
@@ -1025,6 +1026,8 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                               bookingRef={booking.bookingRef}
                               bookingError={booking.error}
                               pendingConfirmation={ui.pendingConfirmation}
+                              loading={research.transportStatus === 'loading'}
+                              refreshing={agent.isResearching && research.transportStatus === 'partial'}
                               onSelectMode={(mode) => {
                                 void runUiAction('showTransportOptions', { selectedMode: mode }, 'user');
                                 void emitUserIntent('user.transport.select', { mode });
@@ -1038,7 +1041,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                             />
                           </Suspense>
                         ) : trip.view === 'stays' ? (
-                          <Suspense fallback={<ViewChunkFallback label="Loading stays…" />}>
+                          <Suspense fallback={<StaysViewSkeleton />}>
                             <StaysView
                               trip={trip}
                               destination={destination}
@@ -1048,6 +1051,8 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                               activeTargetId={mapState.highlightedTargetId ?? mapState.activeTargetId}
                               bookingStatus={booking.status}
                               bookingRef={booking.bookingRef}
+                              loading={research.hotelsStatus === 'loading'}
+                              refreshing={agent.isResearching && research.hotelsStatus === 'partial'}
                               onSelectStay={(style) => {
                                 void runUiAction('showHotels', { selectedStyle: style }, 'user');
                                 void emitUserIntent('user.stay.select', { style });
@@ -1068,7 +1073,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                           transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
                           className="space-y-6"
                         >
-                          <Suspense fallback={<ViewChunkFallback label="Loading travel journal…" />}>
+                          <Suspense fallback={<JournalViewSkeleton />}>
                             <JournalDocument
                               trip={trip}
                               destination={destination}
@@ -1197,7 +1202,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
 
                         {trip.view === 'itinerary' && destination && activeTransport && activeStay ? (
                           <div className="space-y-4">
-                            <Suspense fallback={<ViewChunkFallback label="Loading itinerary…" />}>
+                            <Suspense fallback={<ItineraryViewSkeleton />}>
                               <ItineraryPanel
                                 trip={trip}
                                 destination={{
@@ -1270,6 +1275,8 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                               </div>
                             )}
 
+                            {analyzingPhoto && <PhotoMatchBannerSkeleton />}
+
                             <LiveJourneyBoard
                               trip={trip}
                               destination={destination}
@@ -1307,6 +1314,8 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                                   error={research.transportError}
                                   emptyMessage="No transport routes loaded yet."
                                   loadingLabel="Fetching transport passes..."
+                                  skeleton={<TransitTicketSkeleton />}
+                                  delayMs={140}
                                   onRetry={() => void emitUserIntent('user.retry')}
                                 >
                                   <TransitTicket
@@ -1333,6 +1342,8 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                               error={research.experiencesError}
                               emptyMessage="No recommended experiences yet."
                               loadingLabel="Discovering local experiences..."
+                              skeleton={<ExperienceCardsSkeleton />}
+                              delayMs={140}
                               onRetry={() => void emitUserIntent('user.retry')}
                             >
                               <ExperienceCards
@@ -1415,7 +1426,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                             : 'min-h-0 flex-1 p-4 lg:p-5 lg:pl-0'
                         }
                       >
-                        <Suspense fallback={<ViewChunkFallback label="Loading map…" />}>
+                        <Suspense fallback={<MapSkeleton />}>
                           <SafarMap
                             destination={destination}
                             candidateDestinations={trip.view === 'map' ? destinationList : candidateDestinations}

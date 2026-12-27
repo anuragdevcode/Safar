@@ -16,6 +16,7 @@ import {
   type CoworkBriefResult,
 } from '../services/sarvamProducts';
 import { BriefMarkdown } from './BriefMarkdown';
+import { CoworkBriefSkeleton } from './Skeleton';
 
 interface CoworkBriefPanelProps {
   sessionId: string;
@@ -100,7 +101,7 @@ export function CoworkBriefPanel({
           </h3>
         </div>
 
-        {result && (
+        {result && !loading && (
           <div className="flex flex-wrap items-center gap-1.5">
             <span
               className={`inline-flex items-center gap-1 rounded-[var(--radius-full)] border px-2.5 py-0.5 font-meta text-[0.68rem] font-medium ${
@@ -154,7 +155,9 @@ export function CoworkBriefPanel({
         </p>
       )}
 
-      {result && (
+      {loading && <CoworkBriefSkeleton />}
+
+      {result && !loading && (
         <div className="space-y-4">
           {/* Tool-Call Trace */}
           {Array.isArray(result.tool_calls) && result.tool_calls.length > 0 && (

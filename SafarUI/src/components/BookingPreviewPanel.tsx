@@ -5,6 +5,7 @@ import type { BookingStatus } from '../store/useSafarStore';
 import { formatINR } from '../services/budget';
 import { AsyncStateBoundary } from './AsyncStateBoundary';
 import { PriceSourceBadge } from './PriceSourceBadge';
+import { BookingPreviewSkeleton } from './Skeleton';
 
 interface BookingPreviewPanelProps {
   status: BookingStatus;
@@ -88,6 +89,7 @@ export function BookingPreviewPanel({
           status={asyncStatus}
           error={error}
           loadingLabel="Preparing itemized booking preview..."
+          skeleton={<BookingPreviewSkeleton />}
           onRetry={onRetry}
         >
           {preview && (

@@ -43,10 +43,15 @@ export function DestinationCover({
 }: DestinationCoverProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [resolvedCover, setResolvedCover] = useState(coverImage || DEFAULT_DESTINATION_IMAGE);
+  const [coverLoaded, setCoverLoaded] = useState(false);
 
   useEffect(() => {
-    setResolvedCover(coverImage || DEFAULT_DESTINATION_IMAGE);
-  }, [coverImage]);
+    const next = coverImage || DEFAULT_DESTINATION_IMAGE;
+    if (next !== resolvedCover) {
+      setCoverLoaded(false);
+      setResolvedCover(next);
+    }
+  }, [coverImage, resolvedCover]);
 
   const isDefaultAi = coverImage === destination.heroImage;
   const gallery =
@@ -68,18 +73,24 @@ export function DestinationCover({
           compact ? 'min-h-[180px] sm:aspect-[16/5.8]' : 'min-h-[260px] sm:aspect-[16/7.4]'
         }`}
       >
+        {!coverLoaded && (
+          <div aria-hidden="true" className="safar-skeleton absolute inset-0" />
+        )}
         <AnimatePresence mode="wait">
           <motion.img
             key={resolvedCover}
             src={resolvedCover}
             alt={`${destination.name}, ${destination.region}`}
+            onLoad={() => setCoverLoaded(true)}
             onError={() => {
               if (resolvedCover !== DEFAULT_DESTINATION_IMAGE) {
                 setResolvedCover(DEFAULT_DESTINATION_IMAGE);
+              } else {
+                setCoverLoaded(true);
               }
             }}
-            initial={{ opacity: 0.45, scale: 1.03 }}
-            animate={{ opacity: 1, scale: 1 }}
+            initial={{ opacity: coverLoaded ? 0.45 : 0, scale: 1.03 }}
+            animate={{ opacity: coverLoaded ? 1 : 0, scale: coverLoaded ? 1 : 1.02 }}
             exit={{ opacity: 0.45 }}
             transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
             className="absolute inset-0 h-full w-full object-cover"

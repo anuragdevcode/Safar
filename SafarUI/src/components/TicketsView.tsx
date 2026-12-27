@@ -16,6 +16,7 @@ import {
   buildBookingDeepLinks,
   resolveProvenanceStatus,
 } from './PriceSourceBadge';
+import { TicketsViewSkeleton, ThinkingDots } from './Skeleton';
 
 interface TicketsViewProps {
   trip: TripState;
@@ -35,6 +36,8 @@ interface TicketsViewProps {
   onDismissBooking: () => void;
   onGoExplore: () => void;
   onOpenDocumentImport?: () => void;
+  loading?: boolean;
+  refreshing?: boolean;
 }
 
 /**
@@ -60,8 +63,14 @@ export function TicketsView({
   onDismissBooking,
   onGoExplore,
   onOpenDocumentImport,
+  loading = false,
+  refreshing = false,
 }: TicketsViewProps) {
   const isConfirmed = bookingStatus === 'confirmed';
+
+  if (loading) {
+    return <TicketsViewSkeleton label="Fetching transport passes…" />;
+  }
 
   if (!destination || !activeTransport) {
     return (
@@ -152,6 +161,17 @@ export function TicketsView({
           </span>
         </div>
       </div>
+
+      {refreshing && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="safar-skeleton-sun inline-flex items-center gap-2 rounded-[var(--radius-full)] border border-[var(--color-accent)]/45 px-3 py-1 text-[0.75rem] font-medium text-[var(--color-ink)]"
+        >
+          <ThinkingDots />
+          <span>Refreshing live fares — keeping current options visible…</span>
+        </div>
+      )}
 
       {hasSandbox && (
         <div

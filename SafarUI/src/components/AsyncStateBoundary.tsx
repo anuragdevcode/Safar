@@ -1,35 +1,59 @@
 import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react';
 import type { AsyncStatus } from '../store/useSafarStore';
+import { SkeletonText, useDelayedLoading } from './Skeleton';
 
 interface AsyncStateBoundaryProps {
   status: AsyncStatus;
   error?: string | null;
   emptyMessage?: string;
   loadingLabel?: string;
+  skeleton?: React.ReactNode;
+  delayMs?: number;
   onRetry?: () => void;
   children: React.ReactNode;
 }
 
 /**
  * Reusable dynamic state wrapper ensuring every data-driven widget supports
- * loading, partial, empty, error, retry, and success states consistently.
+ * shape-matched skeletons, non-destructive partial refreshes, empty, error,
+ * retry, and accessible aria-busy/aria-live semantics.
  */
 export function AsyncStateBoundary({
   status,
   error,
   emptyMessage = 'No options available yet.',
   loadingLabel = 'Loading options...',
+  skeleton,
+  delayMs = 0,
   onRetry,
   children,
 }: AsyncStateBoundaryProps) {
+  const showSkeleton = useDelayedLoading(status === 'loading', delayMs);
+
   if (status === 'loading') {
+    if (!showSkeleton) {
+      return (
+        <div role="status" aria-busy="true" aria-live="polite" className="min-h-[48px]">
+          <span className="sr-only">{loadingLabel}</span>
+        </div>
+      );
+    }
+    if (skeleton) {
+      return (
+        <div aria-busy="true" aria-live="polite">
+          {skeleton}
+        </div>
+      );
+    }
     return (
       <div
         role="status"
-        className="flex items-center gap-2.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4 text-[0.8125rem] text-[var(--color-ink-secondary)]"
+        aria-busy="true"
+        aria-live="polite"
+        className="space-y-2.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-paper-raised)] p-4"
       >
-        <Loader2 className="h-4 w-4 animate-spin text-[var(--color-ink)]" aria-hidden="true" />
-        <span>{loadingLabel}</span>
+        <span className="sr-only">{loadingLabel}</span>
+        <SkeletonText lines={2} lineHeightClass="h-3" />
       </div>
     );
   }
@@ -76,10 +100,14 @@ export function AsyncStateBoundary({
   }
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-2" aria-busy={status === 'partial'}>
       {status === 'partial' && (
-        <div className="inline-flex items-center gap-1.5 rounded-[var(--radius-full)] bg-[var(--color-accent-soft)] px-2.5 py-0.5 text-[0.72rem] font-medium text-[var(--color-ink)]">
-          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+        <div
+          role="status"
+          aria-live="polite"
+          className="safar-skeleton-sun inline-flex items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-accent)]/40 px-2.5 py-0.5 text-[0.72rem] font-medium text-[var(--color-ink)]"
+        >
+          <Loader2 className="h-3 w-3 animate-spin text-[var(--color-accent-text)]" aria-hidden="true" />
           Updating live results…
         </div>
       )}

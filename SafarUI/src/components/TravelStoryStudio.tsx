@@ -28,6 +28,7 @@ import {
   type DubStatusResult,
   type StudioVoice,
 } from '../services/sarvamProducts';
+import { SkeletonBlock } from './Skeleton';
 
 interface TravelStoryStudioProps {
   sessionId?: string;
@@ -428,7 +429,12 @@ export function TravelStoryStudio({
           {/* Saved voices list & narrate */}
           <div className="space-y-2 border-t border-[var(--color-border)] pt-3">
             {loadingVoices ? (
-              <p className="text-[0.78rem] text-[var(--color-muted)]">Loading saved voices…</p>
+              <div role="status" aria-busy="true" aria-live="polite" className="flex flex-wrap items-center gap-2">
+                <span className="sr-only">Loading saved voices…</span>
+                <SkeletonBlock className="h-7 w-28 rounded-[var(--radius-full)]" variant="sun" />
+                <SkeletonBlock className="h-7 w-24 rounded-[var(--radius-full)]" />
+                <SkeletonBlock className="h-7 w-32 rounded-[var(--radius-full)]" />
+              </div>
             ) : voices.length === 0 ? (
               <p className="text-[0.78rem] text-[var(--color-muted)]">
                 No personal voices saved yet. Record a sample and consent phrase above to narrate this journal in your own voice.

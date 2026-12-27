@@ -15,6 +15,7 @@ import {
   buildStaySearchUrl,
   resolveProvenanceStatus,
 } from './PriceSourceBadge';
+import { StaysViewSkeleton, ThinkingDots } from './Skeleton';
 
 interface StaysViewProps {
   trip: TripState;
@@ -30,6 +31,8 @@ interface StaysViewProps {
   onRequestBookingPreview: () => void;
   onGoExplore: () => void;
   onOpenDocumentImport?: () => void;
+  loading?: boolean;
+  refreshing?: boolean;
 }
 
 /**
@@ -51,6 +54,8 @@ export function StaysView({
   onRequestBookingPreview,
   onGoExplore,
   onOpenDocumentImport,
+  loading = false,
+  refreshing = false,
 }: StaysViewProps) {
   const isConfirmed = bookingStatus === 'confirmed';
   const cardRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -60,6 +65,10 @@ export function StaysView({
       cardRefs.current[activeTargetId]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
   }, [activeTargetId]);
+
+  if (loading) {
+    return <StaysViewSkeleton label="Fetching stay options…" />;
+  }
 
   if (!destination || stayOptions.length === 0) {
     return (
@@ -134,6 +143,17 @@ export function StaysView({
           </span>
         </div>
       </div>
+
+      {refreshing && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="safar-skeleton-sun inline-flex items-center gap-2 rounded-[var(--radius-full)] border border-[var(--color-accent)]/45 px-3 py-1 text-[0.75rem] font-medium text-[var(--color-ink)]"
+        >
+          <ThinkingDots />
+          <span>Refreshing stay rates — keeping current shortlist visible…</span>
+        </div>
+      )}
 
       {/* Overnight transit savings callout */}
       {savesNight && activeTransport && (

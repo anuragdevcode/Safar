@@ -1,7 +1,8 @@
 import { motion } from 'motion/react';
-import { Check, Loader2, Square, Circle } from 'lucide-react';
+import { AlertCircle, Check, Loader2, Square, Circle } from 'lucide-react';
 import type { CapabilityPricingSummary, ResearchStep } from '../types/trip';
 import { formatFreshness } from './PriceSourceBadge';
+import { ResearchStepShimmer } from './Skeleton';
 
 interface ResearchStripProps {
   steps: ResearchStep[];
@@ -41,6 +42,8 @@ export function ResearchStrip({
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.28 }}
       className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]/75 p-4"
+      aria-busy={isResearching}
+      aria-live="polite"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div className="flex items-center gap-2">
@@ -77,24 +80,36 @@ export function ResearchStrip({
         {steps.map((step) => (
           <div
             key={step.id}
-            className="flex items-start gap-2.5 rounded-[var(--radius-sm)] bg-[var(--color-canvas)]/90 px-3 py-2"
+            className={`flex items-start gap-2.5 rounded-[var(--radius-sm)] px-3 py-2 transition-colors ${
+              step.status === 'active'
+                ? 'border border-[var(--color-accent)]/40 bg-[var(--color-paper-raised)]'
+                : step.status === 'interrupted'
+                  ? 'border border-[var(--color-warning)]/30 bg-[var(--color-warning-soft)]/55'
+                  : 'bg-[var(--color-canvas)]/90'
+            }`}
           >
             <span className="mt-0.5 shrink-0">
               {step.status === 'done' ? (
                 <Check className="h-3.5 w-3.5 text-[var(--color-forest-text)]" aria-hidden="true" />
               ) : step.status === 'active' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-accent)]" aria-hidden="true" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-accent-text)]" aria-hidden="true" />
+              ) : step.status === 'interrupted' ? (
+                <AlertCircle className="h-3.5 w-3.5 text-[var(--color-warning)]" aria-hidden="true" />
               ) : (
                 <Circle className="h-3 w-3 text-[var(--color-muted)]" aria-hidden="true" />
               )}
             </span>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <p className="text-[0.8125rem] font-medium text-[var(--color-ink)] leading-tight">
                 {step.label}
               </p>
-              <p className="text-[0.75rem] text-[var(--color-ink-secondary)] leading-snug mt-0.5">
-                {step.detail}
-              </p>
+              {step.status === 'active' ? (
+                <ResearchStepShimmer />
+              ) : (
+                <p className="text-[0.75rem] text-[var(--color-ink-secondary)] leading-snug mt-0.5">
+                  {step.detail}
+                </p>
+              )}
               {(step.source || step.retrievedAt) && (
                 <p className="font-meta mt-0.5 text-[0.65rem] text-[var(--color-muted)]">
                   {[step.source, formatFreshness(step.retrievedAt)].filter(Boolean).join(' · ')}

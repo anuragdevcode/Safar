@@ -17,6 +17,7 @@ import { getStrings } from '../constants/i18n';
 import { VoiceControls, type Controls } from './VoiceControls';
 import { VoiceCompanion } from './VoiceCompanion';
 import { DictateButton } from './DictateButton';
+import { ThinkingDots } from './Skeleton';
 import type { CompanionState } from '../types/trip';
 
 interface CompanionDockProps {
@@ -180,6 +181,8 @@ export function CompanionDock({
           {activeLiveBanner && (!voice || liveTranscript) && (
             <motion.div
               key={activeLiveBanner.slice(0, 28)}
+              role="status"
+              aria-live="polite"
               initial={{ opacity: 0, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 2 }}
@@ -187,13 +190,16 @@ export function CompanionDock({
               className="mb-2 flex items-center justify-between gap-2 rounded-[var(--radius-full)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3.5 py-1.5 text-[0.78rem]"
             >
               <span
-                className={`truncate ${
+                className={`inline-flex min-w-0 items-center gap-2 ${
                   liveTranscript
                     ? 'font-medium text-[var(--color-ink)]'
                     : 'text-[var(--color-ink-secondary)]'
                 }`}
               >
-                {activeLiveBanner}
+                {!liveTranscript && (isResearching || companionState === 'understanding') && (
+                  <ThinkingDots className="shrink-0" />
+                )}
+                <span className="truncate">{activeLiveBanner}</span>
               </span>
               {isResearching && (
                 <button

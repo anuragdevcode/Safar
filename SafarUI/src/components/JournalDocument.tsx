@@ -25,6 +25,7 @@ import type {
 } from '../types/trip';
 import { SUPPORTED_LANGUAGES, type LanguageCode } from '../constants/languages';
 import { formatINR } from '../services/budget';
+import { SkeletonBlock } from './Skeleton';
 import { downloadCalendarIcs, formatShareSummary } from '../services/export';
 import {
   fetchJournalRecapAudio,
@@ -576,8 +577,14 @@ export function JournalDocument({
               )}
 
               {translating && (
-                <span className="text-[0.75rem] text-[var(--color-ink-secondary)]">
-                  Translating into {selectedLangOption.name}…
+                <span
+                  role="status"
+                  aria-busy="true"
+                  aria-live="polite"
+                  className="inline-flex items-center gap-2 text-[0.75rem] text-[var(--color-ink-secondary)]"
+                >
+                  <SkeletonBlock variant="sun" className="h-3 w-20 rounded-[var(--radius-full)]" />
+                  <span>Translating into {selectedLangOption.name}…</span>
                 </span>
               )}
 
