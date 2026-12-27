@@ -1,5 +1,6 @@
 """Activity / POI providers: Wikipedia Geosearch -> OSM Overpass (nwr + mirror) -> starter highlights."""
 
+import re
 from urllib.parse import quote, quote_plus
 
 from .base import ServiceProvider, fetch_json, make_provenance, safe_booking_url
@@ -42,26 +43,105 @@ NOISY_POI_WORDS = (
     "refinery",
     "municipality",
     "municipal",
-    "district",
     "taluk",
     "tehsil",
     "electoral",
     "assembly",
     "police station",
+    "fire station",
+    "power station",
     "hospital",
     "medical college",
     "high school",
-    "university",
-    "industrial",
+    "elementary school",
+    "middle school",
+    "primary school",
+    "secondary school",
+    "industrial estate",
     "subdivision",
     "census town",
     "railway division",
 )
 
+# Title-level exclusions using word boundaries so e.g. "Haridwar" or "Nijō Castle" never false-match.
+_NOISY_TITLE_RE = re.compile(
+    r"\b("
+    r"battle|battles|siege|rebellion|uprising|insurrection|war|civil war|massacre|"
+    r"riot|riots|skirmish|ambush|assassination|execution|coup|mutiny|raid|campaign|"
+    r"invasion|incident|conspiracy|bombing|attack|terrorist|disaster|earthquake|"
+    r"flood|tsunami|famine|epidemic|pandemic|derailment|plane crash|train wreck|"
+    r"genocide|atrocity|pogrom|slaughter|affair|purge|revolt|conflict|"
+    r"station|eki|junction|terminus|bus stop|bus stand|depot|interchange|yard|airport|"
+    r"school|college|academy|university|institute|kindergarten|preschool|"
+    r"clinic|hospital|medical center|medical centre|nursing home|sanatorium|dispensary|"
+    r"company|corporation|corp|inc\.?|ltd\.?|holdings|prefectural office|city hall|"
+    r"municipal office|ward office|ward|prefecture|district|borough|parish|county|municipality"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Definitional extract patterns (won't drop a real castle/memorial whose history mentions a past war).
+_NOISY_EXTRACT_RE = re.compile(
+    r"\b("
+    r"(?:was|is)\s+(?:a|an|the)\s+(?:[\w\s,-]{0,40}\s+)?"
+    r"(?:battle|siege|rebellion|uprising|insurrection|war|civil war|armed conflict|military conflict|"
+    r"massacre|riot|skirmish|ambush|assassination|coup|mutiny|raid|incident|conspiracy|"
+    r"bombing|attack|terrorist attack|disaster|earthquake|flood|fire|tsunami|famine|derailment|"
+    r"railway station|rail station|train station|metro station|subway station|underground station|"
+    r"tram stop|bus station|bus terminal|rapid transit station|transit station|interchange station|"
+    r"school|high school|middle school|elementary school|primary school|secondary school|"
+    r"private school|public school|university|college|hospital|clinic|medical center|medical centre|"
+    r"company|corporation|conglomerate|subsidiary|multinational|business enterprise|bank|"
+    r"ward|special ward|administrative division|city district|electoral constituency|municipality|borough)|"
+    r"headquartered\s+in|"
+    r"is\s+a\s+[\w\s-]{0,30}company\b|"
+    r"is\s+a\s+[\w\s-]{0,30}station\s+on\s+the\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_LANDMARK_TITLE_RE = re.compile(
+    r"\b(temple|shrine|taisha|dera|ji|castle|palace|museum|gallery|garden|park|market|"
+    r"tower|waterfall|falls|lake|bridge|beach|peak|viewpoint|fort|monument|gate|ghat|"
+    r"sanctuary|pavilion|pagoda|cathedral|basilica|mosque|stupa|grove|forest|trail)\b",
+    re.IGNORECASE,
+)
+
 
 def _is_travel_poi(title: str, extract: str) -> bool:
-    blob = f"{title} {extract}".lower()
-    return not any(word in blob for word in NOISY_POI_WORDS)
+    title_clean = title.strip()
+    extract_clean = extract.strip()
+    title_low = title_clean.lower()
+    blob = f"{title_clean} {extract_clean}".lower()
+    if any(word in blob for word in NOISY_POI_WORDS):
+        return False
+    # Allow explicit "hill station" references, while rejecting railway/metro/bus/police stations.
+    if _NOISY_TITLE_RE.search(title_clean):
+        if "hill station" in title_low and not re.search(
+            r"\b(railway|rail|train|metro|subway|bus|police|fire)\s+station\b", title_low
+        ):
+            return True
+        return False
+    if extract_clean and _NOISY_EXTRACT_RE.search(extract_clean):
+        return False
+    return True
+
+
+def _clean_extract(text: str, fallback: str, max_len: int = 300) -> str:
+    """Normalize Wikipedia extract text and trim cleanly on sentence/word boundaries."""
+    clean = " ".join((text or "").split())
+    # Drop trailing dangling ellipsis or broken fragment left by MediaWiki's exsentences cutoff.
+    clean = re.sub(r"\s*(?:\.{3,}|…)\s*$", "", clean).strip()
+    if not clean:
+        return fallback
+    if len(clean) <= max_len:
+        return clean if clean[-1] in ".!?" else f"{clean}."
+    window = clean[:max_len]
+    last_sent = max(window.rfind(". "), window.rfind("! "), window.rfind("? "))
+    if last_sent >= max(80, max_len // 3):
+        return window[: last_sent + 1].strip()
+    clipped = window.rsplit(" ", 1)[0].rstrip(" ,;:-–—(")
+    return f"{clipped}…" if clipped else f"{window.rstrip()}…"
 
 
 class WikipediaActivitiesProvider(ServiceProvider):
@@ -93,7 +173,7 @@ class WikipediaActivitiesProvider(ServiceProvider):
                 "generator": "geosearch",
                 "ggscoord": f"{lat}|{lng}",
                 "ggsradius": 10000,
-                "ggslimit": 24,
+                "ggslimit": 40,
                 "prop": "pageimages|extracts|coordinates",
                 "piprop": "thumbnail",
                 "pithumbsize": 640,
@@ -127,12 +207,14 @@ class WikipediaActivitiesProvider(ServiceProvider):
             dist_km = haversine_km(lat, lng, plat, plng)
             thumb = safe_image_url((page.get("thumbnail") or {}).get("source"))
             score = (
+                bool(_LANDMARK_TITLE_RE.search(title)),
                 bool(thumb),
                 len(extract) >= 60,
                 -round(dist_km, 1),
             )
             category, effort, slot = _classify(f"{title} {extract}")
             wiki_url = f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
+            summary = _clean_extract(extract, f"Notable landmark near {name}.", max_len=300)
             scored.append(
                 (
                     score,
@@ -141,7 +223,7 @@ class WikipediaActivitiesProvider(ServiceProvider):
                         "destinationId": destination_id,
                         "title": title[:120],
                         "category": category,
-                        "summary": (extract or f"Notable landmark near {name}.")[:360],
+                        "summary": summary,
                         "rationale": f"Discovered via Wikipedia Geosearch (~{dist_km:.1f} km from {name}).",
                         "duration": "2h" if category != "food" else "1h 30m",
                         "costPerPerson": 0,

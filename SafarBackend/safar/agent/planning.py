@@ -36,6 +36,23 @@ def _safe_hhmm(value: object, fallback: str = "09:00") -> str:
     return fallback
 
 
+def format_inr(amount: int | float) -> str:
+    """Format an INR amount with Indian en-IN lakh/crore grouping (e.g. ₹2,95,214)."""
+    rounded = int(round(float(amount)))
+    sign = "-" if rounded < 0 else ""
+    digits = str(abs(rounded))
+    if len(digits) <= 3:
+        return f"{sign}₹{digits}"
+    head, tail = digits[:-3], digits[-3:]
+    groups: list[str] = []
+    while len(head) > 2:
+        groups.append(head[-2:])
+        head = head[:-2]
+    if head:
+        groups.append(head)
+    return f"{sign}₹{','.join(reversed(groups))},{tail}"
+
+
 def item_provenance(item: dict | None, *, default_source: str = "Safar estimate") -> dict:
     """Return normalized provenance dict for any transport/stay/activity/stop option."""
     if not isinstance(item, dict):
@@ -49,9 +66,14 @@ def item_provenance(item: dict | None, *, default_source: str = "Safar estimate"
     raw = item.get("provenance")
     if isinstance(raw, dict) and raw.get("status") in _PROVENANCE_SEVERITY:
         is_sandbox = bool(raw.get("isSandbox")) or raw["status"] == "sandbox"
+        cleaned = {
+            k: v
+            for k, v in raw.items()
+            if not (k in ("currencyOriginal", "priceOriginal", "fxRate", "disclaimer") and v is None)
+        }
         return {
-            **raw,
-            "status": "sandbox" if is_sandbox else raw["status"],
+            **cleaned,
+            "status": "sandbox" if is_sandbox else cleaned["status"],
             "isSandbox": is_sandbox,
         }
     if item.get("available") is False:
@@ -92,7 +114,7 @@ def worst_provenance(items: list[dict], *, default_source: str = "Safar estimate
     provs = [item_provenance(it, default_source=default_source) for it in items]
     worst = max(provs, key=lambda p: _PROVENANCE_SEVERITY.get(p["status"], 3))
     any_sandbox = any(p.get("isSandbox") for p in provs)
-    return {
+    result = {
         "status": "sandbox"
         if any_sandbox and worst["status"] in ("live", "open")
         else worst["status"],
@@ -100,8 +122,11 @@ def worst_provenance(items: list[dict], *, default_source: str = "Safar estimate
         "source": worst["source"],
         "isSandbox": any_sandbox,
         "retrievedAt": worst["retrievedAt"],
-        "disclaimer": worst.get("disclaimer"),
     }
+    disclaimer = worst.get("disclaimer")
+    if isinstance(disclaimer, str) and disclaimer.strip():
+        result["disclaimer"] = disclaimer
+    return result
 
 
 def _unavailable_transport(mode: str, origin: str, dest_name: str) -> dict:
@@ -294,8 +319,8 @@ def preview(
         return dict(
             id=kind,
             kind=kind,
-            label=label,
-            detail=detail,
+            label=str(label)[:160],
+            detail=str(detail)[:240],
             amountPerPerson=amount,
             confidence=conf,
             provenance=prov,
@@ -308,9 +333,9 @@ def preview(
     )
     return dict(
         id=uuid4().hex,
-        destinationName=dest["name"],
-        origin=t.origin,
-        datesLabel=f"{t.startDate or t.month}, {t.days} days",
+        destinationName=str(dest["name"])[:120],
+        origin=str(t.origin)[:120],
+        datesLabel=f"{t.startDate or t.month}, {t.days} days"[:120],
         travellers=t.travellers,
         items=[
             item(

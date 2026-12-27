@@ -1,9 +1,11 @@
 """Real-time pricing & honest fallback adapters for flights, hotels, trains, buses, and cabs."""
 
+import calendar
+import math
 import os
 import re
 from datetime import date, timedelta
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 from .activities import OVERPASS_ENDPOINTS
 from .base import (
@@ -56,16 +58,172 @@ _CROSS_BORDER_OVERLAND_CLUSTERS: tuple[frozenset[str], ...] = (
 )
 
 
-def _dates(start_date: str | None, days: int) -> tuple[str, str]:
-    base = date.today() + timedelta(days=21)
+_UNRELIABLE_IMAGE_HOST_RE = re.compile(
+    r"(^|\.)(lh\d+\.googleusercontent\.com|encrypted-tbn\d*\.gstatic\.com|streetviewpixels-pa\.googleapis\.com)$",
+    re.IGNORECASE,
+)
+
+_HOSTEL_KEYWORDS_RE = re.compile(
+    r"\b(hostel|dorm|dormitory|capsule|pod\s+hotel|bunk|backpacker|zostel)\b",
+    re.IGNORECASE,
+)
+_CAMP_KEYWORDS_RE = re.compile(
+    r"\b(camp|camping|campsite|camp\s+site|tent|tented|glamp|glamping|eco[\s-]?lodge|forest\s+lodge|cabin|chalet|ryokan|farmstay|homestay\s+retreat|nature\s+retreat|quiet\s+retreat|wilderness)\b",
+    re.IGNORECASE,
+)
+_HOTEL_OVERRIDE_RE = re.compile(
+    r"\b(hotel|resort|suite|suites|inn|apartment|apart-hotel|aparthotel|condotel|residence|motel|palace\s+hotel|plaza|tower|business\s+hotel|grand\s+hotel|[345][\s-]?star)\b",
+    re.IGNORECASE,
+)
+
+
+def _format_inr(amount: int | float) -> str:
+    """Format an INR amount with Indian en-IN lakh/crore grouping (e.g. ₹1,34,158)."""
+    rounded = int(round(float(amount)))
+    sign = "-" if rounded < 0 else ""
+    digits = str(abs(rounded))
+    if len(digits) <= 3:
+        return f"{sign}₹{digits}"
+    head, tail = digits[:-3], digits[-3:]
+    groups: list[str] = []
+    while len(head) > 2:
+        groups.append(head[-2:])
+        head = head[:-2]
+    if head:
+        groups.append(head)
+    return f"{sign}₹{','.join(reversed(groups))},{tail}"
+
+
+def _parse_month_number(month: str | None) -> int | None:
+    if not month or not isinstance(month, str):
+        return None
+    norm = month.strip().lower()
+    for idx in range(1, 13):
+        if norm in (calendar.month_name[idx].lower(), calendar.month_abbr[idx].lower()):
+            return idx
+    return None
+
+
+def resolve_travel_dates(
+    start_date: str | None,
+    days: int,
+    month: str | None = None,
+    *,
+    today: date | None = None,
+) -> tuple[str, str]:
+    """Resolve outbound/return ISO dates inside the requested month (never defaulting to Jan for Feb)."""
+    ref_today = today or date.today()
+    base: date | None = None
     if start_date:
         try:
             parsed = date.fromisoformat(start_date)
-            if parsed >= date.today():
+            if parsed >= ref_today:
                 base = parsed
         except ValueError:
             pass
+    if base is None:
+        target_month = _parse_month_number(month)
+        if target_month is not None:
+            if target_month > ref_today.month:
+                year = ref_today.year
+                day = min(15, calendar.monthrange(year, target_month)[1])
+            elif target_month < ref_today.month:
+                year = ref_today.year + 1
+                day = min(15, calendar.monthrange(year, target_month)[1])
+            else:
+                last_day = calendar.monthrange(ref_today.year, target_month)[1]
+                candidate_day = max(15, ref_today.day + 7)
+                if candidate_day <= last_day:
+                    year, day = ref_today.year, candidate_day
+                else:
+                    year = ref_today.year + 1
+                    day = min(15, calendar.monthrange(year, target_month)[1])
+            base = date(year, target_month, day)
+        else:
+            base = ref_today + timedelta(days=21)
     return base.isoformat(), (base + timedelta(days=max(1, days))).isoformat()
+
+
+def _dates(start_date: str | None, days: int, month: str | None = None) -> tuple[str, str]:
+    return resolve_travel_dates(start_date, days, month=month)
+
+
+def _is_reliable_image_url(url: str | None) -> bool:
+    """Reject blocked/flaky Googleusercontent & gstatic hotlinks while allowing relative or CDN HTTPS URLs."""
+    cleaned = safe_image_url(url)
+    if not cleaned:
+        return False
+    if cleaned.startswith("/"):
+        return True
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    if not host or _UNRELIABLE_IMAGE_HOST_RE.search(host):
+        return False
+    return parsed.scheme == "https"
+
+
+def _pick_reliable_hotel_image(images: list | None, default_image: str) -> str:
+    """Pick the first reliable HTTPS thumbnail/original image, else fall back to the destination hero."""
+    if not isinstance(images, list):
+        return default_image
+    for key in ("thumbnail", "original_image"):
+        for img in images:
+            if not isinstance(img, dict):
+                continue
+            candidate = safe_image_url(img.get(key))
+            if candidate and _is_reliable_image_url(candidate):
+                return candidate
+    return default_image
+
+
+def _classify_stay_style(
+    name: str,
+    room_type: str | None = None,
+    amenities: list[str] | None = None,
+) -> str:
+    """Classify a property into Safar's wire enum (hostel/guesthouse/camp) honestly."""
+    primary_blob = f"{name} {room_type or ''}"
+    if _HOSTEL_KEYWORDS_RE.search(primary_blob):
+        return "hostel"
+    # Urban 3/4/5-star hotels, resorts, and suites must never be mislabeled as camps.
+    if _CAMP_KEYWORDS_RE.search(primary_blob) and not _HOTEL_OVERRIDE_RE.search(primary_blob):
+        return "camp"
+    if _CAMP_KEYWORDS_RE.search(name) and "hotel" not in (room_type or "").lower():
+        if not re.search(r"\b[345][\s-]?star\b|\bsuite\b|\bresort\b", primary_blob, re.IGNORECASE):
+            return "camp"
+    return "guesthouse"
+
+
+def _assign_styles(hotels: list[dict]) -> list[dict]:
+    """Select up to 3 price-ordered stays while keeping honest hostel/guesthouse/camp classification."""
+    if not hotels:
+        return []
+    ordered = sorted(hotels, key=lambda h: h["costPerPersonPerNight"])
+    for hotel in ordered:
+        hotel["style"] = _classify_stay_style(
+            str(hotel.get("name") or ""),
+            hotel.get("roomType"),
+            hotel.get("amenities"),
+        )
+    # Prefer distinct natural styles when genuinely present, never relabeling hotels into camps/hostels.
+    chosen: list[dict] = []
+    seen_ids: set[str] = set()
+    for target_style in ("hostel", "guesthouse", "camp"):
+        match = next((h for h in ordered if h["style"] == target_style), None)
+        if match and match["id"] not in seen_ids:
+            chosen.append(match)
+            seen_ids.add(match["id"])
+    for hotel in ordered:
+        if len(chosen) >= 3:
+            break
+        if hotel["id"] not in seen_ids:
+            chosen.append(hotel)
+            seen_ids.add(hotel["id"])
+    chosen.sort(key=lambda h: h["costPerPersonPerNight"])
+    comforts = ["Budget", "Balanced", "Quiet"]
+    for idx, hotel in enumerate(chosen):
+        hotel["comfort"] = comforts[min(idx, len(comforts) - 1)]
+    return chosen
 
 
 def _round50(amount: float) -> int:
@@ -249,6 +407,7 @@ class DuffelFlightsProvider(ServiceProvider):
         dest_name: str,
         dest_coords: dict,
         start_date: str | None = None,
+        month: str | None = None,
         days: int = 3,
         travellers: int = 2,
         **_,
@@ -257,7 +416,7 @@ class DuffelFlightsProvider(ServiceProvider):
         dest_hub = resolve_iata(dest_coords["lat"], dest_coords["lng"])
         if not orig_hub or not dest_hub or orig_hub[0] == dest_hub[0]:
             return None
-        out_date, ret_date = _dates(start_date, days)
+        out_date, ret_date = _dates(start_date, days, month=month)
         token = os.getenv("DUFFEL_API_KEY", "").strip()
         is_sandbox = is_duffel_sandbox_key(token)
         pax = max(1, min(9, travellers))
@@ -409,6 +568,7 @@ class SerpApiFlightsProvider(ServiceProvider):
         dest_name: str,
         dest_coords: dict,
         start_date: str | None = None,
+        month: str | None = None,
         days: int = 3,
         travellers: int = 2,
         **_,
@@ -417,7 +577,9 @@ class SerpApiFlightsProvider(ServiceProvider):
         dest_hub = resolve_iata(dest_coords["lat"], dest_coords["lng"])
         if not orig_hub or not dest_hub or orig_hub[0] == dest_hub[0]:
             return None
-        out_date, ret_date = _dates(start_date, days)
+        out_date, ret_date = _dates(start_date, days, month=month)
+        pax = max(1, min(9, travellers))
+        req_type = 1
         data = await fetch_json(
             "https://serpapi.com/search.json",
             params={
@@ -427,17 +589,31 @@ class SerpApiFlightsProvider(ServiceProvider):
                 "arrival_id": dest_hub[0],
                 "outbound_date": out_date,
                 "return_date": ret_date,
-                "adults": max(1, min(9, travellers)),
+                "adults": pax,
                 "currency": "INR",
                 "hl": "en",
-                "type": 1,
+                "type": req_type,
             },
             http_timeout=self.timeout_s,
             ttl=900,
         )
+        raw_adults = (data.get("search_parameters") or {}).get("adults")
+        try:
+            effective_adults = (
+                max(1, int(raw_adults))
+                if raw_adults is not None and not isinstance(raw_adults, bool)
+                else pax
+            )
+        except (TypeError, ValueError):
+            effective_adults = pax
         candidates = (data.get("best_flights") or []) + (data.get("other_flights") or [])
         priced = [
-            f for f in candidates if isinstance(f.get("price"), (int, float)) and f["price"] > 0
+            f
+            for f in candidates
+            if isinstance(f.get("price"), (int, float))
+            and not isinstance(f.get("price"), bool)
+            and math.isfinite(float(f["price"]))
+            and float(f["price"]) > 0
         ]
         if not priced:
             return None
@@ -450,9 +626,39 @@ class SerpApiFlightsProvider(ServiceProvider):
             first_leg, last_leg = legs[0], legs[-1]
             airline = str(first_leg.get("airline") or "Airline").strip()
             flight_no = str(first_leg.get("flight_number") or "").strip() or None
-            per_person = int(round(float(flight["price"])))
+            # Google Flights (SerpApi) quotes the total fare for all requested `adults`.
+            group_fare = float(flight["price"])
+            per_person_quote = group_fare / effective_adults
+            flight_type = str(flight.get("type") or "").strip().lower()
+            is_one_way = req_type == 2 or "one way" in flight_type
+            if is_one_way:
+                one_way = max(100, int(round(per_person_quote)))
+                round_trip = one_way * 2
+            else:
+                round_trip = max(100, int(round(per_person_quote)))
+                one_way = round(round_trip / 2)
             stops = max(0, len(legs) - 1)
             stops_label = "Non-stop" if stops == 0 else f"{stops} stop{'s' if stops > 1 else ''}"
+            disclaimer = (
+                f"Live round-trip fare ({_format_inr(round_trip)}/person from "
+                f"{_format_inr(group_fare)} total for {effective_adults} adults) via Google Flights. "
+                "Reconfirm before purchase."
+                if effective_adults > 1 and not is_one_way
+                else (
+                    f"One-way fare ({_format_inr(one_way)}/person) doubled for round-trip estimate "
+                    "via Google Flights. Reconfirm before purchase."
+                    if is_one_way
+                    else "Live round-trip fare via Google Flights. Reconfirm before purchase."
+                )
+            )
+            op_note = (
+                f"{orig_hub[0]} → {dest_hub[0]} · Google Flights live ({out_date})"
+                + (
+                    f" · per person from {effective_adults}-adult quote"
+                    if effective_adults > 1
+                    else ""
+                )
+            )
             prov = make_provenance(
                 status="live",
                 provider="SerpApi",
@@ -460,26 +666,26 @@ class SerpApiFlightsProvider(ServiceProvider):
                 is_sandbox=False,
                 retrieved_at=retrieved_at,
                 currency_original="INR",
-                price_original=per_person,
+                price_original=round_trip,
                 fx_rate=1.0,
-                disclaimer="Live round-trip fare via Google Flights. Reconfirm before purchase.",
+                disclaimer=disclaimer,
             )
             item = {
                 "id": f"{slugify(dest_id)}-flight-serpapi-{idx}"[:64],
                 "mode": "flight",
                 "label": f"{airline} ({stops_label})",
-                "operatorNote": f"{orig_hub[0]} → {dest_hub[0]} · Google Flights live ({out_date})",
+                "operatorNote": op_note[:320],
                 "departure": _hhmm((first_leg.get("departure_airport") or {}).get("time"), "09:00"),
                 "arrival": _hhmm((last_leg.get("arrival_airport") or {}).get("time"), "12:00"),
                 "duration": _iso_duration_label(flight.get("total_duration")),
                 "_dur_min": _iso_duration_minutes(flight.get("total_duration")),
-                "costPerPersonRoundTrip": per_person,
-                "oneWayCost": round(per_person / 2),
+                "costPerPersonRoundTrip": round_trip,
+                "oneWayCost": one_way,
                 "confidence": "verified",
                 "available": True,
                 "carrier": airline[:80],
                 "stops": stops,
-                "pros": "Live round-trip quote via Google Flights. Reconfirm before purchase.",
+                "pros": disclaimer[:320],
                 "routePoints": [origin_coords, dest_coords],
                 "originHub": orig_hub[1],
                 "destinationHub": dest_hub[1],
@@ -526,6 +732,7 @@ class EstimatedFlightsProvider(ServiceProvider):
         origin_country: str = "India",
         dest_country: str = "India",
         start_date: str | None = None,
+        month: str | None = None,
         days: int = 3,
         **_,
     ) -> dict | None:
@@ -534,7 +741,7 @@ class EstimatedFlightsProvider(ServiceProvider):
         )
         if km < 180:
             return None
-        out_date, ret_date = _dates(start_date, days)
+        out_date, ret_date = _dates(start_date, days, month=month)
         orig_hub = resolve_iata(origin_coords["lat"], origin_coords["lng"], max_km=600)
         dest_hub = resolve_iata(dest_coords["lat"], dest_coords["lng"], max_km=600)
         domestic = origin_country.lower() == dest_country.lower()
@@ -610,10 +817,11 @@ class RapidApiIrctcProvider(ServiceProvider):
         dest_name: str,
         dest_coords: dict,
         start_date: str | None = None,
+        month: str | None = None,
         days: int = 3,
         **_,
     ) -> dict | None:
-        out_date, _ = _dates(start_date, days)
+        out_date, _ = _dates(start_date, days, month=month)
         from_code = resolve_station_code(origin) or origin
         to_code = resolve_station_code(dest_name) or dest_name
         raw_url = os.getenv("RAPIDAPI_IRCTC_URL", "").strip()
@@ -855,10 +1063,11 @@ class BusPartnerApiProvider(ServiceProvider):
         dest_name: str,
         dest_coords: dict,
         start_date: str | None = None,
+        month: str | None = None,
         days: int = 3,
         **_,
     ) -> dict | None:
-        out_date, _ = _dates(start_date, days)
+        out_date, _ = _dates(start_date, days, month=month)
         data = await fetch_json(
             os.getenv("BUS_API_URL", "").strip(),
             params={"origin": origin, "destination": dest_name, "date": out_date},
@@ -1136,15 +1345,21 @@ class EstimatedCabsProvider(ServiceProvider):
         }
 
 
-def _assign_styles(hotels: list[dict]) -> list[dict]:
-    """Ensure Safar's three stay styles (hostel/guesthouse/camp) map cleanly across prices."""
-    ordered = sorted(hotels, key=lambda h: h["costPerPersonPerNight"])
-    styles = ["hostel", "guesthouse", "camp"]
-    comforts = ["Budget", "Balanced", "Quiet"]
-    for idx, hotel in enumerate(ordered[:3]):
-        hotel["style"] = styles[idx]
-        hotel["comfort"] = comforts[idx]
-    return ordered[:3]
+def _format_hotel_room_type(prop: dict) -> str | None:
+    raw_type = str(prop.get("type") or "").strip()
+    hotel_class = prop.get("hotel_class")
+    star_num: int | None = None
+    if isinstance(hotel_class, (int, float)) and not isinstance(hotel_class, bool):
+        val = int(hotel_class)
+        if 1 <= val <= 5:
+            star_num = val
+    elif isinstance(hotel_class, str):
+        m = re.search(r"\b([1-5])[\s-]*star\b", hotel_class, re.IGNORECASE)
+        if m:
+            star_num = int(m.group(1))
+    if star_num is not None and raw_type.lower() in ("", "hotel"):
+        return f"{star_num}-star hotel"
+    return raw_type[:60] or None
 
 
 class SerpApiHotelsProvider(ServiceProvider):
@@ -1169,13 +1384,14 @@ class SerpApiHotelsProvider(ServiceProvider):
         dest_name: str,
         dest_coords: dict,
         start_date: str | None = None,
+        month: str | None = None,
         days: int = 3,
         travellers: int = 2,
         default_image: str = DEFAULT_IMAGE,
         **_,
     ) -> dict | None:
         nights = max(1, days - 1)
-        check_in, check_out = _dates(start_date, nights)
+        check_in, check_out = _dates(start_date, nights, month=month)
         pax = max(1, min(9, travellers))
         data = await fetch_json(
             "https://serpapi.com/search.json",
@@ -1196,36 +1412,50 @@ class SerpApiHotelsProvider(ServiceProvider):
         meta_url = safe_booking_url((data.get("search_metadata") or {}).get("google_hotels_url"))
         retrieved_at = now_iso()
         hotels = []
-        rooms = max(1, (pax + 1) // 2)
         for idx, prop in enumerate(props):
             rate = (prop.get("rate_per_night") or {}).get("extracted_lowest")
-            if not isinstance(rate, (int, float)) or rate <= 0:
+            if not isinstance(rate, (int, float)) or isinstance(rate, bool) or rate <= 0:
                 total_ext = (prop.get("total_rate") or {}).get("extracted_lowest")
-                if isinstance(total_ext, (int, float)) and total_ext > 0:
+                if (
+                    isinstance(total_ext, (int, float))
+                    and not isinstance(total_ext, bool)
+                    and total_ext > 0
+                ):
                     rate = float(total_ext) / nights
-            if not isinstance(rate, (int, float)) or rate <= 0:
+            if not isinstance(rate, (int, float)) or isinstance(rate, bool) or rate <= 0:
                 continue
-            per_person_night = max(250, int(round((float(rate) * rooms) / pax)))
+            # Google Hotels quotes `rate_per_night` for the requested `adults` occupancy; split per person.
+            per_person_night = max(250, int(round(float(rate) / pax)))
             gps = prop.get("gps_coordinates") or {}
             coords = {
                 "lat": float(gps.get("latitude", dest_coords["lat"])),
                 "lng": float(gps.get("longitude", dest_coords["lng"])),
             }
-            imgs = prop.get("images") or []
-            img_url = (
-                safe_image_url((imgs[0] or {}).get("thumbnail")) if imgs else None
-            ) or default_image
-            rating = prop.get("overall_rating")
+            img_url = _pick_reliable_hotel_image(prop.get("images"), default_image)
+            raw_rating = prop.get("overall_rating")
+            rating_val: float | None = None
+            if (
+                isinstance(raw_rating, (int, float))
+                and not isinstance(raw_rating, bool)
+                and 0 < float(raw_rating) <= 5.0
+            ):
+                rating_val = round(float(raw_rating), 1)
             reviews = prop.get("reviews")
-            room_type = str(prop.get("type") or "").strip()[:60] or None
+            room_type = _format_hotel_room_type(prop)
             summary = f"Live nightly rate on Google Hotels ({check_in})."
-            if rating:
-                summary = f"Rated {rating}/5 · {summary}"
+            if rating_val is not None:
+                summary = f"Rated {rating_val:.1f}/5 · {summary}"
             prop_name = str(prop.get("name") or f"{dest_name} Stay")[:120]
             booking_url = (
                 safe_booking_url(prop.get("link"))
                 or meta_url
                 or _booking_url(prop_name, check_in, check_out, pax)
+            )
+            disclaimer = (
+                f"Live nightly rate from Google Hotels for {pax} adults "
+                f"({_format_inr(rate)}/night split per person); confirm room count & taxes at checkout."
+                if pax > 1
+                else "Live nightly rate from Google Hotels; taxes/fees may apply at checkout."
             )
             prov = make_provenance(
                 status="live",
@@ -1236,7 +1466,7 @@ class SerpApiHotelsProvider(ServiceProvider):
                 currency_original="INR",
                 price_original=per_person_night,
                 fx_rate=1.0,
-                disclaimer="Live nightly rate from Google Hotels; taxes/fees may apply at checkout.",
+                disclaimer=disclaimer,
             )
             entry = {
                 "id": f"{slugify(dest_id)}-hotel-{idx}"[:64],
@@ -1255,14 +1485,14 @@ class SerpApiHotelsProvider(ServiceProvider):
                 "bookingUrl": booking_url,
                 "provenance": prov,
             }
-            if isinstance(rating, (int, float)):
-                entry["rating"] = round(float(rating), 1)
-            if isinstance(reviews, int) and reviews >= 0:
+            if rating_val is not None:
+                entry["rating"] = rating_val
+            if isinstance(reviews, int) and not isinstance(reviews, bool) and reviews >= 0:
                 entry["reviewCount"] = reviews
             if room_type:
                 entry["roomType"] = room_type
             hotels.append(entry)
-            if len(hotels) >= 6:
+            if len(hotels) >= 12:
                 break
         if not hotels:
             return None
@@ -1301,13 +1531,14 @@ class LiteApiHotelsProvider(ServiceProvider):
         dest_country: str = "India",
         dest_country_code: str | None = None,
         start_date: str | None = None,
+        month: str | None = None,
         days: int = 3,
         travellers: int = 2,
         default_image: str = DEFAULT_IMAGE,
         **_,
     ) -> dict | None:
         nights = max(1, days - 1)
-        check_in, check_out = _dates(start_date, nights)
+        check_in, check_out = _dates(start_date, nights, month=month)
         pax = max(1, min(6, travellers))
         token = os.getenv("LITEAPI_API_KEY", "").strip()
         is_sandbox = is_liteapi_sandbox_key(token)
@@ -1338,14 +1569,14 @@ class LiteApiHotelsProvider(ServiceProvider):
         retrieved_at = now_iso()
         source_label = "LiteAPI (Sandbox)" if is_sandbox else self.label
         hotels = []
-        for idx, row in enumerate(rows[:6]):
+        for idx, row in enumerate(rows[:12]):
             room_types = row.get("roomTypes") or []
             if not room_types:
                 continue
             offer = room_types[0].get("offerRetailRate") or {}
             amount = offer.get("amount")
             currency = str(offer.get("currency") or "USD").upper()
-            if not isinstance(amount, (int, float)) or amount <= 0:
+            if not isinstance(amount, (int, float)) or isinstance(amount, bool) or amount <= 0:
                 continue
             converted = await convert_to_inr(float(amount), currency)
             if converted is None:
@@ -1360,7 +1591,8 @@ class LiteApiHotelsProvider(ServiceProvider):
                 if isinstance(lat_val, (int, float)) and isinstance(lng_val, (int, float))
                 else dest_coords
             )
-            photo = safe_image_url(row.get("main_photo") or row.get("thumbnail")) or default_image
+            raw_photo = safe_image_url(row.get("main_photo") or row.get("thumbnail"))
+            photo = raw_photo if _is_reliable_image_url(raw_photo) else default_image
             room_type = str(room_types[0].get("name") or "").strip()[:60] or None
             prov = make_provenance(
                 status="sandbox" if is_sandbox else "live",
@@ -1396,6 +1628,15 @@ class LiteApiHotelsProvider(ServiceProvider):
                 "bookingUrl": _booking_url(hotel_name, check_in, check_out, pax),
                 "provenance": prov,
             }
+            raw_rating = (
+                row.get("starRating") if row.get("starRating") is not None else row.get("rating")
+            )
+            if (
+                isinstance(raw_rating, (int, float))
+                and not isinstance(raw_rating, bool)
+                and 0 < float(raw_rating) <= 5.0
+            ):
+                entry["rating"] = round(float(raw_rating), 1)
             if room_type:
                 entry["roomType"] = room_type
             hotels.append(entry)
@@ -1435,12 +1676,13 @@ class OverpassHotelsProvider(ServiceProvider):
         dest_country: str = "India",
         dest_country_code: str | None = None,
         start_date: str | None = None,
+        month: str | None = None,
         days: int = 3,
         travellers: int = 2,
         default_image: str = DEFAULT_IMAGE,
         **_,
     ) -> dict | None:
-        check_in, check_out = _dates(start_date, max(1, days - 1))
+        check_in, check_out = _dates(start_date, max(1, days - 1), month=month)
         lat, lng = dest_coords["lat"], dest_coords["lng"]
         query = (
             f"[out:json][timeout:6];"
@@ -1474,15 +1716,17 @@ class OverpassHotelsProvider(ServiceProvider):
             retrieved_at=retrieved_at,
             disclaimer="Real property on OpenStreetMap; nightly rate is a regional estimate — verify live prices on Booking.com.",
         )
-        chosen: dict[str, dict] = {}
+        candidates: list[dict] = []
+        seen_names: set[str] = set()
         for el in data.get("elements") or []:
             tags = el.get("tags") or {}
             title = str(tags.get("name:en") or tags.get("name") or "").strip()
             center = el.get("center") or {}
             elat = el.get("lat", center.get("lat"))
             elng = el.get("lon", center.get("lon"))
-            if not title or elat is None or elng is None:
+            if not title or elat is None or elng is None or title.lower() in seen_names:
                 continue
+            seen_names.add(title.lower())
             raw_kind = str(tags.get("tourism") or "hotel")
             style = (
                 "hostel"
@@ -1491,15 +1735,11 @@ class OverpassHotelsProvider(ServiceProvider):
                 if raw_kind == "camp_site"
                 else "guesthouse"
             )
-            if style in chosen:
-                alt = next((s for s in ("hostel", "guesthouse", "camp") if s not in chosen), None)
-                if not alt:
-                    continue
-                style = alt
             website = safe_booking_url(tags.get("website") or tags.get("contact:website"))
             stars_raw = str(tags.get("stars") or "").strip()
+            room_type = raw_kind.replace("_", " ").title()
             entry = {
-                "id": f"{slugify(dest_id)}-stay-{style}-{el.get('id', len(chosen))}"[:64],
+                "id": f"{slugify(dest_id)}-stay-{style}-{el.get('id', len(candidates))}"[:64],
                 "style": style,
                 "name": title[:120],
                 "area": str(tags.get("addr:suburb") or tags.get("addr:city") or dest_name)[:100],
@@ -1509,12 +1749,13 @@ class OverpassHotelsProvider(ServiceProvider):
                 "coords": {"lat": float(elat), "lng": float(elng)},
                 "image": default_image,
                 "amenities": [
-                    raw_kind.replace("_", " ").title(),
+                    room_type,
                     "Indicative rate",
                 ],
                 "comfort": (
                     "Budget" if style == "hostel" else "Quiet" if style == "camp" else "Balanced"
                 ),
+                "roomType": room_type[:60],
                 "source": self.label,
                 "retrievedAt": retrieved_at,
                 "bookingUrl": website or _booking_url(title, check_in, check_out, travellers),
@@ -1523,14 +1764,26 @@ class OverpassHotelsProvider(ServiceProvider):
             if stars_raw.replace(".", "", 1).isdigit():
                 val = float(stars_raw)
                 if 1.0 <= val <= 5.0:
-                    entry["rating"] = val
-            chosen[style] = entry
+                    entry["rating"] = round(val, 1)
+            candidates.append(entry)
+        if not candidates:
+            return None
+        # Prefer diverse natural property styles without ever mislabeling a hotel as camp/hostel.
+        chosen: list[dict] = []
+        seen_ids: set[str] = set()
+        for target_style in ("hostel", "guesthouse", "camp"):
+            match = next((h for h in candidates if h["style"] == target_style), None)
+            if match and match["id"] not in seen_ids:
+                chosen.append(match)
+                seen_ids.add(match["id"])
+        for entry in candidates:
             if len(chosen) >= 3:
                 break
-        if not chosen:
-            return None
+            if entry["id"] not in seen_ids:
+                chosen.append(entry)
+                seen_ids.add(entry["id"])
         return {
-            "hotels": list(chosen.values()),
+            "hotels": chosen,
             "source": self.label,
             "confidence": "estimated",
             "pricingStatus": "open",
@@ -1560,12 +1813,13 @@ class EstimatedHotelsProvider(ServiceProvider):
         dest_country: str = "India",
         dest_country_code: str | None = None,
         start_date: str | None = None,
+        month: str | None = None,
         days: int = 3,
         travellers: int = 2,
         default_image: str = DEFAULT_IMAGE,
         **_,
     ) -> dict:
-        check_in, check_out = _dates(start_date, max(1, days - 1))
+        check_in, check_out = _dates(start_date, max(1, days - 1), month=month)
         rates = country_stay_rates(dest_country_code, dest_country)
         tiers = [
             ("hostel", f"{dest_name} Social Hostel", rates["hostel"], "Budget"),

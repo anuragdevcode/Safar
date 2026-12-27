@@ -10,7 +10,13 @@ from fastapi.testclient import TestClient
 from safar import config
 from safar.agent import clear_dynamic_destinations, research
 from safar.agent.language import parse
-from safar.agent.planning import estimate_budget_with_live
+from safar.agent.planning import (
+    estimate_budget,
+    estimate_budget_with_live,
+    format_inr,
+    preview,
+    worst_provenance,
+)
 from safar.agent.providers import activities, base, geo, images, pricing
 from safar.agent.providers.base import ServiceProvider
 from safar.agent.providers.pool import ServicesPool
@@ -322,12 +328,14 @@ def test_live_and_sandbox_pricing_adapters_provenance(monkeypatch):
             }
         if "serpapi.com" in url and kwargs["params"]["engine"] == "google_flights":
             return {
+                "search_parameters": {"adults": kwargs["params"]["adults"], "type": 1},
                 "search_metadata": {
                     "google_flights_url": "https://www.google.com/travel/flights/s/abc"
                 },
                 "best_flights": [
                     {
-                        "price": 7850,
+                        "price": 15700,
+                        "type": "Round trip",
                         "total_duration": 135,
                         "flights": [
                             {
@@ -682,4 +690,346 @@ def test_manali_disambiguation_and_poi_noise_filter(client):
     assert not activities._is_travel_poi("Manali Refinery", "Petrochemical complex")
     assert activities._is_travel_poi(
         "Hidimba Devi Temple", "Ancient cave temple surrounded by cedar forest."
+    )
+
+
+def test_kyoto_flight_group_pricing_one_way_and_indian_formatting(monkeypatch):
+    monkeypatch.setenv("SAFAR_LIVE_RESEARCH", "true")
+    monkeypatch.setenv("SERPAPI_API_KEY", "test-serp")
+
+    async def fake_flights(url, **kwargs):
+        assert kwargs["params"]["type"] == 1
+        assert kwargs["params"]["adults"] == 4
+        return {
+            "search_parameters": {"adults": 4, "type": 1},
+            "best_flights": [
+                {
+                    "price": 134158,
+                    "type": "Round trip",
+                    "total_duration": 615,
+                    "flights": [
+                        {
+                            "airline": "Thai AirAsia X",
+                            "flight_number": "XJ 231",
+                            "departure_airport": {"time": "2027-02-15 21:00"},
+                            "arrival_airport": {"time": "2027-02-16 09:30"},
+                        }
+                    ],
+                },
+                {
+                    "price": 80000,
+                    "type": "One way",
+                    "total_duration": 540,
+                    "flights": [
+                        {
+                            "airline": "Air India",
+                            "flight_number": "AI 306",
+                            "departure_airport": {"time": "2027-02-15 10:00"},
+                            "arrival_airport": {"time": "2027-02-15 19:00"},
+                        }
+                    ],
+                },
+            ],
+        }
+
+    monkeypatch.setattr(pricing, "fetch_json", fake_flights)
+    res = asyncio.run(
+        SerpApiFlightsProvider().query(
+            origin="Delhi",
+            origin_coords={"lat": 28.6692, "lng": 77.2295},
+            dest_id="kyoto",
+            dest_name="Kyoto",
+            dest_coords={"lat": 35.0116, "lng": 135.7681},
+            month="February",
+            days=4,
+            travellers=4,
+        )
+    )
+    by_carrier = {opt["carrier"]: opt for opt in res["options"]}
+    airasia = by_carrier["Thai AirAsia X"]
+    # INR 1,34,158 for 4 adults round-trip => INR 33,540/person round-trip, never doubled to 2,68,316.
+    assert airasia["costPerPersonRoundTrip"] == 33540
+    assert airasia["oneWayCost"] == 16770
+    assert "₹33,540/person" in airasia["provenance"]["disclaimer"]
+    assert "₹1,34,158" in airasia["provenance"]["disclaimer"]
+    assert "4-adult quote" in airasia["operatorNote"]
+
+    # Explicit one-way quote for 4 adults (80,000 total => 20,000 one-way => 40,000 round-trip).
+    air_india = by_carrier["Air India"]
+    assert air_india["oneWayCost"] == 20000
+    assert air_india["costPerPersonRoundTrip"] == 40000
+
+    assert format_inr(0) == "₹0"
+    assert format_inr(500) == "₹500"
+    assert format_inr(134158) == "₹1,34,158"
+    assert format_inr(295214) == "₹2,95,214"
+    assert format_inr(1180856) == "₹11,80,856"
+    assert format_inr(-1200) == "-₹1,200"
+
+
+def test_stays_occupancy_rating_tiering_and_reliable_images(monkeypatch):
+    monkeypatch.setenv("SAFAR_LIVE_RESEARCH", "true")
+    monkeypatch.setenv("SERPAPI_API_KEY", "test-serp")
+    hero = "https://upload.wikimedia.org/wikipedia/commons/kyoto-hero.jpg"
+
+    async def fake_hotels(url, **kwargs):
+        assert kwargs["params"]["check_in_date"].startswith("2027-02-")
+        assert kwargs["params"]["adults"] == 4
+        return {
+            "properties": [
+                {
+                    "name": "Cross Hotel Kyoto",
+                    "type": "Hotel",
+                    "hotel_class": 4,
+                    "neighborhood": "Nakagyo Ward",
+                    "overall_rating": 4.425,
+                    "reviews": 1200,
+                    "rate_per_night": {"extracted_lowest": 24000},
+                    "images": [
+                        {"thumbnail": "https://lh3.googleusercontent.com/blocked-1"},
+                        {"original_image": "https://lh5.googleusercontent.com/blocked-2"},
+                    ],
+                },
+                {
+                    "name": "The Thousand Kyoto",
+                    "type": "Hotel",
+                    "hotel_class": 5,
+                    "neighborhood": "Shimogyo Ward",
+                    "overall_rating": 4.78,
+                    "reviews": 980,
+                    "rate_per_night": {"extracted_lowest": 40000},
+                    "images": [
+                        {"thumbnail": "https://lh3.googleusercontent.com/blocked-thumb"},
+                        {"original_image": "https://cf.bstatic.com/images/hotel/thousand.jpg"},
+                    ],
+                },
+                {
+                    "name": "Kyoto Luxury Suites & Resort",
+                    "type": "Resort",
+                    "hotel_class": 4,
+                    "neighborhood": "Higashiyama",
+                    "overall_rating": 4.6,
+                    "rate_per_night": {"extracted_lowest": 32000},
+                    "images": [{"thumbnail": "https://images.trvl-cdn.com/suites.jpg"}],
+                },
+            ]
+        }
+
+    monkeypatch.setattr(pricing, "fetch_json", fake_hotels)
+    res = asyncio.run(
+        SerpApiHotelsProvider().query(
+            dest_id="kyoto",
+            dest_name="Kyoto",
+            dest_coords={"lat": 35.0116, "lng": 135.7681},
+            month="February",
+            days=4,
+            travellers=4,
+            default_image=hero,
+        )
+    )
+    hotels = res["hotels"]
+    assert len(hotels) == 3
+    # 4-star/5-star hotels and resorts must never be mislabeled as camps or hostels.
+    assert all(h["style"] == "guesthouse" for h in hotels)
+    assert [h["comfort"] for h in hotels] == ["Budget", "Balanced", "Quiet"]
+    # Nightly rate for adults=4 splits cleanly per person (24000 / 4 = 6000, not doubled by rooms=2).
+    assert hotels[0]["costPerPersonPerNight"] == 6000
+    assert hotels[0]["rating"] == 4.4
+    assert "4.4/5" in hotels[0]["summary"]
+    assert "4.425" not in hotels[0]["summary"]
+    assert hotels[0]["roomType"] == "4-star hotel"
+    # Dead lh*.googleusercontent.com URLs fall back to destination hero or reliable non-Google CDN.
+    assert hotels[0]["image"] == hero
+    assert hotels[1]["image"] == "https://images.trvl-cdn.com/suites.jpg"
+    assert hotels[2]["image"] == "https://cf.bstatic.com/images/hotel/thousand.jpg"
+
+    # Real hostel & camp/ryokan still classify properly when genuinely present.
+    assert pricing._classify_stay_style("Piece Hostel Sanjo", "Hostel") == "hostel"
+    assert pricing._classify_stay_style("Shivpuri Riverside Camp", "Camp site") == "camp"
+    assert pricing._classify_stay_style("Arashiyama Ryokan", "Traditional inn") == "camp"
+    assert pricing._classify_stay_style("Four Points 4-Star Hotel", "4-star hotel") == "guesthouse"
+    assert pricing._classify_stay_style("Mountain Resort & Suites", "Resort") == "guesthouse"
+
+    # Overpass never relabels 3 hotels as hostel/camp.
+    async def fake_overpass(url, **kwargs):
+        return {
+            "elements": [
+                {
+                    "type": "node",
+                    "id": i,
+                    "lat": 35.01 + i * 0.001,
+                    "lon": 135.76,
+                    "tags": {"name": f"Kyoto Hotel {i}", "tourism": "hotel", "stars": "4.25"},
+                }
+                for i in range(3)
+            ]
+        }
+
+    monkeypatch.setattr(pricing, "fetch_json", fake_overpass)
+    osm = asyncio.run(
+        OverpassHotelsProvider().query(
+            dest_id="kyoto",
+            dest_name="Kyoto",
+            dest_coords={"lat": 35.0116, "lng": 135.7681},
+            dest_country="Japan",
+            dest_country_code="JP",
+            month="February",
+        )
+    )
+    assert all(h["style"] == "guesthouse" for h in osm["hotels"])
+    assert osm["hotels"][0]["rating"] == 4.2
+
+
+def test_resolve_travel_dates_respects_requested_month():
+    from datetime import date
+
+    ref = date(2026, 12, 27)
+    out_feb, ret_feb = pricing.resolve_travel_dates(None, 4, month="February", today=ref)
+    assert out_feb == "2027-02-15"
+    assert ret_feb == "2027-02-19"
+
+    # Same month late in the month rolls forward to next year inside the same month.
+    out_dec, ret_dec = pricing.resolve_travel_dates(None, 3, month="December", today=ref)
+    assert out_dec == "2027-12-15"
+    assert ret_dec == "2027-12-18"
+
+    # Same month with >=7 days left stays in the current year & month.
+    out_dec_early, _ = pricing.resolve_travel_dates(
+        None, 3, month="December", today=date(2026, 12, 5)
+    )
+    assert out_dec_early == "2026-12-15"
+
+    # Explicit valid future start_date still takes precedence.
+    out_exp, ret_exp = pricing.resolve_travel_dates(
+        "2027-03-04", 2, month="February", today=ref
+    )
+    assert (out_exp, ret_exp) == ("2027-03-04", "2027-03-06")
+
+    # Past start_date is ignored and falls back to requested month.
+    out_past, _ = pricing.resolve_travel_dates("2025-01-10", 3, month="March", today=ref)
+    assert out_past == "2027-03-15"
+
+
+def test_wikipedia_poi_filter_blocks_conflicts_stations_and_cleans_extracts(monkeypatch):
+    noisy_cases = [
+        ("Hōgen rebellion", "The Hōgen rebellion was a short civil war fought in Kyoto."),
+        ("Siege of Sanjō Palace", "The Siege of Sanjō Palace was a decisive battle of 1160."),
+        ("Battle of Toba–Fushimi", "A battle fought between imperial and shogunate forces."),
+        ("Ikedaya incident", "An armed encounter in Kyoto in 1864."),
+        ("Sanjō Keihan Station", "Sanjō Keihan Station is a railway station in Kyoto."),
+        ("Kyoto University Hospital", "Teaching hospital in Sakyo Ward."),
+        ("Nintendo", "Nintendo Co., Ltd. is a Japanese multinational video game company."),
+        ("Nakagyō Ward", "Nakagyō Ward is a ward of Kyoto."),
+        ("Kamo Elementary School", "Public elementary school in Kyoto."),
+        ("Great Kyoto Earthquake", "Major disaster in historical Japan."),
+    ]
+    for title, extract in noisy_cases:
+        assert not activities._is_travel_poi(title, extract), f"Should reject: {title}"
+
+    # Legitimate landmarks (including ones mentioning war/district in history) MUST stay.
+    keep_cases = [
+        ("Kiyomizu-dera", "A historic Buddhist temple in eastern Kyoto overlooking cherry trees."),
+        ("Gion", "Gion is Kyoto's most famous geisha district filled with wooden machiya houses."),
+        ("Nijō Castle", "A historic castle built in 1603; site of the end of the civil war."),
+        ("Nishiki Market", "A lively five-block food market in central Kyoto."),
+        ("Haridwar", "Ancient pilgrimage city along the Ganges river."),
+        ("Kodaikanal Hill Station", "Misty hill station in Tamil Nadu known for its lake."),
+    ]
+    for title, extract in keep_cases:
+        assert activities._is_travel_poi(title, extract), f"Should keep: {title}"
+
+    long_extract = (
+        "Kiyomizu-dera is an independent Buddhist temple in eastern Kyoto. "
+        "The temple is part of the Historic Monuments of Ancient Kyoto UNESCO World Heritage site "
+        "and was founded in 778 during the early Heian period, overlooking forested hillsides and..."
+    )
+    cleaned = activities._clean_extract(long_extract, "Fallback.", max_len=140)
+    assert len(cleaned) <= 141
+    assert not cleaned.endswith("and...")
+    assert cleaned.endswith((".", "…"))
+
+    monkeypatch.setenv("SAFAR_LIVE_RESEARCH", "true")
+
+    async def fake_wiki(url, **kwargs):
+        return {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "Battle of Toba–Fushimi",
+                        "extract": "Battle in Kyoto.",
+                        "coordinates": [{"lat": 34.94, "lon": 135.75}],
+                    },
+                    "2": {
+                        "title": "Sanjō Keihan Station",
+                        "extract": "Railway station.",
+                        "coordinates": [{"lat": 35.01, "lon": 135.77}],
+                    },
+                    "3": {
+                        "title": "Kiyomizu-dera",
+                        "extract": "Historic hilltop temple founded in 778 overlooking Kyoto...",
+                        "coordinates": [{"lat": 34.9949, "lon": 135.785}],
+                        "thumbnail": {"source": "https://upload.wikimedia.org/kiyomizu.jpg"},
+                    },
+                    "4": {
+                        "title": "Nishiki Market",
+                        "extract": "Five-block traditional food market in central Kyoto",
+                        "coordinates": [{"lat": 35.005, "lon": 135.7649}],
+                        "thumbnail": {"source": "https://upload.wikimedia.org/nishiki.jpg"},
+                    },
+                }
+            }
+        }
+
+    monkeypatch.setattr(activities, "fetch_json", fake_wiki)
+    res = asyncio.run(
+        activities.WikipediaActivitiesProvider().query(
+            destination_id="kyoto",
+            name="Kyoto",
+            lat=35.0116,
+            lng=135.7681,
+        )
+    )
+    assert res["source"] == "Wikipedia Geosearch"
+    titles = [a["title"] for a in res["activities"]]
+    assert set(titles) == {"Kiyomizu-dera", "Nishiki Market"}
+    assert "Battle of Toba–Fushimi" not in titles
+    assert "Sanjō Keihan Station" not in titles
+    assert all(not a["summary"].endswith("...") for a in res["activities"])
+
+
+def test_planning_worst_provenance_omits_null_disclaimer_and_keeps_9_keys():
+    prov = worst_provenance(
+        [
+            {
+                "provenance": {
+                    "status": "live",
+                    "provider": "SerpApi",
+                    "source": "Google Flights (SerpApi)",
+                    "isSandbox": False,
+                    "retrievedAt": "2026-12-27T09:00:00+00:00",
+                    "disclaimer": None,
+                }
+            }
+        ]
+    )
+    assert "disclaimer" not in prov
+
+    t = Trip(id="contract-check", destinationId="rishikesh", days=3, travellers=2)
+    budget = estimate_budget(t)
+    assert set(budget.keys()) == {
+        "transportPerPerson",
+        "stayPerPerson",
+        "activitiesPerPerson",
+        "foodEstimatePerPerson",
+        "bufferPerPerson",
+        "totalPerPerson",
+        "groupTotal",
+        "deltaFromTarget",
+        "isOverBudget",
+    }
+    pv = preview(t)
+    assert "disclaimer" not in pv["provenance"] or isinstance(pv["provenance"]["disclaimer"], str)
+    assert all(
+        "disclaimer" not in item["provenance"] or isinstance(item["provenance"]["disclaimer"], str)
+        for item in pv["items"]
     )
