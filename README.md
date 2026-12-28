@@ -81,7 +81,7 @@ flowchart LR
 
     subgraph Backend["SafarBackend (FastAPI, Python 3.13, 1 worker)"]
         VoiceWS["WS /ws/voice · Dual-Brain Harness"]
-        Agent["orchestrator.Agent + 12 FastMCP Tools"]
+        Agent["orchestrator.Agent + 13 FastMCP Tools"]
         Extras["sarvam_extras.py · sarvam_products.py"]
         MCP["POST /api/mcp (5 JSON-RPC tools)"]
         Guard["SQLite: Spend Guard + Guest Sandbox + Owners"]
