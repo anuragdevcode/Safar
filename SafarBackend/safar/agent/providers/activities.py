@@ -5,6 +5,7 @@ from urllib.parse import quote, quote_plus
 
 from .base import ServiceProvider, fetch_json, make_provenance, safe_booking_url
 from .geo import DEFAULT_IMAGE, haversine_km, safe_image_url, slugify
+from .guides import get_guide
 
 OVERPASS_ENDPOINTS = (
     "https://overpass-api.de/api/interpreter",
@@ -414,6 +415,56 @@ class StarterActivitiesProvider(ServiceProvider):
         default_image: str = DEFAULT_IMAGE,
         **_,
     ) -> dict:
+        guide = get_guide(destination_id, name)
+        if guide and guide.get("highlights"):
+            source_label = guide.get("sourceLabel") or f"Curated {name} guide"
+            prov = make_provenance(
+                status="estimate",
+                provider=source_label,
+                source=source_label,
+                disclaimer=(
+                    f"Curated {name} highlight with indicative timing and zero entry cost; "
+                    "verify fees and opening hours locally."
+                ),
+            )
+            items = []
+            for highlight in guide["highlights"]:
+                coords = highlight.get("coords") or {"lat": lat, "lng": lng}
+                title = str(highlight["title"])[:120]
+                maps_url = "https://www.google.com/maps/search/?api=1&query=" + quote_plus(
+                    f"{title} {name}"
+                )
+                items.append(
+                    {
+                        "id": f"{slugify(destination_id)}-{highlight['suffix']}"[:64],
+                        "destinationId": destination_id,
+                        "title": title,
+                        "category": highlight["category"],
+                        "summary": highlight["summary"],
+                        "rationale": highlight["rationale"],
+                        "duration": highlight["duration"],
+                        "costPerPerson": 0,
+                        "costLabel": highlight.get("costLabel") or "Verify cost locally",
+                        "confidence": "estimated",
+                        "effort": highlight.get("effort", "Easy"),
+                        "bestTime": highlight.get("bestTime", "09:00"),
+                        "coords": coords,
+                        "image": default_image,
+                        "tags": highlight.get("tags") or [highlight.get("area") or name, name],
+                        "dayHint": int(highlight.get("dayHint", 1)),
+                        "slotHint": highlight.get("bestTime", "09:00"),
+                        "source": source_label,
+                        "bookingUrl": maps_url,
+                        "provenance": prov,
+                    }
+                )
+            if len(items) >= 2:
+                return {
+                    "activities": items,
+                    "source": source_label,
+                    "confidence": "estimated",
+                    "provenance": prov,
+                }
         templates = [
             ("old-town", f"{name} heritage walk", "culture", "Easy", "09:30", 1),
             ("food-trail", f"Local food trail in {name}", "food", "Easy", "17:30", 1),

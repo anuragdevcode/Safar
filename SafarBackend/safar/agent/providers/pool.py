@@ -31,6 +31,7 @@ from .geo import (
     lookup_known_city,
     resolve_country_code,
 )
+from .guides import get_guide
 from .images import (
     FallbackImageProvider,
     PexelsImageProvider,
@@ -364,6 +365,9 @@ class ServicesPool:
         )
         oc = origin_country_code or resolve_country_code(origin_country)
         dc = dest_country_code or resolve_country_code(dest_country)
+        guide = get_guide(dest_id, dest_name)
+        if road_km is None and guide and guide.get("roadKm"):
+            road_km = float(guide["roadKm"])
         if road_km is None and set(caps) & {"buses", "trains", "cabs"}:
             road_km = await _driving_distance_km(origin_coords, dest_coords)
         args = dict(
@@ -470,6 +474,7 @@ class ServicesPool:
         country = geo["country"]
         region = geo["region"]
         dest_cc = resolve_country_code(country, geo.get("countryCode"))
+        guide = get_guide(dest_id, name)
         delhi_km = round(haversine_km(28.6692, 77.2295, coords["lat"], coords["lng"]))
         origin_km = round(
             haversine_km(origin_coords["lat"], origin_coords["lng"], coords["lat"], coords["lng"])
@@ -488,6 +493,11 @@ class ServicesPool:
         road_km, media, best_months = await asyncio.gather(
             road_km_task, media_task, best_months_task
         )
+        if guide:
+            if guide.get("roadKm"):
+                road_km = float(guide["roadKm"])
+            if guide.get("bestMonths"):
+                best_months = list(guide["bestMonths"])
         hero = media["images"][0]
         transport_res, stays_res, acts_res = await asyncio.gather(
             self.search_transport(
@@ -539,11 +549,35 @@ class ServicesPool:
         cheapest_stay = min((s["costPerPersonPerNight"] for s in stay_options), default=0)
         daily_meals = country_meal_rate(dest_cc, country)
         typical_budget = int(round((cheapest_tr + cheapest_stay * 2 + daily_meals * 3) / 100) * 100)
+        if guide and guide.get("typicalWeekendBudget"):
+            typical_budget = int(guide["typicalWeekendBudget"])
 
         tagline = _clean_tagline(
-            media["summary"],
+            (guide or {}).get("tagline") or media["summary"],
             f"Dynamically researched destination in {region}, {country}.",
         )
+        local_food_note = str(
+            (guide or {}).get("localFoodNote")
+            or f"Explore local neighbourhood eateries and markets in {name}."
+        )[:400]
+        dietary_note = str(
+            (guide or {}).get("dietaryNote")
+            or "Confirm vegetarian, vegan, or allergen options directly with venues."
+        )[:400]
+        accessibility_note = str(
+            (guide or {}).get("accessibilityNote")
+            or "Verify step-free access at local sights and stays before travel."
+        )[:400]
+        route_guidance = dict((guide or {}).get("routeGuidance") or {})
+        travel_notes = [
+            note
+            for note in (
+                (guide or {}).get("localFoodNote"),
+                (guide or {}).get("dietaryNote"),
+                (guide or {}).get("returnNote"),
+            )
+            if isinstance(note, str) and note.strip()
+        ]
         weather_default = _seasonal_weather(coords["lat"], month)
         is_international = bool(origin_cc and dest_cc and origin_cc != dest_cc)
 
@@ -598,17 +632,29 @@ class ServicesPool:
             "heroImage": hero,
             "galleryImages": media["images"][:6],
             "photoAttribution": media.get("photoAttribution"),
-            "idealFor": ["culture", "food", "calm"],
+            "idealFor": list((guide or {}).get("idealFor") or ["culture", "food", "calm"]),
             "distanceFromDelhiKm": delhi_km,
             "distanceFromOriginKm": origin_km,
             "dailyMeals": daily_meals,
             "typicalWeekendBudget": max(1500, typical_budget),
-            "defaultDays": 3 if origin_km < 1200 else 5,
+            "defaultDays": int((guide or {}).get("defaultDays") or (3 if origin_km < 1200 else 5)),
             "bestMonths": best_months,
             "weather": {"default": weather_default, month: weather_default},
-            "localFoodNote": f"Explore local neighbourhood eateries and markets in {name}.",
-            "dietaryNote": "Confirm vegetarian, vegan, or allergen options directly with venues.",
-            "accessibilityNote": "Verify step-free access at local sights and stays before travel.",
+            "localFoodNote": local_food_note,
+            "dietaryNote": dietary_note,
+            "accessibilityNote": accessibility_note,
+            "routeGuidance": route_guidance,
+            "travelNotes": travel_notes[:8],
+            **(
+                {"preferredTransportMode": guide["preferredTransportMode"]}
+                if guide and guide.get("preferredTransportMode")
+                else {}
+            ),
+            **(
+                {"preferredStayStyle": guide["preferredStayStyle"]}
+                if guide and guide.get("preferredStayStyle")
+                else {}
+            ),
             "transportOptions": transport_options,
             "stayOptions": stay_options,
             "experiences": experiences,

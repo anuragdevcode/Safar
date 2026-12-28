@@ -29,6 +29,7 @@ from .geo import (
     safe_image_url,
     slugify,
 )
+from .guides import get_guide
 
 # Real cross-border rail/bus clusters where overland connections genuinely exist.
 _CROSS_BORDER_OVERLAND_CLUSTERS: tuple[frozenset[str], ...] = (
@@ -651,13 +652,8 @@ class SerpApiFlightsProvider(ServiceProvider):
                     else "Live round-trip fare via Google Flights. Reconfirm before purchase."
                 )
             )
-            op_note = (
-                f"{orig_hub[0]} → {dest_hub[0]} · Google Flights live ({out_date})"
-                + (
-                    f" · per person from {effective_adults}-adult quote"
-                    if effective_adults > 1
-                    else ""
-                )
+            op_note = f"{orig_hub[0]} → {dest_hub[0]} · Google Flights live ({out_date})" + (
+                f" · per person from {effective_adults}-adult quote" if effective_adults > 1 else ""
             )
             prov = make_provenance(
                 status="live",
@@ -745,6 +741,8 @@ class EstimatedFlightsProvider(ServiceProvider):
         orig_hub = resolve_iata(origin_coords["lat"], origin_coords["lng"], max_km=600)
         dest_hub = resolve_iata(dest_coords["lat"], dest_coords["lng"], max_km=600)
         domestic = origin_country.lower() == dest_country.lower()
+        guide = get_guide(dest_id, dest_name)
+        air_access = guide.get("airAccess") if guide else None
         round_trip = _round50(3600 + km * 3.8) if domestic else _round50(14000 + km * 7.2)
         total_min = int(round(60 + km / 13.0))
         h, m = divmod(total_min, 60)
@@ -757,13 +755,21 @@ class EstimatedFlightsProvider(ServiceProvider):
             retrieved_at=retrieved_at,
             disclaimer="Distance-based estimate. Configure SERPAPI_API_KEY or DUFFEL_API_KEY for live fares.",
         )
+        dest_hub_label = dest_hub[1] if dest_hub else f"{dest_name} Airport"
+        air_note = str((air_access or {}).get("note") or "").strip()
+        if air_access and air_access.get("hubSuffix"):
+            dest_hub_label = f"{dest_hub_label} {air_access['hubSuffix']}"[:120]
+        pros = "Fastest option. Configure SERPAPI_API_KEY or DUFFEL_API_KEY for live fares."
+        if air_note:
+            pros = f"{air_note} Configure SERPAPI_API_KEY or DUFFEL_API_KEY for live fares."[:320]
         return {
             "options": [
                 {
                     "id": f"{slugify(dest_id)}-flight-est",
                     "mode": "flight",
                     "label": f"Economy Flight ({'Domestic' if domestic else 'International'})",
-                    "operatorNote": f"{origin} to {dest_name} · ~{round(km)} km air corridor",
+                    "operatorNote": f"{origin} to {dest_name} · ~{round(km)} km air corridor"
+                    + (f" · {air_note}" if air_note else ""),
                     "departure": "08:00",
                     "arrival": f"{arr_h:02d}:{m:02d}",
                     "duration": f"{h}h {m}m",
@@ -771,10 +777,10 @@ class EstimatedFlightsProvider(ServiceProvider):
                     "oneWayCost": round(round_trip / 2),
                     "confidence": "estimated",
                     "available": True,
-                    "pros": "Fastest option. Configure SERPAPI_API_KEY or DUFFEL_API_KEY for live fares.",
+                    "pros": pros[:320],
                     "routePoints": [origin_coords, dest_coords],
                     "originHub": orig_hub[1] if orig_hub else f"{origin} Airport",
-                    "destinationHub": dest_hub[1] if dest_hub else f"{dest_name} Airport",
+                    "destinationHub": dest_hub_label,
                     "source": self.label,
                     "retrievedAt": retrieved_at,
                     "bookingUrl": _google_flights_url(
@@ -965,20 +971,44 @@ class EstimatedTrainsProvider(ServiceProvider):
         oc = (origin_country_code or resolve_country_code(origin_country) or "").upper()
         dc = (dest_country_code or resolve_country_code(dest_country) or "").upper()
         is_india = oc == "IN" and dc == "IN"
+        guide = get_guide(dest_id, dest_name)
+        rail_access = guide.get("railAccess") if guide else None
+        no_station = bool(is_india and rail_access and rail_access.get("hasStation") is False)
+        transfer_hours = 0.0
+        transfer_cost = 0
+        railhead_name = ""
+        railhead_code = ""
+        transfer_road_km = 0
+        dest_stn = resolve_station_code(dest_name) if is_india else None
+        if no_station:
+            railhead_name = str(rail_access.get("railheadName") or "nearest railhead")
+            railhead_code = str(rail_access.get("railheadCode") or "")
+            transfer_hours = float(rail_access.get("transferHours") or 0.0)
+            transfer_cost = int(rail_access.get("transferCostPerPerson") or 0)
+            transfer_road_km = int(rail_access.get("transferRoadKm") or 0)
+            rail_km = float(rail_access.get("railheadDistanceKm") or rail_km)
+            dest_stn = railhead_code or None
         total_min = int(round(rail_km / (64.0 if is_india else 95.0) * 60))
+        if no_station:
+            total_min += int(round(transfer_hours * 60))
         h, m = divmod(max(60, total_min), 60)
         overnight = h >= 8
-        dep = "21:30" if overnight else "06:45"
-        arr_h = ((21 if overnight else 6) + h) % 24
+        dep = "06:30" if no_station else ("21:30" if overnight else "06:45")
+        dep_h = 6 if no_station else (21 if overnight else 6)
+        arr_h = (dep_h + h) % 24
         orig_stn = resolve_station_code(origin) if is_india else None
-        dest_stn = resolve_station_code(dest_name) if is_india else None
         retrieved_at = now_iso()
         booking_url = _rail_booking_url(origin, dest_name, is_india)
-        disclaimer = (
-            "Slab-based corridor estimate. Official IRCTC API requires commercial partnership — check IRCTC for live fares."
-            if is_india
-            else "Distance-based rail corridor estimate. Check local rail operator or Rome2Rio for live fares."
-        )
+        rail_note = str((rail_access or {}).get("note") or "").strip()
+        if no_station:
+            disclaimer = (
+                f"Slab-based rail + road transfer estimate; {dest_name} has no railway station. "
+                "Check IRCTC and local taxi/bus fares."
+            )[:320]
+        elif is_india:
+            disclaimer = "Slab-based corridor estimate. Official IRCTC API requires commercial partnership — check IRCTC for live fares."
+        else:
+            disclaimer = "Distance-based rail corridor estimate. Check local rail operator or Rome2Rio for live fares."
         prov = make_provenance(
             status="estimate",
             provider="Corridor est.",
@@ -998,32 +1028,48 @@ class EstimatedTrainsProvider(ServiceProvider):
             bands = [("Regional / Intercity Rail", "std", _round50(420 + rail_km * per_km))]
         options = []
         for label, suffix, one_way in bands:
+            final_one_way = one_way + transfer_cost if no_station else one_way
+            option_label = f"{label} to {railhead_name} + taxi/bus" if no_station else label
+            if no_station:
+                operator_note = (
+                    f"{origin} to {railhead_name} rail + ~{transfer_road_km} km taxi/bus "
+                    f"to {dest_name} · {rail_note}"
+                )[:320]
+                pros = f"{rail_note} Check IRCTC and local taxi/bus rates."[:320]
+                destination_hub = (
+                    f"{railhead_name} ({railhead_code}) → {dest_name} (taxi/bus)"
+                    if railhead_code
+                    else f"{railhead_name} → {dest_name} (taxi/bus)"
+                )[:120]
+            else:
+                operator_note = f"{origin} to {dest_name} · ~{round(rail_km)} km rail corridor" + (
+                    " (OSRM road ref)" if road_km else ""
+                )
+                pros = (
+                    "Check IRCTC or ConfirmTkt for live seat availability and exact fares."
+                    if is_india
+                    else "Check local rail operator or Rome2Rio for live timetables and fares."
+                )
+                destination_hub = (
+                    f"{dest_name} ({dest_stn})" if dest_stn else f"{dest_name} Station"
+                )
             options.append(
                 {
                     "id": f"{slugify(dest_id)}-train-est-{suffix}"[:64],
                     "mode": "train",
-                    "label": label,
-                    "operatorNote": (
-                        f"{origin} to {dest_name} · ~{round(rail_km)} km rail corridor"
-                        + (" (OSRM road ref)" if road_km else "")
-                    ),
+                    "label": option_label,
+                    "operatorNote": operator_note,
                     "departure": dep,
                     "arrival": f"{arr_h:02d}:{m:02d}",
                     "duration": f"{h}h {m}m",
-                    "costPerPersonRoundTrip": one_way * 2,
-                    "oneWayCost": one_way,
+                    "costPerPersonRoundTrip": final_one_way * 2,
+                    "oneWayCost": final_one_way,
                     "confidence": "estimated",
                     "available": True,
-                    "pros": (
-                        "Check IRCTC or ConfirmTkt for live seat availability and exact fares."
-                        if is_india
-                        else "Check local rail operator or Rome2Rio for live timetables and fares."
-                    ),
+                    "pros": pros,
                     "routePoints": [origin_coords, dest_coords],
                     "originHub": f"{origin} ({orig_stn})" if orig_stn else f"{origin} Station",
-                    "destinationHub": (
-                        f"{dest_name} ({dest_stn})" if dest_stn else f"{dest_name} Station"
-                    ),
+                    "destinationHub": destination_hub,
                     "source": self.label,
                     "retrievedAt": retrieved_at,
                     "bookingUrl": booking_url,
@@ -1169,7 +1215,15 @@ class EstimatedBusesProvider(ServiceProvider):
             dest_country_code=dest_country_code,
         ):
             return None
-        actual_road_km = float(road_km) if road_km and road_km > 20 else km * 1.28
+        guide = get_guide(dest_id, dest_name)
+        guide_road_km = (guide or {}).get("roadKm")
+        actual_road_km = (
+            float(road_km)
+            if road_km and road_km > 20
+            else float(guide_road_km)
+            if guide_road_km
+            else km * 1.28
+        )
         oc = (origin_country_code or resolve_country_code(origin_country) or "").upper()
         dc = (dest_country_code or resolve_country_code(dest_country) or "").upper()
         is_india = oc == "IN" and dc == "IN"
@@ -1179,13 +1233,18 @@ class EstimatedBusesProvider(ServiceProvider):
             "mid_tier": 2.8,
             "high_cost": 4.5,
         }[cost_tier(dc, dest_country)]
-        total_min = int(round(actual_road_km / 48.0 * 60))
+        guide_hours = float((guide or {}).get("roadDurationHours") or 0.0)
+        total_min = (
+            int(round(guide_hours * 60)) if guide_hours else int(round(actual_road_km / 48.0 * 60))
+        )
         h, m = divmod(max(60, total_min), 60)
         overnight = h >= 6
         dep = "22:00" if overnight else "07:00"
         arr_h = ((22 if overnight else 7) + h) % 24
         retrieved_at = now_iso()
         booking_url = _bus_booking_url(origin, dest_name, is_india)
+        route_note = str((guide or {}).get("roadRoute") or "").strip()
+        route_text = f" {route_note}" if route_note else ""
         prov = make_provenance(
             status="estimate",
             provider="Corridor est.",
@@ -1197,15 +1256,23 @@ class EstimatedBusesProvider(ServiceProvider):
                 else "Distance-based coach estimate. Check local coach operators or Rome2Rio for live fares."
             ),
         )
+        india_bands = [
+            (
+                "AC Seater Coach",
+                "seater",
+                _round50(220 + actual_road_km * (per_km * 0.8)),
+            ),
+            (
+                "Overnight AC Volvo Sleeper" if overnight else "Volvo Multi-Axle AC",
+                "volvo",
+                _round50(320 + actual_road_km * (per_km * 1.25)),
+            ),
+        ]
+        if overnight and guide:
+            # On long curated overnight routes, a sleeper Volvo is the more practical default.
+            india_bands = [india_bands[1], india_bands[0]]
         bands = (
-            [
-                ("AC Seater Coach", "seater", _round50(220 + actual_road_km * (per_km * 0.8))),
-                (
-                    "Overnight AC Volvo Sleeper" if overnight else "Volvo Multi-Axle AC",
-                    "volvo",
-                    _round50(320 + actual_road_km * (per_km * 1.25)),
-                ),
-            ]
+            india_bands
             if is_india
             else [("Intercity Coach", "coach", _round50(280 + actual_road_km * per_km))]
         )
@@ -1215,9 +1282,9 @@ class EstimatedBusesProvider(ServiceProvider):
                 "mode": "bus",
                 "label": label,
                 "operatorNote": (
-                    f"{origin} to {dest_name} · ~{round(actual_road_km)} km by road"
+                    f"{origin} to {dest_name} · ~{round(actual_road_km)} km by road{route_text}"
                     + (" (OSRM)" if road_km else "")
-                ),
+                )[:320],
                 "departure": dep,
                 "arrival": f"{arr_h:02d}:{m:02d}",
                 "duration": f"{h}h {m}m",
@@ -1229,7 +1296,7 @@ class EstimatedBusesProvider(ServiceProvider):
                     "Saves one stay night on 3+ day trips. Check redBus for live seats & fares."
                     if overnight and is_india
                     else "Direct road connection. Verify live fares before booking."
-                ),
+                )[:320],
                 "routePoints": [origin_coords, dest_coords],
                 "originHub": f"{origin} Bus Hub",
                 "destinationHub": f"{dest_name} Bus Stand",
@@ -1288,7 +1355,15 @@ class EstimatedCabsProvider(ServiceProvider):
             dest_country_code=dest_country_code,
         ):
             return None
-        actual_road_km = float(road_km) if road_km and road_km > 20 else km * 1.28
+        guide = get_guide(dest_id, dest_name)
+        guide_road_km = (guide or {}).get("roadKm")
+        actual_road_km = (
+            float(road_km)
+            if road_km and road_km > 20
+            else float(guide_road_km)
+            if guide_road_km
+            else km * 1.28
+        )
         per_km = {
             "india": 13.0,
             "budget_asia": 18.0,
@@ -1297,9 +1372,13 @@ class EstimatedCabsProvider(ServiceProvider):
         }[cost_tier(dest_country_code, dest_country)]
         car_round_trip = max(1800, actual_road_km * 2 * per_km)
         per_person = _round50(car_round_trip / max(1, min(4, travellers)))
-        total_min = int(round(actual_road_km / 52.0 * 60))
+        guide_hours = float((guide or {}).get("roadDurationHours") or 0.0)
+        total_min = (
+            int(round(guide_hours * 60)) if guide_hours else int(round(actual_road_km / 52.0 * 60))
+        )
         h, m = divmod(max(45, total_min), 60)
         retrieved_at = now_iso()
+        route_note = str((guide or {}).get("roadRoute") or "").strip()
         prov = make_provenance(
             status="estimate",
             provider="Corridor est.",
@@ -1315,9 +1394,10 @@ class EstimatedCabsProvider(ServiceProvider):
                     "label": "Private Hatchback / Sedan",
                     "operatorNote": (
                         f"Door-to-door ~{round(actual_road_km)} km"
+                        + (f" {route_note}" if route_note else "")
                         + (" (OSRM)" if road_km else "")
                         + " · split up to 4"
-                    ),
+                    )[:320],
                     "departure": "06:30",
                     "arrival": f"{(6 + h) % 24:02d}:{m:02d}",
                     "duration": f"{h}h {m}m",
@@ -1325,7 +1405,14 @@ class EstimatedCabsProvider(ServiceProvider):
                     "oneWayCost": round(per_person / 2),
                     "confidence": "estimated",
                     "available": True,
-                    "pros": "Flexible stops and door-to-door pickup.",
+                    "pros": (
+                        "Flexible stops and door-to-door pickup."
+                        + (
+                            " Long hill drive — break for tea and check weather."
+                            if guide_hours >= 10
+                            else ""
+                        )
+                    )[:320],
                     "routePoints": [origin_coords, dest_coords],
                     "originHub": f"Central {origin}",
                     "destinationHub": dest_name,
@@ -1821,6 +1908,12 @@ class EstimatedHotelsProvider(ServiceProvider):
     ) -> dict:
         check_in, check_out = _dates(start_date, max(1, days - 1), month=month)
         rates = country_stay_rates(dest_country_code, dest_country)
+        guide = get_guide(dest_id, dest_name)
+        guide_stays = {
+            str(item.get("style")): item
+            for item in (guide or {}).get("stays", [])
+            if item.get("style")
+        }
         tiers = [
             ("hostel", f"{dest_name} Social Hostel", rates["hostel"], "Budget"),
             ("guesthouse", f"{dest_name} Central Stay", rates["guesthouse"], "Balanced"),
@@ -1828,36 +1921,51 @@ class EstimatedHotelsProvider(ServiceProvider):
         ]
         url = _booking_url(dest_name, check_in, check_out, travellers)
         retrieved_at = now_iso()
+        guide_label = str((guide or {}).get("sourceLabel") or "").strip()
         prov = make_provenance(
             status="estimate",
-            provider="Regional est.",
+            provider="Curated guide + regional est." if guide_stays else "Regional est.",
             source=self.label,
             retrieved_at=retrieved_at,
-            disclaimer="Indicative regional nightly estimate. Set SERPAPI_API_KEY or LITEAPI_API_KEY for live rates.",
+            disclaimer=(
+                "Curated stay areas with indicative regional nightly rates. "
+                "Set SERPAPI_API_KEY or LITEAPI_API_KEY for live rates."
+                if guide_stays
+                else "Indicative regional nightly estimate. Set SERPAPI_API_KEY or LITEAPI_API_KEY for live rates."
+            ),
         )
-        hotels = [
-            {
-                "id": f"{slugify(dest_id)}-stay-{style}",
-                "style": style,
-                "name": name,
-                "area": dest_name,
-                "summary": "Indicative nightly budget. Set SERPAPI_API_KEY or LITEAPI_API_KEY for live rates.",
-                "costPerPersonPerNight": rate,
-                "confidence": "estimated",
-                "coords": {
-                    "lat": dest_coords["lat"] + idx * 0.006,
-                    "lng": dest_coords["lng"] + idx * 0.006,
-                },
-                "image": default_image,
-                "amenities": ["Indicative est.", comfort],
-                "comfort": comfort,
-                "source": self.label,
-                "retrievedAt": retrieved_at,
-                "bookingUrl": url,
-                "provenance": prov,
-            }
-            for idx, (style, name, rate, comfort) in enumerate(tiers)
-        ]
+        hotels = []
+        for idx, (style, name, rate, comfort) in enumerate(tiers):
+            guided = guide_stays.get(style) or {}
+            offset = guided.get("offset") or (0.006, 0.006)
+            lat = dest_coords["lat"] + float(offset[0]) + (0 if guided else idx * 0.006)
+            lng = dest_coords["lng"] + float(offset[1]) + (0 if guided else idx * 0.006)
+            summary = str(
+                guided.get("summary")
+                or (
+                    f"{dest_name} base with an indicative regional nightly rate. "
+                    "Set SERPAPI_API_KEY or LITEAPI_API_KEY for live rates."
+                )
+            )[:320]
+            hotels.append(
+                {
+                    "id": f"{slugify(dest_id)}-stay-{style}",
+                    "style": style,
+                    "name": str(guided.get("name") or name)[:120],
+                    "area": str(guided.get("area") or dest_name)[:120],
+                    "summary": summary,
+                    "costPerPersonPerNight": rate,
+                    "confidence": "estimated",
+                    "coords": {"lat": lat, "lng": lng},
+                    "image": default_image,
+                    "amenities": list(guided.get("amenities") or ["Indicative est.", comfort])[:8],
+                    "comfort": str(guided.get("comfort") or comfort)[:40],
+                    "source": guide_label if guided and guide_label else self.label,
+                    "retrievedAt": retrieved_at,
+                    "bookingUrl": url,
+                    "provenance": prov,
+                }
+            )
         return {
             "hotels": hotels,
             "source": self.label,

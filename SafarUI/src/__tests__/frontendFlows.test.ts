@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import { executeUiAction } from '../actions/uiActionRegistry';
 import { resolveDisplayEndpoint } from '../components/TransitTicket';
 import { getResearchStepMeta } from '../components/ResearchStrip';
-import { BookingPreviewSchema, ProvenanceSchema, type WorkspaceStateSnapshot } from '../schemas/events';
+import {
+  BookingPreviewSchema,
+  DestinationProfileSchema,
+  PatchDestinationMetaPayloadSchema,
+  ProvenanceSchema,
+  type WorkspaceStateSnapshot,
+} from '../schemas/events';
 import { SafarApiClient } from '../services/apiClient';
 import { detectBudgetConflict, formatINR } from '../services/budget';
 import { useSafarStore } from '../store/useSafarStore';
@@ -270,4 +276,70 @@ test('SafarApiClient.syncSnapshot serializes and coalesces overlapping PUT reque
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('DestinationProfileSchema and meta patch preserve route guidance, notes and preferences', () => {
+  const guidance = {
+    summary: 'Manali has no railway station. Take an overnight bus or fly to KUU.',
+    railNote: 'Train to Chandigarh (CDG), then taxi/bus.',
+    airNote: 'Fly to Kullu-Bhuntar (KUU).',
+    roadNote: '~540 km via Chandigarh-Bilaspur-Mandi.',
+  };
+  const parsedPatch = PatchDestinationMetaPayloadSchema.parse({
+    destinationId: 'manali',
+    routeGuidance: guidance,
+    travelNotes: ['Try Himachali dham.'],
+    planningNotes: ['I have assumed February for this plan.'],
+    localFoodNote: 'Try Himachali dham.',
+    preferredTransportMode: 'bus',
+    preferredStayStyle: 'guesthouse',
+  });
+  assert.equal(parsedPatch.routeGuidance?.railNote, guidance.railNote);
+  assert.deepEqual(parsedPatch.planningNotes, ['I have assumed February for this plan.']);
+
+  const parsedProfile = DestinationProfileSchema.parse({
+    id: 'manali',
+    name: 'Manali',
+    region: 'Himachal Pradesh',
+    country: 'India',
+    countryCode: 'IN',
+    coords: { lat: 32.2396, lng: 77.1887 },
+    coordLabel: '32.24 N, 77.19 E',
+    tagline: 'Deodar forests and Old Manali cafes.',
+    heroImage: '/images/destination-default.svg',
+    galleryImages: [],
+    idealFor: ['Mountains'],
+    distanceFromDelhiKm: 400,
+    typicalWeekendBudget: 9000,
+    defaultDays: 4,
+    bestMonths: ['February', 'March'],
+    weather: {
+      default: {
+        monthLabel: 'February (est.)',
+        tempLow: 4,
+        tempHigh: 14,
+        summary: 'Cold nights.',
+        crowdNote: 'Check snow advisories.',
+        confidence: 'estimated',
+      },
+    },
+    localFoodNote: 'Try Himachali dham.',
+    dietaryNote: 'Ask venues.',
+    accessibilityNote: 'Hill steps.',
+    transportOptions: [],
+    stayOptions: [],
+    experiences: [],
+    packingBase: [],
+    keywords: ['manali'],
+    visualCue: 'Researched via Wikipedia',
+    isDynamic: true,
+    routeGuidance: guidance,
+    travelNotes: ['Try Himachali dham.'],
+    planningNotes: ['I have assumed February for this plan.'],
+    preferredTransportMode: 'bus',
+    preferredStayStyle: 'guesthouse',
+  });
+  assert.equal(parsedProfile.routeGuidance?.summary, guidance.summary);
+  assert.equal(parsedProfile.preferredTransportMode, 'bus');
+  assert.deepEqual(parsedProfile.planningNotes, ['I have assumed February for this plan.']);
 });

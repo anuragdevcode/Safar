@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock3, CreditCard, Compass, FileUp } from 'lucide-react';
+import { CheckCircle2, Clock3, CreditCard, Compass, FileUp, Route } from 'lucide-react';
 import type {
   BookingPreview,
   ConfirmationRequest,
@@ -181,6 +181,44 @@ export function TicketsView({
           Sandbox test fares detected. Values shown below are test-environment quotes — verify live pricing on the booking links before purchasing.
         </div>
       )}
+
+      {destination.routeGuidance &&
+        (destination.routeGuidance.summary ||
+          destination.routeGuidance.railNote ||
+          destination.routeGuidance.airNote ||
+          destination.routeGuidance.roadNote) && (
+          <div className="space-y-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]/70 p-4">
+            <p className="flex items-center gap-2 font-eyebrow text-[var(--color-muted)]">
+              <Route className="h-3.5 w-3.5" aria-hidden="true" />
+              ROUTE REALITY
+            </p>
+            {destination.routeGuidance.summary && (
+              <p className="text-[0.875rem] text-[var(--color-ink)]">
+                {destination.routeGuidance.summary}
+              </p>
+            )}
+            <div className="grid gap-2 text-[0.8125rem] text-[var(--color-ink-secondary)] sm:grid-cols-3">
+              {destination.routeGuidance.roadNote && (
+                <p>
+                  <span className="font-medium text-[var(--color-ink)]">Road: </span>
+                  {destination.routeGuidance.roadNote}
+                </p>
+              )}
+              {destination.routeGuidance.railNote && (
+                <p>
+                  <span className="font-medium text-[var(--color-ink)]">Rail: </span>
+                  {destination.routeGuidance.railNote}
+                </p>
+              )}
+              {destination.routeGuidance.airNote && (
+                <p>
+                  <span className="font-medium text-[var(--color-ink)]">Air: </span>
+                  {destination.routeGuidance.airNote}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
 
       {/* Untouched TransitTicket Pass + Mode Selector */}
       <TransitTicket

@@ -214,6 +214,13 @@ export const WeatherProfileSchema = z.object({
   provenance: ProvenanceSchema.optional(),
 });
 
+export const RouteGuidanceSchema = z.object({
+  summary: z.string().max(700).optional(),
+  railNote: z.string().max(500).optional(),
+  airNote: z.string().max(500).optional(),
+  roadNote: z.string().max(500).optional(),
+});
+
 export const DestinationProfileSchema = z.object({
   id: z.string().min(1).max(120),
   name: z.string().min(1).max(120),
@@ -255,6 +262,11 @@ export const DestinationProfileSchema = z.object({
   pricingSummary: z.record(z.string(), CapabilityPricingSummarySchema).optional(),
   pricingExpiresAt: z.string().max(80).optional(),
   photoAttribution: z.string().max(240).optional(),
+  routeGuidance: RouteGuidanceSchema.optional(),
+  travelNotes: z.array(z.string().max(500)).max(8).optional(),
+  planningNotes: z.array(z.string().max(300)).max(5).optional(),
+  preferredTransportMode: TransportModeSchema.optional(),
+  preferredStayStyle: StayStyleSchema.optional(),
 });
 
 export const ItineraryStopSchema = z.object({
@@ -488,6 +500,14 @@ export const PatchDestinationMetaPayloadSchema = z.object({
   countryCode: z.string().max(8).optional(),
   photoAttribution: z.string().max(240).optional(),
   bestMonths: z.array(z.string().max(30)).max(12).optional(),
+  routeGuidance: RouteGuidanceSchema.optional(),
+  travelNotes: z.array(z.string().max(500)).max(8).optional(),
+  planningNotes: z.array(z.string().max(300)).max(5).optional(),
+  localFoodNote: z.string().max(400).optional(),
+  dietaryNote: z.string().max(400).optional(),
+  accessibilityNote: z.string().max(400).optional(),
+  preferredTransportMode: TransportModeSchema.optional(),
+  preferredStayStyle: StayStyleSchema.optional(),
 });
 
 export const HighlightCardPayloadSchema = z.object({

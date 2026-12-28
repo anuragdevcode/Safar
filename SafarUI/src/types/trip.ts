@@ -170,6 +170,13 @@ export interface WeatherProfile {
   provenance?: Provenance;
 }
 
+export interface RouteGuidance {
+  summary?: string;
+  railNote?: string;
+  airNote?: string;
+  roadNote?: string;
+}
+
 export interface DestinationProfile {
   id: string;
   name: string;
@@ -204,6 +211,11 @@ export interface DestinationProfile {
   pricingSummary?: Record<string, CapabilityPricingSummary>;
   pricingExpiresAt?: string;
   photoAttribution?: string;
+  routeGuidance?: RouteGuidance;
+  travelNotes?: string[];
+  planningNotes?: string[];
+  preferredTransportMode?: TransportMode;
+  preferredStayStyle?: StayStyle;
 }
 
 export interface ResearchStep {

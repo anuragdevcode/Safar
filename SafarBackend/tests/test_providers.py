@@ -234,6 +234,63 @@ def test_dynamic_destination_end_to_end_and_persistence(client):
     assert follow[-1]["status"] == "idle"
 
 
+def test_manali_benchmark_plan_uses_curated_route_and_rich_itinerary(client):
+    snap = _session(client)
+    events = _send(client, snap, "Plan me 4 four day trip from Delhi to Manali for 4 people")
+    profile = _action(events, "setDestination")["destination"]
+
+    # Honest route reality: Manali has no railway station, so rail goes to a real railhead.
+    guidance = profile["routeGuidance"]
+    assert "no railway station" in guidance["summary"].lower()
+    assert all(
+        "Manali Station" not in str(t["destinationHub"]) for t in profile["transportOptions"]
+    )
+    rail = next(t for t in profile["transportOptions"] if t["mode"] == "train")
+    assert "Chandigarh" in rail["destinationHub"] and "taxi/bus" in rail["destinationHub"]
+    assert "no railway station" in rail["operatorNote"].lower()
+    bus = next(o for o in profile["transportOptions"] if o["mode"] == "bus")
+    assert "Chandigarh" in bus["operatorNote"] or "Bilaspur" in bus["operatorNote"]
+    flight = next(o for o in profile["transportOptions"] if o["mode"] == "flight")
+    assert "KUU" in flight["destinationHub"] and "taxi" in flight["destinationHub"].lower()
+
+    # Curated stays and real POIs replace generic placeholders.
+    stay_names = {s["name"] for s in profile["stayOptions"]}
+    assert "Old Manali Hostel" in stay_names and "Mall Road Guesthouse" in stay_names
+    assert all(s["area"] != "Manali" for s in profile["stayOptions"])
+    assert len(profile["experiences"]) >= 6
+    titles = " | ".join(e["title"] for e in profile["experiences"])
+    assert "Hadimba Devi Temple" in titles and "Solang Valley" in titles
+    assert "Manali heritage walk" not in titles
+
+    patch = _action(events, "updateTripDetails")
+    assert patch["transportMode"] == "bus"
+    assert patch["stayStyle"] == "guesthouse"
+    assert patch["budgetPerPerson"] == 9000
+
+    meta = _action(events, "patchDestinationMeta")
+    assert meta["routeGuidance"]["summary"] == guidance["summary"]
+    assert any("assumed February" in note for note in meta["planningNotes"])
+
+    stops = _action(events, "generateItineraryView")["stops"]
+    assert len(stops) >= 8
+    assert stops[-1]["day"] == 4 and stops[-1]["category"] == "transit"
+    experience_stops = [s for s in stops if s.get("experienceId")]
+    assert len(experience_stops) >= 5
+    assert len({s["day"] for s in experience_stops}) >= 3
+    assert all("Manali Station" not in s["title"] for s in stops)
+    assert "return" not in stops[0]["note"].lower()
+
+    reply = _action_message(events)
+    assert "assumed February" in reply["text"]
+    assert "no railway station" in reply["text"].lower()
+    assert "Hadimba" in reply["text"]
+    assert reply["quickPrompts"]
+
+
+def _action_message(events):
+    return next(e for e in events if e.get("type") == "agent.message.complete")
+
+
 def test_services_endpoint_config_flags_and_mcp_never_leak_secrets(client, monkeypatch):
     monkeypatch.setenv("DUFFEL_API_KEY", "duffel_test_super-secret-token")
     monkeypatch.setenv("SERPAPI_API_KEY", "another-secret")
@@ -900,9 +957,7 @@ def test_resolve_travel_dates_respects_requested_month():
     assert out_dec_early == "2026-12-15"
 
     # Explicit valid future start_date still takes precedence.
-    out_exp, ret_exp = pricing.resolve_travel_dates(
-        "2027-03-04", 2, month="February", today=ref
-    )
+    out_exp, ret_exp = pricing.resolve_travel_dates("2027-03-04", 2, month="February", today=ref)
     assert (out_exp, ret_exp) == ("2027-03-04", "2027-03-06")
 
     # Past start_date is ignored and falls back to requested month.

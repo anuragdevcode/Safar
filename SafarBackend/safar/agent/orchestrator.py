@@ -89,18 +89,35 @@ def _clean_provenance(prov):
         cleaned["currencyOriginal"] = cleaned["currencyOriginal"][:12]
     if "priceOriginal" in cleaned:
         val = cleaned["priceOriginal"]
-        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or val < 0:
+        if (
+            not isinstance(val, (int, float))
+            or isinstance(val, bool)
+            or not math.isfinite(val)
+            or val < 0
+        ):
             cleaned.pop("priceOriginal", None)
     if "fxRate" in cleaned:
         val = cleaned["fxRate"]
-        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or val <= 0:
+        if (
+            not isinstance(val, (int, float))
+            or isinstance(val, bool)
+            or not math.isfinite(val)
+            or val <= 0
+        ):
             cleaned.pop("fxRate", None)
     return cleaned
 
 
 def _sanitize_booking_preview(draft: dict) -> dict:
     """Guarantee BookingPreview conforms to SafarUI Zod schema (no null optional provenance keys)."""
-    safe_amount = lambda v: max(0, int(round(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else 0  # noqa: E731
+
+    def safe_amount(v):
+        return (
+            max(0, int(round(v)))
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            else 0
+        )
+
     items = []
     for raw_item in (draft.get("items") or [])[:30]:
         item = {
@@ -165,23 +182,28 @@ def revise(s, d):
                 typical = int(new_dest.get("typicalWeekendBudget") or 5000)
                 t.budgetPerPerson = max(500, min(500000, typical))
             if d.transportMode is None:
-                is_intl = (
-                    (new_dest.get("countryCode") or "").upper() not in ("", "IN")
-                    or (new_dest.get("country") or "India").lower() != "india"
-                )
+                is_intl = (new_dest.get("countryCode") or "").upper() not in ("", "IN") or (
+                    new_dest.get("country") or "India"
+                ).lower() != "india"
                 avail_opts = [
                     o
                     for o in (new_dest.get("transportOptions") or [])
                     if o.get("available", True) is not False
                 ]
                 flight_opt = next((o for o in avail_opts if o.get("mode") == "flight"), None)
+                preferred_mode = new_dest.get("preferredTransportMode")
                 if is_intl and flight_opt:
                     t.transportMode = "flight"
+                elif preferred_mode and any(o.get("mode") == preferred_mode for o in avail_opts):
+                    t.transportMode = preferred_mode
                 elif avail_opts and not any(o.get("mode") == t.transportMode for o in avail_opts):
                     t.transportMode = avail_opts[0]["mode"]
             if d.stayStyle is None:
                 stay_opts = new_dest.get("stayOptions") or []
-                if stay_opts and not any(o.get("style") == t.stayStyle for o in stay_opts):
+                preferred_stay = new_dest.get("preferredStayStyle")
+                if preferred_stay and any(o.get("style") == preferred_stay for o in stay_opts):
+                    t.stayStyle = preferred_stay
+                elif stay_opts and not any(o.get("style") == t.stayStyle for o in stay_opts):
                     t.stayStyle = stay_opts[0]["style"]
     if d.month and d.month != t.month:
         t.startDate = None
@@ -225,7 +247,29 @@ def revise(s, d):
             ),
         )
         if changing:
-            selected = [a["id"] for a in recommended[: min(3, t.days * 2)]]
+            limit = min(len(recommended), max(3, min(8, t.days + 2)))
+            by_day: dict[int, list[dict]] = {}
+            for item in recommended:
+                by_day.setdefault(max(1, int(item.get("dayHint") or 1)), []).append(item)
+            picked: list[dict] = []
+            while len(picked) < limit:
+                progressed = False
+                for day in range(1, t.days + 1):
+                    candidate = next((a for a in by_day.get(day, []) if a not in picked), None)
+                    if candidate is not None:
+                        picked.append(candidate)
+                        progressed = True
+                        if len(picked) >= limit:
+                            break
+                if not progressed:
+                    break
+            if len(picked) < limit:
+                for a in recommended:
+                    if a not in picked:
+                        picked.append(a)
+                        if len(picked) >= limit:
+                            break
+            selected = [a["id"] for a in picked]
         elif d.interests:
             for interest in d.interests:
                 item = next((a for a in recommended if a["category"] == interest), None)
@@ -297,7 +341,13 @@ def _tier_from_items(result: dict) -> str:
     return "live_priced" if result.get("livePriced") else "catalog"
 
 
-def _meta_patch(dest: dict, *, weather: dict | None = None, month: str | None = None) -> dict:
+def _meta_patch(
+    dest: dict,
+    *,
+    weather: dict | None = None,
+    month: str | None = None,
+    planning_notes: list[str] | None = None,
+) -> dict:
     patch: dict = {"destinationId": dest["id"]}
     for key in (
         "tagline",
@@ -309,9 +359,18 @@ def _meta_patch(dest: dict, *, weather: dict | None = None, month: str | None = 
         "countryCode",
         "photoAttribution",
         "bestMonths",
+        "routeGuidance",
+        "travelNotes",
+        "localFoodNote",
+        "dietaryNote",
+        "accessibilityNote",
+        "preferredTransportMode",
+        "preferredStayStyle",
     ):
         if dest.get(key) is not None:
             patch[key] = str(dest[key])[:240] if key == "photoAttribution" else dest[key]
+    if planning_notes:
+        patch["planningNotes"] = [str(n)[:240] for n in planning_notes[:5]]
     if dest.get("galleryImages"):
         patch["gallery"] = dest["galleryImages"]
     if isinstance(weather, dict):
@@ -320,6 +379,31 @@ def _meta_patch(dest: dict, *, weather: dict | None = None, month: str | None = 
         else:
             patch["weather"] = weather
     return patch
+
+
+def _quick_prompts(dest: dict, t: Trip, acts: list[dict]) -> list[str]:
+    """Short, useful follow-ups tailored to the current destination and route."""
+    route = dest.get("routeGuidance") or {}
+    prompts: list[str] = []
+    if acts:
+        prompts.append("Show day-by-day itinerary")
+    modes = [
+        o.get("mode")
+        for o in (dest.get("transportOptions") or [])
+        if o.get("available", True) is not False
+    ]
+    if route.get("railNote") and "train" in modes:
+        prompts.append("Explain the nearest rail option")
+    elif "bus" in modes and "cab" in modes:
+        prompts.append("Compare bus vs cab")
+    elif "flight" in modes:
+        prompts.append("Compare flight vs train")
+    prompts.append(f"Check {t.month} weather")
+    if dest.get("routeGuidance") or dest.get("travelNotes"):
+        prompts.append("What should we pack?")
+    else:
+        prompts.append("Make it cheaper")
+    return list(dict.fromkeys(prompts))[:4]
 
 
 class Agent:
@@ -636,9 +720,7 @@ class Agent:
 
         # Isolated partial-failure execution: one failing provider never aborts the other lookups.
         weather = None
-        tasks = [
-            asyncio.create_task(lookup(k, name, args)) for k, (_, name, args) in jobs.items()
-        ]
+        tasks = [asyncio.create_task(lookup(k, name, args)) for k, (_, name, args) in jobs.items()]
         try:
             for completed in asyncio.as_completed(tasks):
                 key, data, err = await completed
@@ -967,10 +1049,10 @@ class Agent:
         resolved_month_for_query = None
         if query_name:
             await self.status("researching", f"Researching {query_name} across services")
-            changing_query = (
-                not s.trip.destinationId or slugify(query_name) != s.trip.destinationId
+            changing_query = not s.trip.destinationId or slugify(query_name) != s.trip.destinationId
+            resolved_month_for_query = d.month or (
+                s.trip.month if not changing_query else s.trip.month
             )
-            resolved_month_for_query = d.month or (s.trip.month if not changing_query else s.trip.month)
             raw_start = d.startDate if changing_query else (d.startDate or s.trip.startDate)
             resolved_start = research.resolve_month_date(resolved_month_for_query, raw_start)
             resolved = await self._call_tool(
@@ -1186,12 +1268,31 @@ class Agent:
                     register_destination(updated)
                     await self.db.save_destination(updated)
                     dest = updated
+                notes = []
+                if changing and d.month is None and d.startDate is None:
+                    notes.append(
+                        f"I’ve assumed {t.month} for this plan — tell me if you want another month."
+                    )
+                has_live_quote = any(
+                    is_truly_live(item)
+                    for item in (live_options or []) + (live_hotels or [])
+                    if isinstance(item, dict)
+                )
+                if is_dynamic and not has_live_quote:
+                    notes.append(
+                        "Transport, stay and entry figures are indicative estimates; verify with operators before booking."
+                    )
                 await self.action(
-                    "patchDestinationMeta", **_meta_patch(dest, weather=weather, month=t.month)
+                    "patchDestinationMeta",
+                    **_meta_patch(dest, weather=weather, month=t.month, planning_notes=notes),
                 )
         transit, stay, acts = choices(t, transport_options=live_options, stay_options=live_hotels)
         live_patch = {}
-        if transit.get("available", True) is not False and transit.get("mode") and transit["mode"] != t.transportMode:
+        if (
+            transit.get("available", True) is not False
+            and transit.get("mode")
+            and transit["mode"] != t.transportMode
+        ):
             t.transportMode = transit["mode"]
             live_patch["transportMode"] = transit["mode"]
         if stay.get("style") and stay["style"] != t.stayStyle:
@@ -1334,6 +1435,7 @@ class Agent:
                     ]
                 )
             )
+            preference_question = ""
             if intro:
                 summary = f"{dest['name']} works well in {', '.join(dest['bestMonths'][:3])}. How many people are travelling?"
             elif focus and d.task == "details":
@@ -1355,9 +1457,25 @@ class Agent:
             elif d.interests or d.add:
                 summary += " Picks include " + ", ".join(a["title"] for a in acts[:4]) + "."
             elif d.travellers or d.month:
-                summary += " Which do you prefer, local food, trekking or quieter stops?"
+                preference_question = " Which do you prefer, local food, trekking or quieter stops?"
             if kind == "inspiration.submit":
                 summary = "This is a possible match based on the filename or link text. " + summary
+            if changing and d.month is None and d.startDate is None and not intro:
+                summary += f" I’ve assumed {t.month} — tell me if you want another month."
+            route_summary = str((dest.get("routeGuidance") or {}).get("summary") or "").strip()
+            if route_summary and not intro and (changing or d.transportMode or view == "tickets"):
+                summary += " " + route_summary
+            if changing and acts and not intro:
+                ordered_acts = sorted(
+                    acts,
+                    key=lambda a: (
+                        t.selectedExperienceIds.index(a["id"])
+                        if a["id"] in t.selectedExperienceIds
+                        else 999
+                    ),
+                )
+                picks = ", ".join(a["title"] for a in ordered_acts[:3])
+                summary += f" Highlight picks: {picks}."
             if d.transportMode and d.transportMode != t.transportMode:
                 summary += f" I have no {d.transportMode} option for this route."
             if transit.get("available") is False:
@@ -1388,7 +1506,9 @@ class Agent:
                 summary += " " + dest["accessibilityNote"]
             if d.dietary and d.dietary != "No restriction":
                 summary += " " + dest["dietaryNote"]
-            await self.reply(summary, request=text)
+            if preference_question and not intro:
+                summary += preference_question
+            await self.reply(summary, prompts=_quick_prompts(dest, t, acts), request=text)
         self.last_snapshot = {
             **s.model_dump(),
             "phase": changes.get("phase", s.phase),

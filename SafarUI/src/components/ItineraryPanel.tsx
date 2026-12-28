@@ -8,6 +8,8 @@ import {
   Plus,
   CheckCircle2,
   Clock3,
+  Route,
+  Info,
 } from 'lucide-react';
 import type {
   BudgetBreakdown,
@@ -119,6 +121,23 @@ export function ItineraryPanel({
           Open travel document
         </button>
       </div>
+
+      {(destination.planningNotes?.length || destination.routeGuidance?.summary) && (
+        <div className="space-y-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]/70 p-4 text-[0.8125rem] text-[var(--color-ink-secondary)]">
+          {destination.planningNotes?.map((note) => (
+            <p key={note} className="flex items-start gap-2">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--color-forest-text)]" aria-hidden="true" />
+              <span>{note}</span>
+            </p>
+          ))}
+          {destination.routeGuidance?.summary && (
+            <p className="flex items-start gap-2">
+              <Route className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" aria-hidden="true" />
+              <span>{destination.routeGuidance.summary}</span>
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Realistic mode-distinct transit pass */}
       <TransitTicket

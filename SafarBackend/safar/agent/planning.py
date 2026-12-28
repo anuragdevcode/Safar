@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from ..models import Trip
 from .providers import get_destination
+from .providers.guides import get_guide
 
 _PROVENANCE_SEVERITY = {
     "live": 0,
@@ -69,7 +70,9 @@ def item_provenance(item: dict | None, *, default_source: str = "Safar estimate"
         cleaned = {
             k: v
             for k, v in raw.items()
-            if not (k in ("currencyOriginal", "priceOriginal", "fxRate", "disclaimer") and v is None)
+            if not (
+                k in ("currencyOriginal", "priceOriginal", "fxRate", "disclaimer") and v is None
+            )
         }
         return {
             **cleaned,
@@ -404,6 +407,7 @@ def itinerary(
     experiences: list[dict] | None = None,
 ):
     dest = _require_dest(t.destinationId)
+    guide = get_guide(t.destinationId, dest.get("name")) or {}
     transit, stay, activities = choices(
         t,
         transport_options=transport_options,
@@ -479,12 +483,14 @@ def itinerary(
                 finish = begin + minutes(a["duration"])
                 if (
                     finish + transfer(a["coords"], end if day == t.days else stay["coords"]) > limit
-                    or begin > target + 60
+                    or begin > target + 300
                 ):
                     continue
                 candidates.append(
                     (
-                        begin + travel // 2 + max(0, a.get("dayHint", 1) - day) * 360,
+                        abs(begin - target)
+                        + travel // 2
+                        + abs(int(a.get("dayHint") or 1) - day) * 300,
                         begin,
                         finish,
                         travel,
@@ -522,7 +528,10 @@ def itinerary(
             time=back,
             title="Return to " + t.origin,
             area=transit["destinationHub"],
-            note="Proposed departure. Check return schedules before booking.",
+            note=(
+                (str(guide.get("returnNote")).strip() + " " if guide.get("returnNote") else "")
+                + "Proposed departure. Check return schedules before booking."
+            )[:400],
             duration=transit["duration"] if transit["duration"] != "0m" else "1h",
             costPerPerson=transit["oneWayCost"],
             category="transit",
