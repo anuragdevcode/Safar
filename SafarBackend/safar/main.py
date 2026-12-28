@@ -533,14 +533,14 @@ async def intents(frame: RequestTurn, user: Owner):
 @app.websocket("/ws/safar")
 async def socket(ws: WebSocket, sessionId: str):
     token = ws.cookies.get(COOKIE)
-    if (
-        not token
-        or not _is_origin_allowed(ws.headers.get("origin"), ws)
-        or await is_authenticated_ws(ws) is None
-    ):
+    if not token or not _is_origin_allowed(ws.headers.get("origin"), ws):
         return await ws.close(code=1008)
     user = digest(token)
-    if not await app.state.db.session(sessionId, user):
+    auth_user, initial_snapshot = await asyncio.gather(
+        is_authenticated_ws(ws),
+        app.state.db.session(sessionId, user),
+    )
+    if auth_user is None or not initial_snapshot:
         return await ws.close(code=1008)
     await ws.accept()
     tasks = set()
@@ -602,14 +602,14 @@ async def socket(ws: WebSocket, sessionId: str):
 async def voice_socket(ws: WebSocket, sessionId: str):
     """Dual-brain voice harness WebSocket (binary Int16 PCM + JSON control/events)."""
     token = ws.cookies.get(COOKIE)
-    if (
-        not token
-        or not _is_origin_allowed(ws.headers.get("origin"), ws)
-        or await is_authenticated_ws(ws) is None
-    ):
+    if not token or not _is_origin_allowed(ws.headers.get("origin"), ws):
         return await ws.close(code=1008)
     user = digest(token)
-    if not await app.state.db.session(sessionId, user):
+    auth_user, initial_snapshot = await asyncio.gather(
+        is_authenticated_ws(ws),
+        app.state.db.session(sessionId, user),
+    )
+    if auth_user is None or not initial_snapshot:
         return await ws.close(code=1008)
     await ws.accept()
 
@@ -634,7 +634,9 @@ async def voice_socket(ws: WebSocket, sessionId: str):
         user=user,
         active_registry=app.state.active,
     )
-    await harness.init()
+    await harness.init(
+        initial_snapshot=initial_snapshot if isinstance(initial_snapshot, dict) else None
+    )
     try:
         while True:
             packet = await ws.receive()
@@ -658,8 +660,8 @@ async def voice_socket(ws: WebSocket, sessionId: str):
                     raise ValueError()
                 if data.get("type") == "sync_snapshot" and isinstance(data.get("snapshot"), dict):
                     snap = Snapshot.model_validate(data["snapshot"])
-                    if snap.sessionId == sessionId and await app.state.db.sync(snap):
-                        harness.update_snapshot(snap.model_dump())
+                    if snap.sessionId == sessionId:
+                        harness.apply_client_snapshot(snap)
                     continue
                 await harness.handle_client_message(data)
             except HTTPException:

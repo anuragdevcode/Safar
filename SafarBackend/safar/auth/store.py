@@ -90,6 +90,36 @@ class AuthStore:
             )
         return self._user_dict(user_id, guest_email, clean_name, "guest")
 
+    def create_guest_session(self, token: str, ttl_hours: int, name: str = "Demo Guest") -> dict:
+        """Create the isolated guest user and its session in one DB transaction."""
+        now = int(time.time())
+        user_id = f"gst_{uuid4().hex[:16]}"
+        guest_email = f"guest-{uuid4().hex[:12]}@demo.safar.local"
+        pw_hash = hash_password(secrets.token_urlsafe(24))
+        clean_name = name.strip() or "Demo Guest"
+        with self.engine.begin() as db:
+            db.execute(
+                self.upsert(auth_users).values(
+                    id=user_id,
+                    email=guest_email,
+                    name=clean_name,
+                    role="guest",
+                    password_hash=pw_hash,
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            db.execute(
+                self.upsert(auth_sessions).values(
+                    token_hash=digest_token(token),
+                    user_id=user_id,
+                    expires_at=now + ttl_hours * 3600,
+                    created_at=now,
+                )
+            )
+        return self._user_dict(user_id, guest_email, clean_name, "guest")
+
     def upsert_user(
         self, email: str, password: str, *, name: str = "Traveller", role: str = "guest"
     ) -> dict:

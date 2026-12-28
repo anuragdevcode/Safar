@@ -27,6 +27,7 @@ class JobManager:
         on_complete: Callable[[dict[str, Any]], Awaitable[None]],
         on_agent_event: Callable[[dict[str, Any]], Awaitable[None]],
         on_snapshot_updated: Callable[[dict[str, Any]], None] | None = None,
+        before_deep_job: Callable[[], Awaitable[None]] | None = None,
         active_registry: dict[str, tuple] | None = None,
         runner: DeepRunner | None = None,
         db: Any = None,
@@ -38,6 +39,7 @@ class JobManager:
         self._on_complete = on_complete
         self._on_agent_event = on_agent_event
         self._on_snapshot_updated = on_snapshot_updated
+        self._before_deep_job = before_deep_job
         self._active_registry = active_registry
         self._runner = runner
         self._db = db
@@ -147,6 +149,8 @@ class JobManager:
     ) -> tuple[str, bool]:
         if self._db is None or not self._session_id or not self._user:
             raise RuntimeError("No Safar session attached to voice job manager.")
+        if self._before_deep_job is not None:
+            await self._before_deep_job()
         raw_snap = await self._db.session(self._session_id, self._user)
         if not raw_snap:
             raise RuntimeError("Safar session expired.")

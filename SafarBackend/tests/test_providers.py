@@ -1088,3 +1088,79 @@ def test_planning_worst_provenance_omits_null_disclaimer_and_keeps_9_keys():
         "disclaimer" not in item["provenance"] or isinstance(item["provenance"]["disclaimer"], str)
         for item in pv["items"]
     )
+
+def test_manali_guide_skips_redundant_road_and_best_month_lookups(monkeypatch):
+    import importlib
+
+    pool_module = importlib.import_module("safar.agent.providers.pool")
+
+    async def fail_lookup(*_args, **_kwargs):
+        raise AssertionError("curated guide supplies this value")
+
+    monkeypatch.setattr(pool_module, "_driving_distance_km", fail_lookup)
+    monkeypatch.setattr(pool_module, "_compute_best_months", fail_lookup)
+    profile = asyncio.run(
+        ServicesPool().build_destination_profile(
+            "Manali", origin="Delhi", days=3, travellers=4, month="February"
+        )
+    )
+    assert profile is not None
+    assert profile["id"] == "manali"
+    assert "September" in profile["bestMonths"]
+
+
+def test_unknown_origin_and_destination_geocodes_start_concurrently(monkeypatch):
+    async def run():
+        both_started = asyncio.Event()
+        started: set[str] = set()
+
+        async def fake_execute(capability, **kwargs):
+            if capability != "geocode":
+                return None
+            query = str(kwargs.get("query"))
+            started.add(query)
+            if len(started) >= 2:
+                both_started.set()
+            try:
+                await asyncio.wait_for(both_started.wait(), timeout=1.0)
+            except TimeoutError as exc:
+                raise AssertionError("origin and destination geocodes ran sequentially") from exc
+            if query == "Nowhere City":
+                return {
+                    "id": "nowhere-city",
+                    "name": "Nowhere City",
+                    "region": "Test Region",
+                    "country": "India",
+                    "countryCode": "IN",
+                    "coords": {"lat": 12.3, "lng": 45.6},
+                    "source": "Fake geocoder",
+                }
+            return {
+                "id": "test-destination",
+                "name": "Test Destination",
+                "region": "Test Region",
+                "country": "India",
+                "countryCode": "IN",
+                "coords": {"lat": 13.4, "lng": 46.7},
+                "source": "Fake geocoder",
+            }
+
+        async def fake_images(**_kwargs):
+            return {
+                "images": ["https://example.test/hero.jpg"],
+                "summary": "A test destination.",
+                "source": "Fake images",
+                "photoAttribution": "Fake attribution",
+            }
+
+        pool = ServicesPool()
+        monkeypatch.setattr(pool, "execute", fake_execute)
+        monkeypatch.setattr(pool, "gather_images", fake_images)
+        profile = await pool.build_destination_profile(
+            "Test Destination", origin="Nowhere City", days=2, travellers=2
+        )
+        assert profile is not None
+        assert profile["distanceFromOriginKm"] > 0
+        assert started == {"Test Destination", "Nowhere City"}
+
+    asyncio.run(run())

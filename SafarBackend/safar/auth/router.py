@@ -178,10 +178,9 @@ def create_auth_router() -> APIRouter:
                 "ownerName": auth_settings.owner_name,
             }
 
-        user = await asyncio.to_thread(auth_store.create_guest_user)
         token = generate_session_token()
         ttl_hours = min(auth_settings.session_ttl_hours, 24)
-        await asyncio.to_thread(auth_store.create_session, user["id"], token, ttl_hours)
+        user = await asyncio.to_thread(auth_store.create_guest_session, token, ttl_hours)
         _set_auth_cookie(response, request, token, ttl_hours)
         return {
             "authenticated": True,

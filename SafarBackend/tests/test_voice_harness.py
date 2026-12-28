@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from safar.main import app
+from safar.models import Snapshot
 from safar.voice_harness import (
     SentenceChunker,
     VoiceHarnessSession,
@@ -560,6 +561,128 @@ def test_speculative_fallback_tts_isolation_and_no_mid_history_system():
         assert done["waterfall"]["ttsErrorCount"] >= 1
         assert "sk_" not in done["text"]
         assert "Recovered reply." in done["text"]
+        await session.close()
+
+    asyncio.run(run())
+
+def test_voice_snapshot_sync_coalesces_stale_frames_and_flushes_before_jobs(monkeypatch):
+    import importlib
+
+    job_manager_module = importlib.import_module("safar.voice_harness.job_manager")
+
+    async def run():
+        events: list[dict] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        class FakeDb:
+            def __init__(self):
+                self.current = {
+                    "sessionId": "sess_sync",
+                    "stateRevision": 1,
+                    "trip": {"id": "sync-trip"},
+                }
+                self.sync_calls: list[int] = []
+                self.session_calls = 0
+                self.block_next_sync = True
+                self.sync_started = asyncio.Event()
+                self.sync_gate = asyncio.Event()
+
+            async def session(self, _session_id, _user):
+                self.session_calls += 1
+                return dict(self.current)
+
+            async def sync(self, snap):
+                self.sync_calls.append(snap.stateRevision)
+                if self.block_next_sync:
+                    self.block_next_sync = False
+                    self.sync_started.set()
+                    await self.sync_gate.wait()
+                if snap.stateRevision < self.current["stateRevision"]:
+                    return False
+                self.current = snap.model_dump()
+                return True
+
+            async def finish(self, *_args, **_kwargs):
+                return None
+
+        seen_revisions: list[int] = []
+
+        class FakeAgent:
+            def __init__(self, frame, *_args, **_kwargs):
+                seen_revisions.append(frame.snapshot.stateRevision)
+                self.events = []
+                self.history = []
+                self.last_snapshot = None
+
+            async def run(self):
+                return None
+
+        monkeypatch.setattr(job_manager_module, "Agent", FakeAgent)
+        db = FakeDb()
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            db=db,
+            session_id="sess_sync",
+            user="u_sync",
+        )
+        await session.init()
+        assert db.session_calls == 1
+        assert session._snapshot["stateRevision"] == 1
+
+        # Stale frames are rejected before mutating local voice state or persistence.
+        stale = Snapshot.model_validate(
+            {"sessionId": "sess_sync", "stateRevision": 0, "trip": {"id": "sync-trip"}}
+        )
+        assert session.apply_client_snapshot(stale) is False
+        assert session._snapshot["stateRevision"] == 1
+        assert db.sync_calls == []
+
+        snap2 = Snapshot.model_validate(
+            {"sessionId": "sess_sync", "stateRevision": 2, "trip": {"id": "sync-trip"}}
+        )
+        assert session.apply_client_snapshot(snap2) is True
+        await asyncio.wait_for(db.sync_started.wait(), timeout=1.0)
+
+        # Frames arriving while a write is in flight coalesce to the latest revision.
+        snap3 = Snapshot.model_validate(
+            {"sessionId": "sess_sync", "stateRevision": 3, "trip": {"id": "sync-trip"}}
+        )
+        snap4 = Snapshot.model_validate(
+            {"sessionId": "sess_sync", "stateRevision": 4, "trip": {"id": "sync-trip"}}
+        )
+        assert session.apply_client_snapshot(snap3) is True
+        assert session.apply_client_snapshot(snap4) is True
+        assert session._snapshot["stateRevision"] == 4
+
+        db.sync_gate.set()
+        await session.flush_snapshot_writes()
+        assert db.sync_calls == [2, 4]
+        assert db.current["stateRevision"] == 4
+
+        # Deep jobs wait for the pending snapshot write before reading persisted state.
+        db.sync_started = asyncio.Event()
+        db.sync_gate = asyncio.Event()
+        db.block_next_sync = True
+        db.session_calls = 0
+        snap5 = Snapshot.model_validate(
+            {"sessionId": "sess_sync", "stateRevision": 5, "trip": {"id": "sync-trip"}}
+        )
+        assert session.apply_client_snapshot(snap5) is True
+        await asyncio.wait_for(db.sync_started.wait(), timeout=1.0)
+        job = asyncio.create_task(session._jobs._run_safar_agent("job_sync", "Plan a trip"))
+        await asyncio.sleep(0.02)
+        assert db.session_calls == 0
+        db.sync_gate.set()
+        result = await asyncio.wait_for(job, timeout=1.0)
+        assert result[0]
+        assert db.session_calls == 1
+        assert seen_revisions == [5]
         await session.close()
 
     asyncio.run(run())

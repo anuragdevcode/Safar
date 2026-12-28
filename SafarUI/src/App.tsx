@@ -33,7 +33,6 @@ import { matchInspiration } from './services/nlu';
 import { analyzeInspirationImage, isVoiceRecognitionSupported } from './services/sarvam';
 import {
   computeReadinessSummary,
-  fetchSarvamHealth,
   type ExtractedBooking,
   type SarvamHealthPayload,
 } from './services/sarvamProducts';
@@ -145,13 +144,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
   }, []);
 
   useEffect(() => {
-    if (initialHealth) {
-      setSarvamHealth(initialHealth);
-      return;
-    }
-    void fetchSarvamHealth().then((res) => {
-      if (res.ok) setSarvamHealth(res.data);
-    });
+    setSarvamHealth(initialHealth);
   }, [initialHealth]);
 
   const destinationCatalog = research.destinationsById;

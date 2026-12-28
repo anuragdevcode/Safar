@@ -456,14 +456,26 @@ class ServicesPool:
     ) -> dict | None:
         """Assemble a complete DestinationProfile for any city/place worldwide."""
         # Prefer curated coordinates for ambiguous famous travel destinations (e.g. Manali HP vs TN).
-        geo = lookup_known_city(query) or await self.execute("geocode", query=query)
+        known_geo = lookup_known_city(query)
+        known_origin = lookup_known_city(origin)
+        if known_geo:
+            geo = known_geo
+            origin_geo = (
+                known_origin
+                or await self.execute("geocode", query=origin)
+                or lookup_known_city("delhi")
+            )
+        elif known_origin:
+            geo = await self.execute("geocode", query=query)
+            origin_geo = known_origin
+        else:
+            geo, origin_geo = await asyncio.gather(
+                self.execute("geocode", query=query),
+                self.execute("geocode", query=origin),
+            )
+            origin_geo = origin_geo or lookup_known_city("delhi")
         if not geo:
             return None
-        origin_geo = (
-            lookup_known_city(origin)
-            or await self.execute("geocode", query=origin)
-            or lookup_known_city("delhi")
-        )
         origin_coords = origin_geo["coords"] if origin_geo else {"lat": 28.6692, "lng": 77.2295}
         origin_country = origin_geo["country"] if origin_geo else "India"
         origin_cc = resolve_country_code(origin_country, (origin_geo or {}).get("countryCode"))
@@ -480,27 +492,31 @@ class ServicesPool:
             haversine_km(origin_coords["lat"], origin_coords["lng"], coords["lat"], coords["lng"])
         )
 
-        road_km_task = _driving_distance_km(origin_coords, coords)
-        media_task = self.gather_images(
-            place=name,
-            lat=coords["lat"],
-            lng=coords["lng"],
-            region=region,
-            country=country,
-            count=5,
+        async def _resolve_road_km() -> float | None:
+            if guide and guide.get("roadKm"):
+                return float(guide["roadKm"])
+            return await _driving_distance_km(origin_coords, coords)
+
+        async def _resolve_best_months() -> list[str]:
+            if guide and guide.get("bestMonths"):
+                return list(guide["bestMonths"])
+            return await _compute_best_months(coords["lat"], coords["lng"])
+
+        media_task = asyncio.create_task(
+            self.gather_images(
+                place=name,
+                lat=coords["lat"],
+                lng=coords["lng"],
+                region=region,
+                country=country,
+                count=5,
+            )
         )
-        best_months_task = _compute_best_months(coords["lat"], coords["lng"])
-        road_km, media, best_months = await asyncio.gather(
-            road_km_task, media_task, best_months_task
-        )
-        if guide:
-            if guide.get("roadKm"):
-                road_km = float(guide["roadKm"])
-            if guide.get("bestMonths"):
-                best_months = list(guide["bestMonths"])
-        hero = media["images"][0]
-        transport_res, stays_res, acts_res = await asyncio.gather(
-            self.search_transport(
+        road_task = asyncio.create_task(_resolve_road_km())
+        months_task = asyncio.create_task(_resolve_best_months())
+
+        async def _transport_with_road() -> dict:
+            return await self.search_transport(
                 origin=origin,
                 origin_coords=origin_coords,
                 origin_country=origin_country,
@@ -510,34 +526,54 @@ class ServicesPool:
                 dest_coords=coords,
                 dest_country=country,
                 dest_country_code=dest_cc,
-                road_km=road_km,
+                road_km=await road_task,
                 start_date=start_date,
                 month=month,
                 days=days,
                 travellers=travellers,
-            ),
-            self.execute(
-                "hotels",
-                dest_id=dest_id,
-                dest_name=name,
-                dest_coords=coords,
-                dest_country=country,
-                dest_country_code=dest_cc,
-                start_date=start_date,
-                month=month,
-                days=days,
-                travellers=travellers,
-                default_image=hero,
-            ),
-            self.execute(
-                "activities",
-                destination_id=dest_id,
-                name=name,
-                lat=coords["lat"],
-                lng=coords["lng"],
-                default_image=hero,
-            ),
-        )
+            )
+
+        async def _stays_and_activities() -> tuple[dict | None, dict | None]:
+            hero_image = (await media_task)["images"][0]
+            stays, acts = await asyncio.gather(
+                self.execute(
+                    "hotels",
+                    dest_id=dest_id,
+                    dest_name=name,
+                    dest_coords=coords,
+                    dest_country=country,
+                    dest_country_code=dest_cc,
+                    start_date=start_date,
+                    month=month,
+                    days=days,
+                    travellers=travellers,
+                    default_image=hero_image,
+                ),
+                self.execute(
+                    "activities",
+                    destination_id=dest_id,
+                    name=name,
+                    lat=coords["lat"],
+                    lng=coords["lng"],
+                    default_image=hero_image,
+                ),
+            )
+            return stays, acts
+
+        try:
+            transport_res, stays_and_acts, media, best_months = await asyncio.gather(
+                _transport_with_road(),
+                _stays_and_activities(),
+                media_task,
+                months_task,
+            )
+        finally:
+            for task in (media_task, road_task, months_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(media_task, road_task, months_task, return_exceptions=True)
+        stays_res, acts_res = stays_and_acts
+        hero = media["images"][0]
 
         transport_options = (transport_res or {}).get("options") or []
         stay_options = (stays_res or {}).get("hotels") or []

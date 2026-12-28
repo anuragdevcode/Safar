@@ -369,12 +369,7 @@ export function useVoiceHarness() {
       return;
     }
 
-    const micStarted = await micPromise;
-    if (!activeRef.current || !micStarted) {
-      if (activeRef.current) stop();
-      return;
-    }
-
+    // Open the voice socket as soon as the session exists instead of waiting on mic permission.
     const sessionId = getStore().agent.sessionId;
     const ws = new WebSocket(resolveVoiceWsUrl(sessionId));
     ws.binaryType = 'arraybuffer';
@@ -430,6 +425,12 @@ export function useVoiceHarness() {
         }, 250);
       }
     });
+
+    const micStarted = await micPromise;
+    if (!activeRef.current || !micStarted) {
+      if (activeRef.current) stop();
+      return;
+    }
   }, [handleServerMessage, sendJson, stop, syncSnapshot]);
 
   useEffect(() => stop, [stop]);

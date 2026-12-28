@@ -91,11 +91,15 @@ class VoiceHarnessSession:
         self._db = db
         self._user = user
         self._snapshot: dict[str, Any] | None = None
+        self._snapshot_revision: int | None = None
+        self._pending_snapshot_write: Any = None
+        self._snapshot_write_task: asyncio.Task | None = None
         self._jobs = JobManager(
             on_update=self._on_job_update,
             on_complete=self._on_job_complete,
             on_agent_event=self._on_agent_event,
             on_snapshot_updated=self.update_snapshot,
+            before_deep_job=self.flush_snapshot_writes,
             active_registry=active_registry,
             runner=deep_runner,
             db=db,
@@ -149,10 +153,65 @@ class VoiceHarnessSession:
         self._last_waterfall: dict[str, Any] | None = None
         self._closed = False
 
-    def update_snapshot(self, snapshot: dict[str, Any] | None) -> None:
+    def update_snapshot(self, snapshot: dict[str, Any] | None) -> bool:
         """Keep the fast voice brain, router, and backchannel synchronized with live UI state."""
-        if isinstance(snapshot, dict):
-            self._snapshot = snapshot
+        if not isinstance(snapshot, dict):
+            return False
+        revision = snapshot.get("stateRevision")
+        if (
+            isinstance(revision, int)
+            and self._snapshot_revision is not None
+            and revision < self._snapshot_revision
+        ):
+            return False
+        self._snapshot = snapshot
+        if isinstance(revision, int):
+            self._snapshot_revision = revision
+        return True
+
+    def apply_client_snapshot(self, snapshot: Any) -> bool:
+        """Apply a validated sync frame immediately and coalesce its DB write off-loop."""
+        payload = snapshot.model_dump() if hasattr(snapshot, "model_dump") else snapshot
+        if not self.update_snapshot(payload):
+            return False
+        if (
+            self._db is not None
+            and self.session_id
+            and self._user
+            and hasattr(snapshot, "sessionId")
+        ):
+            self._pending_snapshot_write = snapshot
+            if self._snapshot_write_task is None or self._snapshot_write_task.done():
+                self._snapshot_write_task = asyncio.create_task(self._drain_snapshot_writes())
+        return True
+
+    async def _drain_snapshot_writes(self) -> None:
+        try:
+            while self._pending_snapshot_write is not None:
+                snapshot = self._pending_snapshot_write
+                self._pending_snapshot_write = None
+                try:
+                    await self._db.sync(snapshot)
+                except Exception as exc:
+                    logger.warning("Voice snapshot sync failed (%s)", type(exc).__name__)
+        finally:
+            self._snapshot_write_task = None
+            if self._pending_snapshot_write is not None:
+                self._snapshot_write_task = asyncio.create_task(self._drain_snapshot_writes())
+
+    async def flush_snapshot_writes(self) -> None:
+        """Wait for queued sync_snapshot persistence so deep jobs read the latest revision."""
+        while True:
+            task = self._snapshot_write_task
+            if task is None:
+                if self._pending_snapshot_write is None:
+                    return
+                self._snapshot_write_task = asyncio.create_task(self._drain_snapshot_writes())
+                continue
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                pass
 
     def _voice_context(self) -> dict[str, Any]:
         active_jobs, _ = self._jobs.counts()
@@ -192,12 +251,13 @@ class VoiceHarnessSession:
             "recentJobNotes": list(self._recent_job_notes[-3:]),
         }
 
-    async def init(self) -> None:
-        if self._db is not None and self.session_id and self._user:
+    async def init(self, initial_snapshot: dict[str, Any] | None = None) -> None:
+        initial = initial_snapshot
+        if initial is None and self._db is not None and self.session_id and self._user:
             with suppress(Exception):
                 initial = await self._db.session(self.session_id, self._user)
-                if isinstance(initial, dict):
-                    self._snapshot = initial
+        if isinstance(initial, dict):
+            self.update_snapshot(initial)
         self._tts.warmup()
         await self._send_json(
             {"type": "ready", "sessionId": self.session_id, "telemetry": self.snapshot()}
@@ -1234,6 +1294,7 @@ class VoiceHarnessSession:
         ):
             self._cancel_task(attr)
         await self._jobs.close()
+        await self.flush_snapshot_writes()
         await self._tts.close()
         await self._asr.close()
         if self._owns_http:

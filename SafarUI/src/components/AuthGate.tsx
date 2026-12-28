@@ -27,15 +27,15 @@ export function AuthGate() {
   const t = getStrings(preferredLanguage);
 
   const checkSession = useCallback(async () => {
-    try {
-      setError(null);
-      setSlowWake(false);
-      const [data, hRes] = await Promise.all([
-        fetchAuthStatus(),
-        fetchSarvamHealth(),
-      ]);
-      setStatus(data);
+    setError(null);
+    setSlowWake(false);
+    // Health is informational; never let it delay rendering the app shell.
+    void fetchSarvamHealth().then((hRes) => {
       if (hRes.ok) setHealth(hRes.data);
+    });
+    try {
+      const data = await fetchAuthStatus();
+      setStatus(data);
     } catch (err) {
       setError(
         err instanceof Error && err.message.includes('wake up')
@@ -102,10 +102,12 @@ export function AuthGate() {
             user,
           },
     );
-    void fetchSarvamHealth().then((r) => {
-      if (r.ok) setHealth(r.data);
-    });
-  }, []);
+    if (!health) {
+      void fetchSarvamHealth().then((r) => {
+        if (r.ok) setHealth(r.data);
+      });
+    }
+  }, [health]);
 
   return (
     <MotionConfig reducedMotion="user">

@@ -30,19 +30,26 @@ async function connect() {
   ws?.connect();
 
   const initial = current();
-  const result = await api.workspace();
-  if (stopped) return false;
-  if (result.data) {
+  let hydratingWorkspace = false;
+  // Workspace hydration is optional background data; never block session/voice readiness on it.
+  void api.workspace().then((result) => {
+    if (stopped || !result.data) return;
     const { profile, trips } = result.data;
-    if (profile && current().preferences.profile === initial.preferences.profile) current().updateProfile(profile);
-    if (current().ui.savedTrips === initial.ui.savedTrips) {
-      const ids = new Set(trips.map(t => t.id));
-      current().patchUi({ savedTrips: [...trips, ...initial.ui.savedTrips.filter(t => !ids.has(t.id))] });
+    hydratingWorkspace = true;
+    try {
+      if (profile && current().preferences.profile === initial.preferences.profile) current().updateProfile(profile);
+      if (current().ui.savedTrips === initial.ui.savedTrips) {
+        const ids = new Set(trips.map(t => t.id));
+        current().patchUi({ savedTrips: [...trips, ...initial.ui.savedTrips.filter(t => !ids.has(t.id))] });
+      }
+    } finally {
+      hydratingWorkspace = false;
     }
-  }
+  });
   let profileTimer = 0;
   let snapshotTimer = 0;
   const off = useSafarStore.subscribe((next, prev) => {
+    if (hydratingWorkspace) return;
     if (next.preferences.profile !== prev.preferences.profile) {
       window.clearTimeout(profileTimer);
       profileTimer = window.setTimeout(async () => {
