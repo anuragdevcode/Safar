@@ -975,3 +975,747 @@ def test_barge_in_keeps_background_delegation_running():
         await session.close()
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Live voice-path protocol reliability regressions
+# ---------------------------------------------------------------------------
+
+
+def _live_voice_env(monkeypatch):
+    monkeypatch.setenv("VOICE_MOCK_MODE", "false")
+    monkeypatch.setenv("SAFAR_ENABLE_SARVAM", "true")
+    monkeypatch.setenv("SARVAM_API_KEY", "test-key")
+
+
+def test_tts_config_uses_language_code_and_sends_keepalive_ping(monkeypatch):
+    import safar.voice_harness.tts as tts_module
+
+    _live_voice_env(monkeypatch)
+    monkeypatch.setattr(tts_module, "TTS_KEEPALIVE_SECONDS", 0.01)
+
+    async def run():
+        connected: list[tuple[str, object]] = []
+
+        class FakeWs:
+            def __init__(self):
+                self.state = "OPEN"
+                self.sent: list[dict] = []
+                self.closed = False
+
+            async def send(self, raw):
+                self.sent.append(json.loads(raw))
+
+            async def recv(self):
+                await asyncio.Event().wait()
+
+            async def close(self):
+                self.state = "CLOSED"
+                self.closed = True
+
+        async def fake_connect(url, **_kwargs):
+            ws = FakeWs()
+            connected.append((url, ws))
+            return ws
+
+        monkeypatch.setattr(tts_module.websockets, "connect", fake_connect)
+        session = tts_module.PersistentTtsSession(
+            language_code="hi-IN", speaker="simran_hi_companion"
+        )
+        try:
+            ws = await session._ensure_connected()
+            url, _ = connected[0]
+            assert "send_completion_event=true" in url
+            config = ws.sent[0]
+            assert config["type"] == "config"
+            assert config["data"]["language_code"] == "hi-IN"
+            assert config["data"]["speaker"] == "simran_hi_companion"
+            assert "target_language_code" not in config["data"]
+            for _ in range(60):
+                if {"type": "ping"} in ws.sent:
+                    break
+                await asyncio.sleep(0.01)
+            assert {"type": "ping"} in ws.sent
+        finally:
+            await session.close()
+        assert ws.closed is True
+
+    asyncio.run(run())
+
+
+def test_tts_recovers_stale_socket_and_split_wav_header(monkeypatch):
+    import safar.voice_harness.tts as tts_module
+    from safar.voice_harness.asr import wrap_pcm16_as_wav
+
+    _live_voice_env(monkeypatch)
+
+    async def run():
+        wav = wrap_pcm16_as_wav(b"\x01\x00\x02\x00", 22_050)
+        assert len(wav) > 44
+
+        class StaleWs:
+            def __init__(self):
+                self.state = "OPEN"
+                self.closed = False
+
+            async def send(self, _raw):
+                return None
+
+            async def recv(self):
+                raise ConnectionError("stale idle socket")
+
+            async def close(self):
+                self.state = "CLOSED"
+                self.closed = True
+
+        class RecoveredWs:
+            def __init__(self):
+                self.state = "OPEN"
+                self.sent: list[dict] = []
+                self.closed = False
+                self._script = [
+                    {"type": "audio", "data": {"audio": base64.b64encode(wav[:20]).decode()}},
+                    {"type": "audio", "data": {"audio": base64.b64encode(wav[20:]).decode()}},
+                    {"type": "event", "data": {"event_type": "final"}},
+                ]
+
+            async def send(self, raw):
+                self.sent.append(json.loads(raw))
+
+            async def recv(self):
+                if self._script:
+                    return json.dumps(self._script.pop(0))
+                await asyncio.Event().wait()
+
+            async def close(self):
+                self.state = "CLOSED"
+                self.closed = True
+
+        stale_ws = StaleWs()
+        recovered_ws = RecoveredWs()
+        sockets = [stale_ws, recovered_ws]
+        connect_calls = 0
+
+        async def fake_connect(*_args, **_kwargs):
+            nonlocal connect_calls
+            connect_calls += 1
+            return sockets.pop(0)
+
+        monkeypatch.setattr(tts_module.websockets, "connect", fake_connect)
+        session = tts_module.PersistentTtsSession(language_code="en-IN")
+        try:
+            frames = [frame async for frame in session.stream_sentence("Hello there.", 0)]
+            assert connect_calls >= 2
+            assert len(frames) == 1
+            assert frames[0].pcm == b"\x01\x00\x02\x00"
+            assert frames[0].sample_rate == 22_050
+            assert any(m.get("type") == "text" for m in recovered_ws.sent)
+            assert stale_ws.closed is True
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_tts_set_language_while_busy_recycles_before_next_sentence(monkeypatch):
+    import safar.voice_harness.tts as tts_module
+    from safar.voice_harness.asr import wrap_pcm16_as_wav
+
+    _live_voice_env(monkeypatch)
+
+    async def run():
+        class OldWs:
+            def __init__(self):
+                self.state = "OPEN"
+                self.sent: list[dict] = []
+                self.closed = False
+
+            async def send(self, raw):
+                self.sent.append(json.loads(raw))
+
+            async def recv(self):
+                await asyncio.Event().wait()
+
+            async def close(self):
+                self.state = "CLOSED"
+                self.closed = True
+
+        wav = wrap_pcm16_as_wav(b"\x05\x00", 22_050)
+
+        class NewWs:
+            def __init__(self):
+                self.state = "OPEN"
+                self.sent: list[dict] = []
+                self.closed = False
+                self._script = [
+                    {"type": "audio", "data": {"audio": base64.b64encode(wav).decode()}},
+                    {"type": "event", "data": {"event_type": "final"}},
+                ]
+
+            async def send(self, raw):
+                self.sent.append(json.loads(raw))
+
+            async def recv(self):
+                if self._script:
+                    return json.dumps(self._script.pop(0))
+                await asyncio.Event().wait()
+
+            async def close(self):
+                self.state = "CLOSED"
+                self.closed = True
+
+        old_ws = OldWs()
+        new_ws = NewWs()
+
+        async def fake_connect(*_args, **_kwargs):
+            return new_ws
+
+        monkeypatch.setattr(tts_module.websockets, "connect", fake_connect)
+        session = tts_module.PersistentTtsSession(
+            language_code="en-IN", speaker="aparna_en_companion"
+        )
+        try:
+            session._ws = old_ws
+            session._busy = True
+            assert session.set_language("hi-IN", "simran_hi_companion") is True
+            # Mid-sentence switch must not mutate or close the active socket.
+            assert old_ws.closed is False
+            assert old_ws.sent == []
+            assert session._pending_reconfigure is True
+
+            session._busy = False
+            frames = [frame async for frame in session.stream_sentence("नमस्ते।", 0)]
+            await asyncio.sleep(0)
+            assert old_ws.closed is True
+            assert len(frames) == 1
+            config = new_ws.sent[0]
+            assert config["type"] == "config"
+            assert config["data"]["language_code"] == "hi-IN"
+            assert config["data"]["speaker"] == "simran_hi_companion"
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_tts_chunk_idle_timeout_tolerates_slow_chunks(monkeypatch):
+    import safar.voice_harness.tts as tts_module
+    from safar.voice_harness.asr import wrap_pcm16_as_wav
+
+    assert tts_module.TTS_CHUNK_IDLE_TIMEOUT_SEC >= 4.0
+    assert tts_module.TTS_FIRST_CHUNK_TIMEOUT_SEC >= 8.0
+    _live_voice_env(monkeypatch)
+
+    async def run():
+        wav = wrap_pcm16_as_wav(b"\x03\x00", 22_050)
+
+        class SlowWs:
+            def __init__(self):
+                self.state = "OPEN"
+                self.closed = False
+                self._script = [
+                    {
+                        "delay": 0.0,
+                        "msg": {
+                            "type": "audio",
+                            "data": {"audio": base64.b64encode(wav).decode()},
+                        },
+                    },
+                    {
+                        "delay": 1.75,
+                        "msg": {
+                            "type": "audio",
+                            "data": {"audio": base64.b64encode(b"\x04\x00").decode()},
+                        },
+                    },
+                    {"delay": 0.0, "msg": {"type": "event", "data": {"event_type": "final"}}},
+                ]
+
+            async def send(self, _raw):
+                return None
+
+            async def recv(self):
+                step = self._script.pop(0)
+                if step["delay"]:
+                    await asyncio.sleep(step["delay"])
+                return json.dumps(step["msg"])
+
+            async def close(self):
+                self.state = "CLOSED"
+                self.closed = True
+
+        async def fake_connect(*_args, **_kwargs):
+            return SlowWs()
+
+        monkeypatch.setattr(tts_module.websockets, "connect", fake_connect)
+        session = tts_module.PersistentTtsSession(language_code="en-IN")
+        try:
+            frames = [frame async for frame in session.stream_sentence("A slow sentence.", 0)]
+            assert b"".join(frame.pcm for frame in frames) == b"\x03\x00\x04\x00"
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_voice_tts_total_failure_surfaces_error_and_retry_recovers():
+    async def run():
+        async def send_json(_msg):
+            return None
+
+        async def send_binary(_frame):
+            return None
+
+        async def fast_reply(_messages, _http, mode, mock_text_override=None):
+            yield "Hello there, I am right here."
+
+        async def always_failing_tts(_sentence, _seq, _on_meta):
+            raise RuntimeError("bulbul down")
+            yield PcmFrame(pcm=b"", sample_rate=22_050)  # pragma: no cover
+
+        events_fail: list[dict] = []
+
+        async def send_json_fail(msg):
+            events_fail.append(msg)
+
+        failing = VoiceHarnessSession(
+            send_json_fail,
+            send_binary,
+            fast_fn=fast_reply,
+            tts_fn=always_failing_tts,
+        )
+        await failing.init()
+        await failing.handle_final_utterance("hello there how are you")
+        for _ in range(80):
+            if any(
+                e.get("type") == "error" and e.get("scope") == "tts" for e in events_fail
+            ):
+                break
+            await asyncio.sleep(0.02)
+        complete_idx = next(
+            i for i, e in enumerate(events_fail) if e.get("type") == "assistant_complete"
+        )
+        error_idx = next(
+            i
+            for i, e in enumerate(events_fail)
+            if e.get("type") == "error" and e.get("scope") == "tts"
+        )
+        assert error_idx > complete_idx
+        await failing.close()
+
+        tts_calls = 0
+
+        async def flaky_tts(_sentence, _seq, _on_meta):
+            nonlocal tts_calls
+            tts_calls += 1
+            if tts_calls == 1:
+                raise RuntimeError("transient tts glitch")
+            yield PcmFrame(pcm=b"\x01\x00" * 120, sample_rate=22_050)
+
+        events_ok: list[dict] = []
+        audio_ok: list[bytes] = []
+
+        async def send_json_ok(msg):
+            events_ok.append(msg)
+
+        async def send_binary_ok(frame):
+            audio_ok.append(frame)
+
+        recovering = VoiceHarnessSession(
+            send_json_ok,
+            send_binary_ok,
+            fast_fn=fast_reply,
+            tts_fn=flaky_tts,
+        )
+        await recovering.init()
+        await recovering.handle_final_utterance("hello there how are you")
+        for _ in range(80):
+            if any(e.get("type") == "assistant_complete" for e in events_ok):
+                break
+            await asyncio.sleep(0.02)
+        assert any(e.get("type") == "assistant_complete" for e in events_ok)
+        assert not any(e.get("type") == "error" and e.get("scope") == "tts" for e in events_ok)
+        assert tts_calls == 2
+        assert audio_ok
+        await recovering.close()
+
+    asyncio.run(run())
+
+
+def test_router_failure_falls_back_to_local_heuristic_without_silence():
+    async def run():
+        events: list[dict] = []
+        audio: list[bytes] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(frame):
+            audio.append(frame)
+
+        async def failing_router(*_args, **_kwargs):
+            raise TimeoutError("sarvam-prism timed out")
+
+        async def fast_reply(_messages, _http, mode, mock_text_override=None):
+            yield "Hey there, I am listening."
+
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            route_fn=failing_router,
+            fast_fn=fast_reply,
+        )
+        await session.init()
+        await session.handle_final_utterance("hello there how are you")
+        for _ in range(80):
+            if any(e.get("type") == "assistant_complete" for e in events):
+                break
+            await asyncio.sleep(0.02)
+        gate_msg = next(e for e in events if e.get("type") == "gate_decision")
+        assert gate_msg["gate"]["fallback"] is True
+        assert gate_msg["gate"]["model"] == "local-heuristic-fallback"
+        assert gate_msg["gate"]["decision"] == "QUICK_REPLY"
+        assert any(e.get("type") == "assistant_complete" for e in events)
+        assert audio
+        assert not any(
+            e.get("type") == "error" and e.get("scope") == "router" for e in events
+        )
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_playback_idle_before_watchdog_arms_finishes_turn_immediately():
+    from time import monotonic
+
+    async def run():
+        events: list[dict] = []
+        audio: list[bytes] = []
+        holder: dict[str, VoiceHarnessSession] = {}
+
+        async def send_json(msg):
+            events.append(msg)
+            session = holder.get("session")
+            if session is not None and msg.get("type") == "assistant_complete":
+                # Simulate the client draining playback before the server arms its watchdog.
+                await session.handle_client_message(
+                    {"type": "playback_idle", "turnId": msg["turnId"]}
+                )
+
+        async def send_binary(frame):
+            audio.append(frame)
+
+        async def fast_reply(_messages, _http, mode, mock_text_override=None):
+            yield "Sure thing."
+
+        async def slow_audio_tts(_sentence, _seq, _on_meta):
+            # 4 seconds of nominal audio => ~4.45s watchdog if idle is missed.
+            yield PcmFrame(pcm=b"\x00\x00" * 400, sample_rate=100)
+
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            fast_fn=fast_reply,
+            tts_fn=slow_audio_tts,
+        )
+        holder["session"] = session
+        await session.init()
+        started = monotonic()
+        await session.handle_final_utterance("hello there how are you")
+        for _ in range(80):
+            if any(e.get("type") == "assistant_complete" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        assert any(e.get("type") == "assistant_complete" for e in events)
+        assert audio
+        for _ in range(80):
+            if session._state == "IDLE" and session._awaiting_playback_turn is None:
+                break
+            await asyncio.sleep(0.01)
+        elapsed = monotonic() - started
+        assert session._state == "IDLE"
+        assert session._awaiting_playback_turn is None
+        assert elapsed < 1.5
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_playback_idle_midstream_does_not_truncate_later_sentences():
+    async def run():
+        events: list[dict] = []
+        audio: list[bytes] = []
+        release_second = asyncio.Event()
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(frame):
+            audio.append(frame)
+
+        async def staged_fast(_messages, _http, mode, mock_text_override=None):
+            yield "First sentence."
+            await release_second.wait()
+            yield " Second sentence."
+
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            fast_fn=staged_fast,
+        )
+        await session.init()
+        await session.handle_final_utterance("hello there how are you")
+        for _ in range(80):
+            if audio and session._active_turn_id:
+                break
+            await asyncio.sleep(0.01)
+        turn_id = session._active_turn_id
+        assert turn_id > 0
+        # Client drains sentence 1 during the LLM gap; server must not end the turn yet.
+        await session.handle_client_message({"type": "playback_idle", "turnId": turn_id})
+        assert session._playback_idle_turn is None
+        assert session._awaiting_playback_turn is None
+        assert not any(e.get("type") == "assistant_complete" for e in events)
+        release_second.set()
+        for _ in range(100):
+            if any(e.get("type") == "assistant_complete" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        complete = next(e for e in events if e.get("type") == "assistant_complete")
+        assert complete["turnId"] == turn_id
+        assert len(session._active_turn_sentences) == 2
+        assert len(audio) >= 2
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_asr_parses_streaming_error_data_error_field(monkeypatch):
+    import safar.voice_harness.asr as asr_module
+
+    _live_voice_env(monkeypatch)
+
+    async def run():
+        vad_events: list[tuple[str, str]] = []
+        errors: list[str] = []
+        stop = asyncio.Event()
+
+        class FakeWs:
+            def __init__(self):
+                self.messages = [
+                    json.dumps({"type": "events", "data": {"signal_type": "START_SPEECH"}}),
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "data": {"error": "Invalid subscription key", "code": "401"},
+                        }
+                    ),
+                ]
+
+            async def send(self, _raw):
+                return None
+
+            async def close(self):
+                stop.set()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if self.messages:
+                    return self.messages.pop(0)
+                await stop.wait()
+                raise StopAsyncIteration
+
+        async def fake_connect(*_args, **_kwargs):
+            return FakeWs()
+
+        monkeypatch.setattr(asr_module.websockets, "connect", fake_connect)
+
+        async def on_vad(event, source):
+            vad_events.append((event, source))
+
+        async def on_interim(_text):
+            return None
+
+        async def on_final(_text):
+            return None
+
+        async def on_error(message):
+            errors.append(message)
+
+        adapter = asr_module.StreamingAsrAdapter(on_vad, on_interim, on_final, on_error)
+        adapter.start()
+        for _ in range(80):
+            if errors:
+                break
+            await asyncio.sleep(0.01)
+        assert vad_events == [("speech_start", "asr")]
+        assert errors == ["Invalid subscription key"]
+        await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_asr_realtime_protocol_event_schema_and_query(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    import safar.voice_harness.asr as asr_module
+
+    _live_voice_env(monkeypatch)
+    monkeypatch.setenv("SARVAM_ASR_REALTIME", "true")
+    monkeypatch.setenv("VOICE_ASR_LANGUAGE", "hi-IN")
+
+    async def run():
+        vad_events: list[tuple[str, str]] = []
+        interims: list[str] = []
+        finals: list[str] = []
+        errors: list[str] = []
+        sent: list[dict] = []
+        connected_url: list[str] = []
+        stop = asyncio.Event()
+
+        class FakeWs:
+            def __init__(self):
+                self.messages = [
+                    json.dumps({"event": "vad.speech_start", "utterance_idx": 0}),
+                    json.dumps({"event": "transcript.partial", "text": "plan a trip"}),
+                    json.dumps({"event": "vad.speech_end", "utterance_idx": 0}),
+                    json.dumps({"event": "transcript.final", "text": "plan a trip to Goa"}),
+                    json.dumps(
+                        {
+                            "event": "error",
+                            "code": "invalid_config",
+                            "is_fatal": False,
+                            "message": "bad config",
+                        }
+                    ),
+                ]
+
+            async def send(self, raw):
+                sent.append(json.loads(raw))
+
+            async def close(self):
+                stop.set()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if self.messages:
+                    return self.messages.pop(0)
+                await stop.wait()
+                raise StopAsyncIteration
+
+        async def fake_connect(url, **_kwargs):
+            connected_url.append(url)
+            return FakeWs()
+
+        monkeypatch.setattr(asr_module.websockets, "connect", fake_connect)
+
+        async def on_vad(event, source):
+            vad_events.append((event, source))
+
+        async def on_interim(text):
+            interims.append(text)
+
+        async def on_final(text):
+            finals.append(text)
+
+        async def on_error(message):
+            errors.append(message)
+
+        adapter = asr_module.StreamingAsrAdapter(on_vad, on_interim, on_final, on_error)
+        adapter.start()
+        for _ in range(80):
+            if errors:
+                break
+            await asyncio.sleep(0.01)
+        assert connected_url
+        parts = urlsplit(connected_url[0])
+        query = parse_qs(parts.query)
+        assert parts.path.endswith("/speech-to-text-realtime/ws")
+        assert query["language_code"] == ["hi-IN"]
+        assert "language-code" not in query
+        assert query["stream_type"] == ["fast"]
+        assert query["encoding"] == ["linear16"]
+        assert query["sample_rate"] == ["16000"]
+
+        raw_chunk = b"\x01\x00" * 100
+        await adapter.push_pcm16(raw_chunk)
+        payload = sent[-1]
+        assert payload["event"] == "audio_input"
+        assert base64.b64decode(payload["audio"]) == raw_chunk
+        before_flush = len(sent)
+        await adapter.flush()
+        assert len(sent) == before_flush
+        assert vad_events == [("speech_start", "asr"), ("speech_end", "asr")]
+        assert interims == ["plan a trip"]
+        assert finals == ["plan a trip to Goa"]
+        assert errors == ["bad config"]
+        await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_ws_voice_accepts_before_auth_and_session_lookup(monkeypatch):
+    import safar.main as main_module
+
+    async def run():
+        lookup_started = asyncio.Event()
+        release_lookup = asyncio.Event()
+
+        class FakeWs:
+            def __init__(self):
+                self.cookies = {"safar_workspace": "tok_123"}
+                self.headers: dict[str, str] = {}
+                self.accepted = False
+                self.closed_code: int | None = None
+                self.sent: list[dict] = []
+
+            async def accept(self):
+                self.accepted = True
+
+            async def close(self, code: int = 1000):
+                self.closed_code = code
+
+            async def send_json(self, payload):
+                self.sent.append(payload)
+
+            async def send_bytes(self, _frame):
+                return None
+
+            async def receive(self):
+                return {"type": "websocket.disconnect"}
+
+        ws = FakeWs()
+
+        class FakeDb:
+            async def session(self, session_id, _user):
+                assert ws.accepted is True
+                lookup_started.set()
+                await release_lookup.wait()
+                return {
+                    "sessionId": session_id,
+                    "stateRevision": 1,
+                    "trip": {"id": "accept-order-trip"},
+                }
+
+        async def fake_auth(_ws):
+            assert ws.accepted is True
+            return {"id": "u_accept"}
+
+        monkeypatch.setattr(main_module, "is_authenticated_ws", fake_auth)
+        monkeypatch.setattr(main_module.app.state, "db", FakeDb(), raising=False)
+        monkeypatch.setattr(main_module.app.state, "ai", None, raising=False)
+        monkeypatch.setattr(main_module.app.state, "active", {}, raising=False)
+        task = asyncio.create_task(main_module.voice_socket(ws, "sess_accept"))
+        await asyncio.wait_for(lookup_started.wait(), timeout=1.0)
+        assert ws.accepted is True
+        assert not any(m.get("type") == "ready" for m in ws.sent)
+        release_lookup.set()
+        await asyncio.wait_for(task, timeout=1.0)
+        assert ws.closed_code is None
+        assert any(m.get("type") == "ready" for m in ws.sent)
+
+    asyncio.run(run())

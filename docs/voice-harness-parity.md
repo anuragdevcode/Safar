@@ -11,7 +11,7 @@ Safar uses a **chained voice pipeline** (Saaras streaming ASR → Prism turn gat
 | Delegation separation | Live conversation model delegates tools to a backend; backend work continues after interruptions | Background `JobManager` + Safar Agent; ack + completion announcement | Preserved and verified scheduler-independent cancellation only for superseded jobs; barge-in never cancels running backend work |
 | Background progress updates | `thinking.append` / `commentary.append` progress and verified results | Ack + final announcement only | One concise localized progress update after `VOICE_JOB_PROGRESS_SEC` (default 8s) when idle; completion announcement still runs after verification |
 | Prompting guide | Structured prompt sections for preambles, verbosity, unclear audio, silence, tools, confirmations, failures | Single paragraph prompt | Structured Safar voice prompt with reasoning/pace, preambles, verbosity, unclear audio/silence, trip honesty, confirmation boundaries, continuity, and safety sections |
-| Session connection readiness | Instant Connect / warm transport; preserve opening speech | ASR socket opened on first audio frame; opening frames could be dropped while connecting | ASR connection prewarms after `ready`; chunks spoken during connect are buffered (up to 64 KiB) and flushed in order; send failures reconnect without dropping the current frame |
+| Session connection readiness | Instant Connect / warm transport; preserve opening speech | ASR socket opened on first audio frame; opening frames could be dropped while connecting | ASR connection prewarms after `ready`; chunks spoken during connect are buffered (up to 160 KiB) and flushed in order; send failures reconnect without dropping the current frame |
 | Session liveness | Graceful close, usage/session events | No application heartbeat | Client sends a 20s ping heartbeat; server already replies `pong` |
 | Latency observability | Measure delegation, tool, audio arrival, and client playback; track p50/p95 | Server-side fast-turn waterfall only | Client reports first audible playback (`playback_started`); telemetry now includes TTFA p50/p95, audible TTFA p50/p95, delegation duration p50/p95, ASR connection state, and eagerness/hold settings |
 | Echo cancellation | WebRTC media path with AEC + server VAD | Browser AEC + client spectral/energy correlation + server lexical echo filter | Retained; partial/final barge-in checks ignore assistant-token leakage |
@@ -32,3 +32,15 @@ Safar uses a **chained voice pipeline** (Saaras streaming ASR → Prism turn gat
 - `lastJobDurationMs`, `jobDurationP50Ms`, `jobDurationP95Ms`
 
 Client-to-server control frames now include `playback_started` (first scheduled audio for a turn). Existing `playback_progress` and `playback_idle` remain unchanged.
+
+## Production reliability hardening
+
+The live voice path also guards the failure modes that produced stalls and silent turns in production:
+
+- **Immediate WS accept:** `/ws/voice` validates cookie/origin synchronously and accepts before auth/session DB lookups, so browser handshakes and early frames never sit behind cold database latency.
+- **Non-blocking audio ingress:** binary microphone frames enter a bounded queue drained by a background task, keeping control frames (`barge_in_request`, `playback_idle`, `text_input`) responsive under ASR backpressure.
+- **TTS keepalive and recovery:** the warm Bulbul socket configures with the wire field `language_code`, sends 25s `ping` keepalives (well under the 60s idle close), tolerates 10s first-chunk / 5s inter-chunk latency, buffers split RIFF headers, and retries a pre-audio failure once by reconnecting.
+- **Voice switches:** changing language/speaker mid-sentence marks a pending reconfigure and recycles the socket before the next sentence instead of mutating a live stream.
+- **Failure handling:** Prism timeouts (4s) fall back to the local heuristic gate; total TTS failure surfaces `Voice playback was unavailable. Please try again.` after `assistant_complete` instead of silently ending with no audio.
+- **Playback completion race:** `playback_idle` is trusted only after all server-side audio frames for the turn are sent, so inter-sentence gaps cannot truncate a turn while an idle that races ahead of the watchdog still finishes immediately.
+- **ASR protocol:** old streaming errors read `data.error` as well as `data.message`; optional `SARVAM_ASR_REALTIME=true` uses the realtime `/speech-to-text-realtime/ws` `language_code` query, raw `audio_input` base64 PCM, and `vad.*` / `transcript.*` events.

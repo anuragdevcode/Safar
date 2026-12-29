@@ -20,7 +20,7 @@ from .chunker import SentenceChunker
 from .fast_llm import build_fast_voice_system_prompt, stream_fast_reply
 from .job_manager import DeepRunner, JobManager
 from .protocol import split_and_encode_pcm_frames
-from .router import route_utterance
+from .router import mock_route_utterance, route_utterance
 from .settings import (
     BACKCHANNEL_TURN_BASE,
     DELEGATION_ACK_BY_LANG,
@@ -94,8 +94,12 @@ class VoiceHarnessSession:
         self._pick_ack_fn = pick_ack_fn or pick_cached_delegation_ack
 
         self._tts = PersistentTtsSession()
+        # The harness retries a failed sentence once itself, so disable the TTS session's
+        # internal retry here to keep one bounded retry (2 attempts total) on outage.
         self._tts_fn = tts_fn or (
-            lambda sentence, seq, on_meta: self._tts.stream_sentence(sentence, seq, on_meta)
+            lambda sentence, seq, on_meta: self._tts.stream_sentence(
+                sentence, seq, on_meta, retry=False
+            )
         )
 
         self._db = db
@@ -154,6 +158,8 @@ class VoiceHarnessSession:
         self._playback_timer: asyncio.Task | None = None
         self._job_progress_timer: asyncio.Task | None = None
         self._awaiting_playback_turn: int | None = None
+        self._playback_idle_turn: int | None = None
+        self._audio_complete_turn: int | None = None
         self._playback_started_at = 0.0
         self._active_turn_sentences: list[str] = []
         self._active_turn_played_seq = -1
@@ -333,8 +339,21 @@ class VoiceHarnessSession:
             if isinstance(turn_id, int):
                 await self._record_playback_started(turn_id)
         elif msg_type == "playback_idle":
-            if msg.get("turnId") == self._awaiting_playback_turn:
-                await self._finish_playback_wait()
+            turn_id = msg.get("turnId")
+            if not isinstance(turn_id, int):
+                return
+            # AudioPlayer emits playback_idle during inter-sentence gaps too, so only trust
+            # idle once every server-side audio frame for the turn has been queued/sent.
+            if self._audio_complete_turn != turn_id:
+                return
+            if turn_id == self._awaiting_playback_turn:
+                self._playback_idle_turn = turn_id
+                # Idle can race ahead of _arm_playback_watchdog; remember it so arming
+                # completes the playback wait immediately instead of sleeping the watchdog.
+                if self._playback_timer is not None:
+                    await self._finish_playback_wait()
+            elif turn_id == self._active_turn_id and self._active_turn_task is not None:
+                self._playback_idle_turn = turn_id
         elif msg_type == "text_input":
             text = str(msg.get("text") or "").strip()
             if not text:
@@ -387,6 +406,8 @@ class VoiceHarnessSession:
 
         self._cancel_task("_playback_timer")
         self._awaiting_playback_turn = None
+        self._playback_idle_turn = None
+        self._audio_complete_turn = None
         self._active_turn_task = None
         self._gate_task = None
         self._spec_task = None
@@ -736,15 +757,20 @@ class VoiceHarnessSession:
     async def _finish_playback_wait(self) -> None:
         self._cancel_task("_playback_timer")
         self._awaiting_playback_turn = None
+        self._playback_idle_turn = None
         if self._active_turn_task or self._closed:
             return
         await self._set_state("LISTENING" if self._user_speaking else "IDLE", "Playback finished")
         await self._emit_telemetry()
         self._schedule_idle_injection()
 
-    def _arm_playback_watchdog(self, turn_id: int, delay_sec: float) -> None:
+    async def _arm_playback_watchdog(self, turn_id: int, delay_sec: float) -> None:
         self._cancel_task("_playback_timer")
         self._awaiting_playback_turn = turn_id
+        if self._playback_idle_turn == turn_id:
+            # Playback already drained before the server reached completion; finish immediately.
+            await self._finish_playback_wait()
+            return
 
         async def _watch() -> None:
             await asyncio.sleep(delay_sec)
@@ -839,12 +865,13 @@ class VoiceHarnessSession:
             self._cancel_task("_spec_task")
             raise
         except Exception as exc:
-            self._cancel_task("_spec_task")
-            await self._send_json(
-                {"type": "error", "message": f"sarvam-prism error: {exc}", "scope": "router"}
-            )
-            await self._set_state("IDLE", "Gate failed")
-            return
+            # Never leave the user in silence if the router is slow/unavailable:
+            # fall back to the deterministic local heuristic gate and continue the turn.
+            logger.warning("sarvam-prism gate failed (%s); using local fallback", type(exc).__name__)
+            gate = mock_route_utterance(combined, simulate_incomplete=simulate_incomplete)
+            gate["model"] = "local-heuristic-fallback"
+            gate["fallback"] = True
+            gate["reason"] = f"sarvam-prism error fallback ({type(exc).__name__})"
         finally:
             if self._gate_task is asyncio.current_task():
                 self._gate_task = None
@@ -919,6 +946,8 @@ class VoiceHarnessSession:
         self._active_turn_id = turn_id
         self._active_turn_sentences = [cached.text]
         self._active_turn_played_seq = -1
+        self._playback_idle_turn = None
+        self._audio_complete_turn = None
         started = perf_counter()
         self._turn_created_at[turn_id] = started
         self._remember_turn_created(turn_id)
@@ -951,6 +980,7 @@ class VoiceHarnessSession:
             total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
         if self._closed or self._awaiting_playback_turn != turn_id:
             return
+        self._audio_complete_turn = turn_id
 
         ttfa_ms = round((perf_counter() - started) * 1000)
         self._record_ttfa_sample(ttfa_ms)
@@ -983,7 +1013,12 @@ class VoiceHarnessSession:
             }
         )
         await self._emit_telemetry()
-        self._arm_playback_watchdog(turn_id, max(0.4, (total_audio_ms + 450) / 1000))
+        if total_audio_ms <= 0:
+            await self._finish_playback_wait()
+            return
+        await self._arm_playback_watchdog(
+            turn_id, max(0.4, (total_audio_ms + 450) / 1000)
+        )
 
     async def _play_localized_ack(self, job_id: str, ack_text: str, gate_ms: int) -> None:
         """Synthesize and stream a native-script delegation ack in the user's active language."""
@@ -1005,6 +1040,8 @@ class VoiceHarnessSession:
         self._active_turn_id = turn_id
         self._active_turn_sentences = [ack_text]
         self._active_turn_played_seq = -1
+        self._playback_idle_turn = None
+        self._audio_complete_turn = None
         started = perf_counter()
         self._turn_created_at[turn_id] = started
         self._remember_turn_created(turn_id)
@@ -1034,17 +1071,34 @@ class VoiceHarnessSession:
         self._playback_started_at = monotonic()
         await self._set_state("SPEAKING", f"Playing localized {mode} ({self._language})")
 
-        try:
-            async for frame in self._tts_fn(ack_text, 0, _on_meta):
-                if self._closed or self._awaiting_playback_turn != turn_id:
-                    return
-                for pkt in split_and_encode_pcm_frames(turn_id, 0, frame.sample_rate, frame.pcm):
-                    await self._send_binary(pkt)
-                total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
-        except Exception as exc:
-            logger.warning("Localized %s TTS failed (%s)", mode, type(exc).__name__)
+        tts_failed = False
+        for attempt in range(2):
+            yielded_any = total_audio_ms > 0
+            try:
+                async for frame in self._tts_fn(ack_text, 0, _on_meta):
+                    if self._closed or self._awaiting_playback_turn != turn_id:
+                        return
+                    yielded_any = True
+                    for pkt in split_and_encode_pcm_frames(
+                        turn_id, 0, frame.sample_rate, frame.pcm
+                    ):
+                        await self._send_binary(pkt)
+                    total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
+                break
+            except Exception as exc:
+                if attempt == 0 and not yielded_any:
+                    logger.warning(
+                        "Localized %s TTS failed; retrying once (%s)",
+                        mode,
+                        type(exc).__name__,
+                    )
+                    continue
+                tts_failed = True
+                logger.warning("Localized %s TTS failed (%s)", mode, type(exc).__name__)
+                break
         if self._closed or self._awaiting_playback_turn != turn_id:
             return
+        self._audio_complete_turn = turn_id
 
         ttfa_ms = round((perf_counter() - started) * 1000)
         self._record_ttfa_sample(ttfa_ms)
@@ -1078,8 +1132,21 @@ class VoiceHarnessSession:
                 "waterfall": waterfall,
             }
         )
+        if tts_failed and total_audio_ms <= 0:
+            await self._send_json(
+                {
+                    "type": "error",
+                    "message": "Voice playback was unavailable. Please try again.",
+                    "scope": "tts",
+                }
+            )
         await self._emit_telemetry()
-        self._arm_playback_watchdog(turn_id, max(0.4, (total_audio_ms + 450) / 1000))
+        if total_audio_ms <= 0:
+            await self._finish_playback_wait()
+            return
+        await self._arm_playback_watchdog(
+            turn_id, max(0.4, (total_audio_ms + 450) / 1000)
+        )
 
     def _start_fast_turn(
         self,
@@ -1126,6 +1193,8 @@ class VoiceHarnessSession:
         self._active_turn_id = turn_id
         self._active_turn_sentences = []
         self._active_turn_played_seq = -1
+        self._playback_idle_turn = None
+        self._audio_complete_turn = None
 
         started = perf_counter()
         self._turn_created_at[turn_id] = started
@@ -1156,29 +1225,43 @@ class VoiceHarnessSession:
                     if idx == 0:
                         tts_warm_hit = warm
 
-                try:
-                    async for frame in self._tts_fn(sentence, my_seq, _meta):
-                        if self._closed or self._active_turn_id != turn_id:
-                            return
-                        if tts_first_byte_ms is None:
-                            tts_first_byte_ms = round((perf_counter() - tts_started) * 1000)
-                        if ttfa_ms is None:
-                            ttfa_ms = round((perf_counter() - started) * 1000)
-                            self._last_ttfa_ms = ttfa_ms
-                            self._record_ttfa_sample(ttfa_ms)
-                            self._playback_started_at = monotonic()
-                            await self._set_state("SPEAKING", f"Streaming PCM chunk #{my_seq}")
-                        total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
-                        for pkt in split_and_encode_pcm_frames(
-                            turn_id, my_seq, frame.sample_rate, frame.pcm
-                        ):
-                            await self._send_binary(pkt)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    # Isolate single-sentence TTS glitches so text streaming still finishes cleanly.
-                    tts_error_count += 1
-                    logger.warning("Voice TTS chunk %d failed (%s)", my_seq, type(exc).__name__)
+                for attempt in range(2):
+                    yielded_any = False
+                    try:
+                        async for frame in self._tts_fn(sentence, my_seq, _meta):
+                            if self._closed or self._active_turn_id != turn_id:
+                                return
+                            yielded_any = True
+                            if tts_first_byte_ms is None:
+                                tts_first_byte_ms = round((perf_counter() - tts_started) * 1000)
+                            if ttfa_ms is None:
+                                ttfa_ms = round((perf_counter() - started) * 1000)
+                                self._last_ttfa_ms = ttfa_ms
+                                self._record_ttfa_sample(ttfa_ms)
+                                self._playback_started_at = monotonic()
+                                await self._set_state("SPEAKING", f"Streaming PCM chunk #{my_seq}")
+                            total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
+                            for pkt in split_and_encode_pcm_frames(
+                                turn_id, my_seq, frame.sample_rate, frame.pcm
+                            ):
+                                await self._send_binary(pkt)
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if attempt == 0 and not yielded_any:
+                            logger.warning(
+                                "Voice TTS chunk %d failed; retrying once (%s)",
+                                my_seq,
+                                type(exc).__name__,
+                            )
+                            continue
+                        # Isolate single-sentence TTS glitches so text streaming still finishes.
+                        tts_error_count += 1
+                        logger.warning(
+                            "Voice TTS chunk %d failed (%s)", my_seq, type(exc).__name__
+                        )
+                        break
 
         tts_worker = asyncio.create_task(_tts_worker())
         completed_normally = False
@@ -1266,6 +1349,8 @@ class VoiceHarnessSession:
 
             if self._closed or self._active_turn_id != turn_id:
                 return
+            if total_audio_ms > 0:
+                self._audio_complete_turn = turn_id
             completed_normally = True
             self._last_sentence_count = seq
             waterfall = {
@@ -1319,6 +1404,14 @@ class VoiceHarnessSession:
                     "waterfall": waterfall,
                 }
             )
+            if tts_error_count > 0 and total_audio_ms <= 0 and cleaned:
+                await self._send_json(
+                    {
+                        "type": "error",
+                        "message": "Voice playback was unavailable. Please try again.",
+                        "scope": "tts",
+                    }
+                )
         except asyncio.CancelledError:
             if spec_task and not spec_task.done():
                 spec_task.cancel()
@@ -1340,7 +1433,7 @@ class VoiceHarnessSession:
                 if completed_normally and total_audio_ms > 0:
                     elapsed_ms = (perf_counter() - started) * 1000
                     remaining_sec = max(0.25, (total_audio_ms - elapsed_ms + 450) / 1000)
-                    self._arm_playback_watchdog(turn_id, remaining_sec)
+                    await self._arm_playback_watchdog(turn_id, remaining_sec)
                     await self._emit_telemetry()
                 else:
                     await self._set_state(

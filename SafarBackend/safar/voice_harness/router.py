@@ -160,7 +160,7 @@ async def route_utterance(
                 }
             },
         },
-        timeout=8.0,
+        timeout=4.0,
     )
     if resp.status_code >= 400:
         raise RuntimeError(f"sarvam-prism returned HTTP {resp.status_code}")

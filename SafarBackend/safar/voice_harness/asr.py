@@ -65,9 +65,10 @@ class StreamingAsrAdapter:
         self._mock_chunks = 0
         self._pending_chunks: deque[bytes] = deque()
         self._pending_bytes = 0
-        self._max_pending_bytes = 64 * 1024
+        self._max_pending_bytes = 160 * 1024
         self._language = stt_realtime_lang_code(voice_settings.asr_language)
         self._active_language = self._language
+        self._realtime = voice_settings.asr_realtime
 
     @property
     def is_connected(self) -> bool:
@@ -127,20 +128,28 @@ class StreamingAsrAdapter:
             dropped = self._pending_chunks.popleft()
             self._pending_bytes -= len(dropped)
 
+    def _wire_language(self) -> str:
+        if self._realtime:
+            return "auto" if self._language in ("", "unknown") else self._language
+        return stt_realtime_lang_code(self._language)
+
     async def _send_audio_chunk(self, ws, chunk: bytes) -> bool:
         try:
-            wav = wrap_pcm16_as_wav(chunk, voice_settings.asr_sample_rate)
-            await ws.send(
-                json.dumps(
-                    {
-                        "audio": {
-                            "data": base64.b64encode(wav).decode("ascii"),
-                            "sample_rate": voice_settings.asr_sample_rate,
-                            "encoding": "audio/wav",
-                        }
+            if self._realtime:
+                payload = {
+                    "event": "audio_input",
+                    "audio": base64.b64encode(chunk).decode("ascii"),
+                }
+            else:
+                wav = wrap_pcm16_as_wav(chunk, voice_settings.asr_sample_rate)
+                payload = {
+                    "audio": {
+                        "data": base64.b64encode(wav).decode("ascii"),
+                        "sample_rate": voice_settings.asr_sample_rate,
+                        "encoding": "audio/wav",
                     }
-                )
-            )
+                }
+            await ws.send(json.dumps(payload))
             return True
         except Exception:
             if self._ws is ws:
@@ -154,23 +163,35 @@ class StreamingAsrAdapter:
             chunk = self._pending_chunks.popleft()
             self._pending_bytes -= len(chunk)
             if not await self._send_audio_chunk(ws, chunk):
+                self._pending_chunks.appendleft(chunk)
+                self._pending_bytes += len(chunk)
                 return
 
     async def _connect(self) -> None:
-        endpoint = (
-            "wss://api.sarvam.ai/speech-to-text-realtime/ws"
-            if voice_settings.asr_realtime
-            else "wss://api.sarvam.ai/speech-to-text/ws"
-        )
-        params = urlencode(
-            {
-                "model": voice_settings.asr_model,
-                "language-code": stt_realtime_lang_code(self._language),
-                "mode": voice_settings.asr_mode,
-                "sample_rate": str(voice_settings.asr_sample_rate),
-                "vad_signals": "true",
-            }
-        )
+        self._realtime = voice_settings.asr_realtime
+        if self._realtime:
+            endpoint = "wss://api.sarvam.ai/speech-to-text-realtime/ws"
+            params = urlencode(
+                {
+                    "language_code": self._wire_language(),
+                    "model": voice_settings.asr_model,
+                    "mode": voice_settings.asr_mode,
+                    "stream_type": "fast",
+                    "encoding": "linear16",
+                    "sample_rate": str(voice_settings.asr_sample_rate),
+                }
+            )
+        else:
+            endpoint = "wss://api.sarvam.ai/speech-to-text/ws"
+            params = urlencode(
+                {
+                    "model": voice_settings.asr_model,
+                    "language-code": self._wire_language(),
+                    "mode": voice_settings.asr_mode,
+                    "sample_rate": str(voice_settings.asr_sample_rate),
+                    "vad_signals": "true",
+                }
+            )
         url = f"{endpoint}?{params}"
         try:
             ws = await websockets.connect(
@@ -201,10 +222,41 @@ class StreamingAsrAdapter:
                 except (TypeError, ValueError):
                     await self._on_error("Malformed ASR frame received from saaras:v4.")
                     continue
+                if not isinstance(msg, dict):
+                    continue
+                if self._realtime:
+                    event = str(msg.get("event") or "")
+                    if event == "error":
+                        await self._on_error(
+                            str(
+                                msg.get("message")
+                                or msg.get("code")
+                                or "saaras:v4 realtime pipeline error."
+                            )
+                        )
+                    elif event == "vad.speech_start":
+                        await self._on_vad("speech_start", "asr")
+                    elif event == "vad.speech_end":
+                        await self._on_vad("speech_end", "asr")
+                    elif event == "transcript.partial":
+                        text = str(msg.get("text") or "").strip()
+                        if text:
+                            await self._on_interim(text)
+                    elif event == "transcript.final":
+                        text = str(msg.get("text") or "").strip()
+                        if text:
+                            await self._on_final(text)
+                    continue
                 msg_type = str(msg.get("type") or "")
                 data = msg.get("data") if isinstance(msg.get("data"), dict) else msg
                 if msg_type == "error":
-                    await self._on_error(str(data.get("message") or "saaras:v4 pipeline error."))
+                    await self._on_error(
+                        str(
+                            data.get("message")
+                            or data.get("error")
+                            or "saaras:v4 pipeline error."
+                        )
+                    )
                     continue
                 signal = str(data.get("signal_type") or data.get("event") or msg_type)
                 if signal in ("START_SPEECH", "speech_start"):
@@ -267,7 +319,7 @@ class StreamingAsrAdapter:
                 await self._on_vad("speech_end", "asr")
                 await self._on_final("Plan a 3-day Rishikesh trip for 4 friends under ₹6,000.")
             return
-        if self._ws is not None:
+        if self._ws is not None and not self._realtime:
             with suppress(Exception):
                 await self._ws.send(json.dumps({"type": "flush"}))
 

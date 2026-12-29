@@ -306,6 +306,9 @@ export class MicStreamer {
           this.ducked = false;
           this.quietCount = 0;
           if (echoActive || (this.audioMode === 'headphones' && this.isInEchoWindow())) {
+            // Always announce speech onset so the server tracks `_user_speaking` and state,
+            // then send the echo-verified barge-in request.
+            this.callbacks.onSpeechStart(rms);
             this.callbacks.onConfirmedBargeIn(rms);
           } else {
             this.callbacks.onSpeechStart(rms);

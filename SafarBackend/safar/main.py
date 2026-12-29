@@ -604,6 +604,9 @@ async def voice_socket(ws: WebSocket, sessionId: str):
     token = ws.cookies.get(COOKIE)
     if not token or not _is_origin_allowed(ws.headers.get("origin"), ws):
         return await ws.close(code=1008)
+    # Accept immediately so the browser handshake and queued mic/control frames never
+    # block on two serial DB lookups on cold/free-tier Postgres.
+    await ws.accept()
     user = digest(token)
     auth_user, initial_snapshot = await asyncio.gather(
         is_authenticated_ws(ws),
@@ -611,7 +614,6 @@ async def voice_socket(ws: WebSocket, sessionId: str):
     )
     if auth_user is None or not initial_snapshot:
         return await ws.close(code=1008)
-    await ws.accept()
 
     send_lock = asyncio.Lock()
 
@@ -637,6 +639,18 @@ async def voice_socket(ws: WebSocket, sessionId: str):
     await harness.init(
         initial_snapshot=initial_snapshot if isinstance(initial_snapshot, dict) else None
     )
+
+    # Decouple upstream ASR socket sends from the browser receive loop so barge-in,
+    # playback acks, and text input are never delayed by ASR backpressure.
+    audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+
+    async def _pump_audio() -> None:
+        while True:
+            chunk = await audio_queue.get()
+            with suppress(Exception):
+                await harness.handle_binary_audio(chunk)
+
+    audio_task = asyncio.create_task(_pump_audio())
     try:
         while True:
             packet = await ws.receive()
@@ -646,7 +660,10 @@ async def voice_socket(ws: WebSocket, sessionId: str):
             if raw_bytes is not None:
                 if len(raw_bytes) > MAX_FRAME:
                     return await ws.close(code=1009)
-                await harness.handle_binary_audio(raw_bytes)
+                if audio_queue.full():
+                    with suppress(asyncio.QueueEmpty):
+                        audio_queue.get_nowait()
+                audio_queue.put_nowait(raw_bytes)
                 continue
             raw_text = packet.get("text")
             if raw_text is None:
@@ -673,6 +690,9 @@ async def voice_socket(ws: WebSocket, sessionId: str):
     except WebSocketDisconnect:
         pass
     finally:
+        audio_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await audio_task
         await harness.close()
 
 
