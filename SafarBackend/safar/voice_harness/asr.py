@@ -5,6 +5,7 @@ import base64
 import json
 import math
 import struct
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from urllib.parse import urlencode
@@ -62,8 +63,15 @@ class StreamingAsrAdapter:
         self._mock_speech_frames = 0
         self._mock_silence_frames = 0
         self._mock_chunks = 0
+        self._pending_chunks: deque[bytes] = deque()
+        self._pending_bytes = 0
+        self._max_pending_bytes = 64 * 1024
         self._language = stt_realtime_lang_code(voice_settings.asr_language)
         self._active_language = self._language
+
+    @property
+    def is_connected(self) -> bool:
+        return self._ws is not None or voice_settings.mock_mode
 
     @property
     def effective_language(self) -> str:
@@ -106,6 +114,48 @@ class StreamingAsrAdapter:
             return
         self._connect_task = asyncio.create_task(self._connect())
 
+    def prewarm(self) -> None:
+        """Open the streaming ASR socket before the first microphone frame arrives."""
+        if not self._closed and not voice_settings.mock_mode:
+            self.start()
+
+    def _queue_pending(self, chunk: bytes) -> None:
+        payload = bytes(chunk)
+        self._pending_chunks.append(payload)
+        self._pending_bytes += len(payload)
+        while self._pending_bytes > self._max_pending_bytes and self._pending_chunks:
+            dropped = self._pending_chunks.popleft()
+            self._pending_bytes -= len(dropped)
+
+    async def _send_audio_chunk(self, ws, chunk: bytes) -> bool:
+        try:
+            wav = wrap_pcm16_as_wav(chunk, voice_settings.asr_sample_rate)
+            await ws.send(
+                json.dumps(
+                    {
+                        "audio": {
+                            "data": base64.b64encode(wav).decode("ascii"),
+                            "sample_rate": voice_settings.asr_sample_rate,
+                            "encoding": "audio/wav",
+                        }
+                    }
+                )
+            )
+            return True
+        except Exception:
+            if self._ws is ws:
+                self._ws = None
+            with suppress(Exception):
+                await ws.close()
+            return False
+
+    async def _flush_pending(self, ws) -> None:
+        while self._pending_chunks and self._ws is ws and not self._closed:
+            chunk = self._pending_chunks.popleft()
+            self._pending_bytes -= len(chunk)
+            if not await self._send_audio_chunk(ws, chunk):
+                return
+
     async def _connect(self) -> None:
         endpoint = (
             "wss://api.sarvam.ai/speech-to-text-realtime/ws"
@@ -134,6 +184,9 @@ class StreamingAsrAdapter:
                 return
             self._ws = ws
             self._reader_task = asyncio.create_task(self._read_loop(ws))
+            # Flush speech buffered while the socket was connecting so the opening
+            # words are never dropped (parity with instant-connect voice transports).
+            await self._flush_pending(ws)
         except Exception as exc:
             if not self._closed:
                 await self._on_error(f"saaras:v4 connection error: {type(exc).__name__}")
@@ -193,27 +246,15 @@ class StreamingAsrAdapter:
         if voice_settings.mock_mode:
             await self._process_mock_vad(chunk)
             return
-        if self._ws is None:
+        ws = self._ws
+        if ws is None:
             self.start()
+            self._queue_pending(chunk)
             return
-        try:
-            wav = wrap_pcm16_as_wav(chunk, voice_settings.asr_sample_rate)
-            await self._ws.send(
-                json.dumps(
-                    {
-                        "audio": {
-                            "data": base64.b64encode(wav).decode("ascii"),
-                            "sample_rate": voice_settings.asr_sample_rate,
-                            "encoding": "audio/wav",
-                        }
-                    }
-                )
-            )
-        except Exception:
-            if self._ws is not None:
-                with suppress(Exception):
-                    await self._ws.close()
-                self._ws = None
+        if not await self._send_audio_chunk(ws, chunk):
+            # Reconnect on the next frame while preserving this frame's audio.
+            self._queue_pending(chunk)
+            self.start()
 
     async def flush(self) -> None:
         if voice_settings.mock_mode:
@@ -264,6 +305,8 @@ class StreamingAsrAdapter:
         self._mock_speech_frames = 0
         self._mock_silence_frames = 0
         self._mock_chunks = 0
+        self._pending_chunks.clear()
+        self._pending_bytes = 0
         if self._connect_task and not self._connect_task.done():
             self._connect_task.cancel()
             with suppress(asyncio.CancelledError):

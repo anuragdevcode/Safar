@@ -56,6 +56,7 @@ export function useVoiceHarness() {
   const voiceTurnIdsRef = useRef<Map<number, string>>(new Map());
   const activeJobIdsRef = useRef<Set<string>>(new Set());
   const eventQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const heartbeatRef = useRef<number | null>(null);
   const audioModeRef = useRef<AudioOutputMode>('speakers');
   const mutedRef = useRef(false);
 
@@ -81,6 +82,10 @@ export function useVoiceHarness() {
   const stop = useCallback(() => {
     activeRef.current = false;
     clearTimers();
+    if (heartbeatRef.current !== null) {
+      window.clearInterval(heartbeatRef.current);
+      heartbeatRef.current = null;
+    }
     syncUnsubRef.current?.();
     syncUnsubRef.current = null;
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -205,7 +210,7 @@ export function useVoiceHarness() {
               text: '',
               timestamp: nowLabel(),
               meta:
-                msg.mode === 'delegation_ack'
+                msg.mode === 'delegation_ack' || msg.mode === 'job_progress'
                   ? 'Safar Voice · Updating trip'
                   : msg.mode === 'job_announcement'
                     ? 'Safar Voice · Trip update'
@@ -314,6 +319,10 @@ export function useVoiceHarness() {
     });
 
     const player = new AudioPlayer({
+      onFirstPlay: (turnId) => {
+        // Backchannels use ids >= 100000 and are not measured as main turns.
+        if (turnId < 100_000) sendJson({ type: 'playback_started', turnId });
+      },
       onPlaybackProgress: (turnId, playedSeq) =>
         sendJson({ type: 'playback_progress', turnId, playedSeq }),
       onPlaybackIdle: (turnId) => sendJson({ type: 'playback_idle', turnId }),
@@ -382,6 +391,11 @@ export function useVoiceHarness() {
       syncSnapshot();
       sendJson({ type: 'start_listening' });
       setVoice((prev) => (prev ? { ...prev, phase: 'listening' } : prev));
+      // Keep idle proxies and load balancers from dropping a live voice session.
+      if (heartbeatRef.current !== null) window.clearInterval(heartbeatRef.current);
+      heartbeatRef.current = window.setInterval(() => {
+        sendJson({ type: 'ping', ts: Date.now() });
+      }, 20_000);
     };
 
     ws.onmessage = (event) => {

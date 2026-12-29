@@ -76,7 +76,7 @@ export interface GateResult {
 
 export interface LatencyWaterfall {
   turnId: number;
-  mode: 'quick_reply' | 'delegation_ack' | 'job_announcement';
+  mode: 'quick_reply' | 'delegation_ack' | 'job_progress' | 'job_announcement';
   gateMs?: number;
   speculativeLlmUsed: boolean;
   llmTtftMs?: number;
@@ -107,6 +107,17 @@ export interface TelemetrySnapshot {
   activeJobCount: number;
   completedJobCount: number;
   queuedInjectionCount: number;
+  speechEagerness?: 'low' | 'medium' | 'high';
+  holdAutoResumeMs?: number;
+  asrConnected?: boolean;
+  lastAudibleTtfaMs?: number | null;
+  ttfaP50Ms?: number | null;
+  ttfaP95Ms?: number | null;
+  audibleTtfaP50Ms?: number | null;
+  audibleTtfaP95Ms?: number | null;
+  lastJobDurationMs?: number | null;
+  jobDurationP50Ms?: number | null;
+  jobDurationP95Ms?: number | null;
   models: {
     asr: string;
     router: string;
@@ -125,7 +136,12 @@ export type ServerMessage =
   | {
       type: 'assistant_start';
       turnId: number;
-      mode: 'quick_reply' | 'delegation_ack' | 'job_announcement' | 'backchannel';
+      mode:
+        | 'quick_reply'
+        | 'delegation_ack'
+        | 'job_progress'
+        | 'job_announcement'
+        | 'backchannel';
       jobId?: string;
       tone?: BackchannelTone;
     }

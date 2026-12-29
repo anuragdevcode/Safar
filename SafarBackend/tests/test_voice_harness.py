@@ -1,6 +1,7 @@
 """Unit and integration tests for the integrated dual-brain voice harness."""
 
 import asyncio
+import base64
 import json
 
 import pytest
@@ -19,6 +20,11 @@ from safar.voice_harness import (
     route_utterance,
     split_and_encode_pcm_frames,
     warm_delegation_ack_cache,
+)
+from safar.voice_harness.settings import (
+    DELEGATION_PROGRESS_BY_LANG,
+    HINGLISH_DELEGATION_PROGRESS,
+    voice_settings,
 )
 from safar.voice_harness.tts import PcmFrame
 
@@ -683,6 +689,289 @@ def test_voice_snapshot_sync_coalesces_stale_frames_and_flushes_before_jobs(monk
         assert result[0]
         assert db.session_calls == 1
         assert seen_revisions == [5]
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_streaming_asr_prewarms_and_buffers_opening_audio(monkeypatch):
+    import safar.voice_harness.asr as asr_module
+
+    monkeypatch.setenv("VOICE_MOCK_MODE", "false")
+    monkeypatch.setenv("SAFAR_ENABLE_SARVAM", "true")
+    monkeypatch.setenv("SARVAM_API_KEY", "test-key")
+
+    async def run():
+        sent: list[bytes] = []
+        gate = asyncio.Event()
+
+        class FakeWs:
+            def __init__(self):
+                self._stop = asyncio.Event()
+
+            async def send(self, raw):
+                sent.append(raw)
+
+            async def close(self):
+                self._stop.set()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                await self._stop.wait()
+                raise StopAsyncIteration
+
+        async def fake_connect(*_args, **_kwargs):
+            await gate.wait()
+            return FakeWs()
+
+        monkeypatch.setattr(asr_module.websockets, "connect", fake_connect)
+
+        async def noop(*_args):
+            return None
+
+        adapter = asr_module.StreamingAsrAdapter(noop, noop, noop, noop)
+        adapter.prewarm()
+        await adapter.push_pcm16(b"\x01\x00" * 512)
+        await adapter.push_pcm16(b"\x02\x00" * 512)
+        assert sent == []
+        gate.set()
+        for _ in range(60):
+            if len(sent) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(sent) == 2
+        first = base64.b64decode(json.loads(sent[0])["audio"]["data"])
+        second = base64.b64decode(json.loads(sent[1])["audio"]["data"])
+        assert first[44:46] == b"\x01\x00"
+        assert second[44:46] == b"\x02\x00"
+        assert adapter.is_connected is True
+        await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_full_duplex_barge_in_from_interim_and_while_thinking():
+    async def run():
+        events: list[dict] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        session = VoiceHarnessSession(send_json, send_binary)
+        await session.init()
+        session._record_assistant_spoken("I am checking your itinerary right now")
+        session._state = "SPEAKING"
+        session._active_turn_id = 4
+        session._awaiting_playback_turn = 4
+        session._active_turn_sentences = ["I am checking your itinerary right now"]
+        session._active_turn_played_seq = -1
+
+        # Leaked assistant audio in a partial transcript must not interrupt playback.
+        await session._on_asr_interim("checking your itinerary")
+        assert not any(e.get("type") == "barge_in" for e in events)
+
+        # Genuine user speech interrupts immediately from the interim transcript.
+        await session._on_asr_interim("show me hotels")
+        assert any(e.get("type") == "barge_in" and e["abortedTurnId"] == 4 for e in events)
+
+        # In speakers mode, ASR onset while thinking has no playback to echo so it barges in.
+        events.clear()
+        session._state = "THINKING"
+        session._active_turn_id = 5
+        task = asyncio.create_task(asyncio.sleep(10))
+        session._active_turn_task = task
+        await session._handle_vad("speech_start", "asr")
+        assert any(e.get("type") == "barge_in" and e["abortedTurnId"] == 5 for e in events)
+        await asyncio.sleep(0)
+        assert task.cancelled() or task.done()
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_voice_latency_telemetry_tracks_audible_playback():
+    async def run():
+        events: list[dict] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        session = VoiceHarnessSession(send_json, send_binary)
+        await session.init()
+        await session.handle_final_utterance("hello there how are you")
+        for _ in range(60):
+            if any(e.get("type") == "assistant_complete" for e in events):
+                break
+            await asyncio.sleep(0.02)
+        done = next(e for e in events if e.get("type") == "assistant_complete")
+        assert done["waterfall"]["ttfaMs"] is not None
+        await session.handle_client_message(
+            {"type": "playback_started", "turnId": done["turnId"]}
+        )
+        snap = session.snapshot()
+        assert snap["lastAudibleTtfaMs"] is not None
+        assert snap["audibleTtfaP50Ms"] == snap["lastAudibleTtfaMs"]
+        assert snap["ttfaP50Ms"] == done["waterfall"]["ttfaMs"]
+        assert snap["speechEagerness"] in ("low", "medium", "high")
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_long_job_emits_one_localized_progress_update(monkeypatch):
+    monkeypatch.setenv("VOICE_JOB_PROGRESS_SEC", "0.12")
+
+    async def run():
+        events: list[dict] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        async def instant_fast(_messages, _http, mode, mock_text_override=None):
+            yield "Got it, working on that in the background."
+
+        async def slow_runner(_job_id, _prompt, _emit):
+            await asyncio.sleep(0.5)
+            return "Trip updated with live stays."
+
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            fast_fn=instant_fast,
+            deep_runner=slow_runner,
+        )
+        await session.init()
+        await session.handle_client_message(
+            {"type": "text_input", "text": "Plan a 3-day trip to Rishikesh"}
+        )
+        for _ in range(80):
+            if any(e.get("type") == "assistant_complete" for e in events):
+                break
+            await asyncio.sleep(0.02)
+        ack = next(e for e in events if e.get("type") == "assistant_complete")
+        await session.handle_client_message({"type": "playback_idle", "turnId": ack["turnId"]})
+
+        for _ in range(100):
+            if any(
+                e.get("type") == "assistant_start" and e.get("mode") == "job_progress"
+                for e in events
+            ):
+                break
+            await asyncio.sleep(0.02)
+        progress = next(
+            e
+            for e in events
+            if e.get("type") == "assistant_start" and e.get("mode") == "job_progress"
+        )
+        assert progress["language"] == "en-IN"
+        for _ in range(100):
+            if any(
+                e.get("type") == "assistant_complete" and e.get("turnId") == progress["turnId"]
+                for e in events
+            ):
+                break
+            await asyncio.sleep(0.02)
+        update = next(
+            e
+            for e in events
+            if e.get("type") == "assistant_complete" and e.get("turnId") == progress["turnId"]
+        )
+        assert update["text"] == DELEGATION_PROGRESS_BY_LANG["en-IN"]
+        assert sum(1 for e in events if e.get("mode") == "job_progress") == 1
+
+        for _ in range(100):
+            if any(
+                e.get("type") == "job_update" and e["job"]["status"] == "completed"
+                for e in events
+            ):
+                break
+            await asyncio.sleep(0.02)
+        snap = session.snapshot()
+        assert snap["lastJobDurationMs"] is not None
+        assert snap["jobDurationP50Ms"] is not None
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_speech_eagerness_and_prompt_sections(monkeypatch):
+    from safar.voice_harness.fast_llm import build_fast_voice_system_prompt
+
+    monkeypatch.setenv("VOICE_SPEECH_EAGERNESS", "high")
+    assert voice_settings.speech_eagerness == "high"
+    assert voice_settings.hold_auto_resume_sec < 2.2
+    assert voice_settings.router_continue_threshold > 0.85
+    assert HINGLISH_DELEGATION_PROGRESS
+
+    prompt = build_fast_voice_system_prompt("Respond only in English.")
+    for section in (
+        "# Role and Objective",
+        "# Reasoning and Pace",
+        "# Preambles",
+        "# Verbosity",
+        "# Unclear Audio and Silence",
+        "# Trip Data and Honesty",
+    ):
+        assert section in prompt
+
+
+def test_barge_in_keeps_background_delegation_running():
+    async def run():
+        events: list[dict] = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        async def slow_runner(_job_id, _prompt, _emit):
+            started.set()
+            await release.wait()
+            return "Background trip updated."
+
+        session = VoiceHarnessSession(send_json, send_binary, deep_runner=slow_runner)
+        await session.init()
+        job = session._jobs.enqueue("Plan a trip to Manali")
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+
+        session._state = "THINKING"
+        session._active_turn_id = 9
+        active = asyncio.create_task(asyncio.sleep(10))
+        session._active_turn_task = active
+        await session.trigger_barge_in("User spoke")
+        await asyncio.sleep(0)
+        assert active.cancelled() or active.done()
+
+        release.set()
+        for _ in range(80):
+            if any(
+                e.get("type") == "job_update"
+                and e["job"]["jobId"] == job["jobId"]
+                and e["job"]["status"] == "completed"
+                for e in events
+            ):
+                break
+            await asyncio.sleep(0.02)
+        assert any(
+            e.get("type") == "job_update"
+            and e["job"]["jobId"] == job["jobId"]
+            and e["job"]["status"] == "completed"
+            for e in events
+        )
         await session.close()
 
     asyncio.run(run())

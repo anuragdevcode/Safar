@@ -39,6 +39,24 @@ HINGLISH_DELEGATION_ACK = (
     "Samajh gaya, main ise background mein ready kar raha hoon. Tab tak aap pooch sakte hain."
 )
 
+DELEGATION_PROGRESS_BY_LANG: dict[str, str] = {
+    "en-IN": "Still checking the live options. I'll update you as soon as it's ready.",
+    "hi-IN": "मैं अभी भी लाइव विकल्पों की जाँच कर रहा हूँ। तैयार होते ही आपको बताता हूँ।",
+    "bn-IN": "আমি এখনও লাইভ অপশনগুলো যাচাই করছি। প্রস্তুত হলেই আপনাকে জানাব।",
+    "ta-IN": "நான் இன்னும் நேரடி விருப்பங்களைச் சரிபார்க்கிறேன். தயாராகும் போது உடனே சொல்கிறேன்.",
+    "te-IN": "నేను ఇంకా లైవ్ ఎంపికలను తనిఖీ చేస్తున్నాను. సిద్ధమైన వెంటనే మీకు చెబుతాను.",
+    "gu-IN": "હું હજી લાઇવ વિકલ્પો તપાસી રહ્યો છું. તૈયાર થતાં જ તમને જણાવીશ.",
+    "kn-IN": "ನಾನು ಇನ್ನೂ ಲೈವ್ ಆಯ್ಕೆಗಳನ್ನು ಪರಿಶೀಲಿಸುತ್ತಿದ್ದೇನೆ. ಸಿದ್ಧವಾದ ತಕ್ಷಣ ನಿಮಗೆ ತಿಳಿಸುತ್ತೇನೆ.",
+    "ml-IN": "ഞാൻ ഇപ്പോഴും ലൈവ് ഓപ്ഷനുകൾ പരിശോധിക്കുകയാണ്. തയ്യാറായാൽ ഉടൻ അറിയിക്കാം.",
+    "mr-IN": "मी अजूनही लाइव्ह पर्याय तपासत आहे. तयार झाल्यावर लगेच सांगेन.",
+    "pa-IN": "ਮੈਂ ਅਜੇ ਵੀ ਲਾਈਵ ਵਿਕਲਪ ਚੈੱਕ ਕਰ ਰਿਹਾ ਹਾਂ। ਤਿਆਰ ਹੁੰਦੇ ਹੀ ਤੁਹਾਨੂੰ ਦੱਸਾਂਗਾ।",
+    "od-IN": "ମୁଁ ଏବେ ବି ଲାଇଭ୍ ବିକଳ୍ପଗୁଡ଼ିକ ଯାଞ୍ଚ କରୁଛି। ପ୍ରସ୍ତୁତ ହେଲେ ଆପଣଙ୍କୁ ଜଣାଇବି।",
+}
+
+HINGLISH_DELEGATION_PROGRESS = (
+    "Main abhi bhi live options check kar raha hoon. Ready hote hi bata dunga."
+)
+
 PROSODY_FOR_TONE: dict[str, dict[str, float]] = {
     "excited": {"pace": 1.10, "pitch": 0.14, "loudness": 0.96, "temperature": 0.75},
     "curious": {"pace": 1.02, "pitch": 0.11, "loudness": 0.86, "temperature": 0.70},
@@ -62,6 +80,14 @@ def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name, "").strip()
     try:
         return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    try:
+        return float(raw) if raw else default
     except ValueError:
         return default
 
@@ -157,8 +183,32 @@ class VoiceHarnessSettings:
         return _env_int("VOICE_CLAUSE_WORDS", 12)
 
     @property
+    def speech_eagerness(self) -> str:
+        """Semantic turn-taking eagerness: low, medium (default), or high."""
+        raw = _env_str("VOICE_SPEECH_EAGERNESS", "medium").lower()
+        return raw if raw in ("low", "medium", "high") else "medium"
+
+    @property
     def hold_auto_resume_sec(self) -> float:
-        return 4.5
+        """Pause budget after an unfinished utterance before Safar resumes the turn."""
+        override = _env_float("VOICE_TURN_HOLD_SEC", -1.0)
+        if override >= 0:
+            return override
+        return {"low": 3.2, "medium": 2.2, "high": 1.4}[self.speech_eagerness]
+
+    @property
+    def router_continue_threshold(self) -> float:
+        """Confidence needed before holding the floor on a trailing-off utterance."""
+        return {"low": 0.78, "medium": 0.85, "high": 0.92}[self.speech_eagerness]
+
+    @property
+    def interim_barge_in(self) -> bool:
+        return _env_bool("VOICE_INTERIM_BARGE_IN", True)
+
+    @property
+    def job_progress_sec(self) -> float:
+        """Delay before one concise spoken progress update for a long background task."""
+        return max(0.0, _env_float("VOICE_JOB_PROGRESS_SEC", 8.0))
 
     @property
     def backchannel_cooldown_sec(self) -> float:

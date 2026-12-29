@@ -185,7 +185,7 @@ async def route_utterance(
     # Guard against over-eager silence holds: never pause silently unless strongly unfinished,
     # and never hold questions or explicit requests to keep speaking.
     if decision == "CONTINUE_LISTENING" and (
-        probabilities["CONTINUE_LISTENING"] < 0.85
+        probabilities["CONTINUE_LISTENING"] < voice_settings.router_continue_threshold
         or _EXPLICIT_CONTINUE_OR_QUESTION_RE.search(utterance)
     ):
         decision = "QUICK_REPLY"

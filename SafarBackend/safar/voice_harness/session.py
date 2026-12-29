@@ -24,7 +24,9 @@ from .router import route_utterance
 from .settings import (
     BACKCHANNEL_TURN_BASE,
     DELEGATION_ACK_BY_LANG,
+    DELEGATION_PROGRESS_BY_LANG,
     HINGLISH_DELEGATION_ACK,
+    HINGLISH_DELEGATION_PROGRESS,
     voice_settings,
 )
 from .tts import (
@@ -47,6 +49,14 @@ _TOKEN_RE = re.compile(r"[^a-z0-9\s\u0900-\u0DFF]")
 
 def tokenize_words(text: str) -> list[str]:
     return [w for w in _TOKEN_RE.sub(" ", text.lower()).split() if len(w) > 1]
+
+
+def _percentile(values: list[int], pct: float) -> int | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, round((len(ordered) - 1) * pct)))
+    return ordered[index]
 
 
 class VoiceHarnessSession:
@@ -142,6 +152,7 @@ class VoiceHarnessSession:
         self._injection_timer: asyncio.Task | None = None
         self._hold_timer: asyncio.Task | None = None
         self._playback_timer: asyncio.Task | None = None
+        self._job_progress_timer: asyncio.Task | None = None
         self._awaiting_playback_turn: int | None = None
         self._playback_started_at = 0.0
         self._active_turn_sentences: list[str] = []
@@ -151,6 +162,12 @@ class VoiceHarnessSession:
         self._last_ttfa_ms: int | None = None
         self._last_sentence_count: int | None = None
         self._last_waterfall: dict[str, Any] | None = None
+        self._turn_created_at: dict[int, float] = {}
+        self._ttfa_samples: list[int] = []
+        self._audible_samples: list[int] = []
+        self._job_duration_samples: list[int] = []
+        self._last_audible_ttfa_ms: int | None = None
+        self._last_job_duration_ms: int | None = None
         self._closed = False
 
     def update_snapshot(self, snapshot: dict[str, Any] | None) -> bool:
@@ -262,6 +279,9 @@ class VoiceHarnessSession:
         await self._send_json(
             {"type": "ready", "sessionId": self.session_id, "telemetry": self.snapshot()}
         )
+        # Prewarm after `ready` so a transient upstream ASR error cannot arrive
+        # before the client's first handshake frame.
+        self._asr.prewarm()
 
     async def handle_binary_audio(self, chunk: bytes) -> None:
         if not self._closed:
@@ -308,6 +328,10 @@ class VoiceHarnessSession:
                 played = msg.get("playedSeq", -1)
                 if isinstance(played, int):
                     self._active_turn_played_seq = max(self._active_turn_played_seq, played)
+        elif msg_type == "playback_started":
+            turn_id = msg.get("turnId")
+            if isinstance(turn_id, int):
+                await self._record_playback_started(turn_id)
         elif msg_type == "playback_idle":
             if msg.get("turnId") == self._awaiting_playback_turn:
                 await self._finish_playback_wait()
@@ -323,6 +347,7 @@ class VoiceHarnessSession:
             self._cancel_task("_hold_timer")
             self._cancel_task("_backchannel_timer")
             self._cancel_task("_backchannel_task")
+            self._cancel_task("_job_progress_timer")
             self._pending_utterance = ""
             self._live_partial = ""
             self._recent_assistant.clear()
@@ -366,8 +391,9 @@ class VoiceHarnessSession:
         self._gate_task = None
         self._spec_task = None
 
+        current = asyncio.current_task()
         for task in (spec_task, turn_task, gate_task):
-            if task and not task.done():
+            if task and task is not current and not task.done():
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
@@ -408,6 +434,29 @@ class VoiceHarnessSession:
         self._recent_assistant.append((clean, now))
         self._recent_assistant = [(t, at) for t, at in self._recent_assistant if now - at < 8.0]
 
+    def _remember_turn_created(self, turn_id: int) -> None:
+        self._turn_created_at = {
+            tid: created
+            for tid, created in self._turn_created_at.items()
+            if tid == turn_id or len(self._turn_created_at) <= 20 or tid > turn_id - 20
+        }
+
+    def _record_ttfa_sample(self, ttfa_ms: int | None) -> None:
+        if ttfa_ms is None:
+            return
+        self._ttfa_samples.append(max(0, round(ttfa_ms)))
+        self._ttfa_samples = self._ttfa_samples[-100:]
+
+    async def _record_playback_started(self, turn_id: int) -> None:
+        created = self._turn_created_at.get(turn_id)
+        if created is None:
+            return
+        audible_ms = max(0, round((perf_counter() - created) * 1000))
+        self._last_audible_ttfa_ms = audible_ms
+        self._audible_samples.append(audible_ms)
+        self._audible_samples = self._audible_samples[-100:]
+        await self._emit_telemetry()
+
     def _cancel_task(self, attr: str) -> None:
         task: asyncio.Task | None = getattr(self, attr, None)
         setattr(self, attr, None)
@@ -415,13 +464,59 @@ class VoiceHarnessSession:
             task.cancel()
 
     async def _on_job_update(self, job: dict[str, Any]) -> None:
-        if not self._closed:
-            await self._send_json({"type": "job_update", "job": job})
-            await self._emit_telemetry()
+        if self._closed:
+            return
+        if job.get("status") == "running":
+            self._arm_job_progress(job)
+        elif job.get("status") in ("completed", "failed"):
+            self._cancel_task("_job_progress_timer")
+        await self._send_json({"type": "job_update", "job": job})
+        await self._emit_telemetry()
+
+    def _arm_job_progress(self, job: dict[str, Any]) -> None:
+        """Send one concise spoken progress update if a deep job runs noticeably long."""
+        self._cancel_task("_job_progress_timer")
+        delay = voice_settings.job_progress_sec
+        if delay <= 0 or self._closed:
+            return
+        job_id = str(job.get("jobId") or "")
+
+        async def _tick() -> None:
+            await asyncio.sleep(delay)
+            if self._closed:
+                return
+            active_jobs, _ = self._jobs.counts()
+            if active_jobs <= 0:
+                return
+            if (
+                self._user_speaking
+                or self._state != "IDLE"
+                or self._active_turn_task
+                or self._awaiting_playback_turn is not None
+                or self._injection_queue
+                or self._injection_timer
+            ):
+                return
+            if self._is_hinglish:
+                text = HINGLISH_DELEGATION_PROGRESS
+            else:
+                text = DELEGATION_PROGRESS_BY_LANG.get(
+                    self._language, DELEGATION_PROGRESS_BY_LANG["en-IN"]
+                )
+            await self._play_localized_status(job_id, text, 0, mode="job_progress")
+
+        self._job_progress_timer = asyncio.create_task(_tick())
 
     async def _on_job_complete(self, job: dict[str, Any]) -> None:
         if self._closed:
             return
+        self._cancel_task("_job_progress_timer")
+        duration = job.get("durationMs")
+        if isinstance(duration, (int, float)):
+            rounded = max(0, round(duration))
+            self._last_job_duration_ms = rounded
+            self._job_duration_samples.append(rounded)
+            self._job_duration_samples = self._job_duration_samples[-100:]
         note = (
             f"Job {job['jobId']} completed: {job['result']['summary']}"
             if job.get("status") == "completed" and job.get("result")
@@ -443,6 +538,28 @@ class VoiceHarnessSession:
             return
         self._live_partial = text
         await self._send_json({"type": "transcript", "text": text, "isFinal": False})
+        if (
+            voice_settings.interim_barge_in
+            and (self._state in ("SPEAKING", "THINKING") or self._awaiting_playback_turn)
+            and self._is_barge_in_partial(text)
+        ):
+            await self.trigger_barge_in("Barge-in confirmed by interim transcript")
+
+    def _is_barge_in_partial(self, transcript: str) -> bool:
+        """Fast full-duplex interruption check that ignores leaked assistant audio."""
+        spoken = tokenize_words(transcript)
+        if len(spoken) < 2:
+            return False
+        if self.is_lexical_echo(transcript):
+            return False
+        if self._audio_mode == "speakers":
+            now = monotonic()
+            recent = [txt for txt, at in self._recent_assistant if now - at < 7.0]
+            if recent:
+                assistant_tokens = set(tokenize_words(" ".join(recent)))
+                if all(tok in assistant_tokens for tok in spoken):
+                    return False
+        return True
 
     async def _on_asr_final(self, text: str) -> None:
         self._launch_utterance(text, False)
@@ -483,8 +600,9 @@ class VoiceHarnessSession:
                     await self._emit_telemetry()
                 return
             if self._state == "THINKING":
-                if self._audio_mode == "headphones" and source == "asr":
-                    await self.trigger_barge_in("Barge-in triggered by ASR speech onset")
+                # No assistant audio is playing yet while thinking, so any speech onset
+                # (ASR or client-confirmed) is a genuine interruption in every audio mode.
+                await self.trigger_barge_in("Barge-in triggered by speech onset while thinking")
                 return
             if self._state == "IDLE":
                 await self._set_state("LISTENING", f"Speech started ({source})")
@@ -675,6 +793,15 @@ class VoiceHarnessSession:
             await self._emit_telemetry()
             return
 
+        # Genuine user speech transcribed while a turn is still thinking or playing
+        # must stop that output before the new utterance is routed.
+        if (
+            self._active_turn_task is not None
+            or self._awaiting_playback_turn is not None
+            or self._state == "SPEAKING"
+        ):
+            await self.trigger_barge_in("User speech transcribed during assistant turn")
+
         self._cancel_task("_spec_task")
         combined = " ".join(x for x in (self._pending_utterance, text) if x).strip()
         detected_lang, is_hinglish = detect_language(combined, self._language)
@@ -793,6 +920,10 @@ class VoiceHarnessSession:
         self._active_turn_sentences = [cached.text]
         self._active_turn_played_seq = -1
         started = perf_counter()
+        self._turn_created_at[turn_id] = started
+        self._remember_turn_created(turn_id)
+        # Mark playback active before streaming so barge-in can abort mid-clip.
+        self._awaiting_playback_turn = turn_id
         total_audio_ms = 0.0
 
         await self._send_json(
@@ -813,11 +944,16 @@ class VoiceHarnessSession:
         await self._set_state("SPEAKING", "Playing pre-cached delegation ack")
 
         for frame in cached.frames:
+            if self._closed or self._awaiting_playback_turn != turn_id:
+                return
             for pkt in split_and_encode_pcm_frames(turn_id, 0, frame.sample_rate, frame.pcm):
                 await self._send_binary(pkt)
             total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
+        if self._closed or self._awaiting_playback_turn != turn_id:
+            return
 
         ttfa_ms = round((perf_counter() - started) * 1000)
+        self._record_ttfa_sample(ttfa_ms)
         waterfall = {
             "turnId": turn_id,
             "mode": "delegation_ack",
@@ -851,14 +987,28 @@ class VoiceHarnessSession:
 
     async def _play_localized_ack(self, job_id: str, ack_text: str, gate_ms: int) -> None:
         """Synthesize and stream a native-script delegation ack in the user's active language."""
+        await self._play_localized_status(job_id, ack_text, gate_ms, mode="delegation_ack")
+
+    async def _play_localized_status(
+        self,
+        job_id: str,
+        ack_text: str,
+        gate_ms: int,
+        *,
+        mode: str = "delegation_ack",
+    ) -> None:
+        """Speak a short status phrase directly (localized ack or long-job progress)."""
         if self._active_turn_task or self._awaiting_playback_turn is not None:
-            await self.trigger_barge_in("Superseded by localized delegation ack")
+            await self.trigger_barge_in(f"Superseded by {mode}")
         self._turn_seq += 1
         turn_id = self._turn_seq
         self._active_turn_id = turn_id
         self._active_turn_sentences = [ack_text]
         self._active_turn_played_seq = -1
         started = perf_counter()
+        self._turn_created_at[turn_id] = started
+        self._remember_turn_created(turn_id)
+        self._awaiting_playback_turn = turn_id
         total_audio_ms = 0.0
         tts_warm_hit = False
 
@@ -870,7 +1020,7 @@ class VoiceHarnessSession:
             {
                 "type": "assistant_start",
                 "turnId": turn_id,
-                "mode": "delegation_ack",
+                "mode": mode,
                 "jobId": job_id,
                 "language": self._language,
             }
@@ -882,29 +1032,32 @@ class VoiceHarnessSession:
             {"type": "sentence_queued", "turnId": turn_id, "seq": 0, "sentence": ack_text}
         )
         self._playback_started_at = monotonic()
-        await self._set_state("SPEAKING", f"Playing localized delegation ack ({self._language})")
+        await self._set_state("SPEAKING", f"Playing localized {mode} ({self._language})")
 
         try:
             async for frame in self._tts_fn(ack_text, 0, _on_meta):
-                if self._closed or self._active_turn_id != turn_id:
+                if self._closed or self._awaiting_playback_turn != turn_id:
                     return
                 for pkt in split_and_encode_pcm_frames(turn_id, 0, frame.sample_rate, frame.pcm):
                     await self._send_binary(pkt)
                 total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
         except Exception as exc:
-            logger.warning("Localized delegation ack TTS failed (%s)", type(exc).__name__)
+            logger.warning("Localized %s TTS failed (%s)", mode, type(exc).__name__)
+        if self._closed or self._awaiting_playback_turn != turn_id:
+            return
 
         ttfa_ms = round((perf_counter() - started) * 1000)
+        self._record_ttfa_sample(ttfa_ms)
         waterfall = {
             "turnId": turn_id,
-            "mode": "delegation_ack",
+            "mode": mode,
             "gateMs": gate_ms,
             "speculativeLlmUsed": False,
             "llmTtftMs": 0,
             "ttsFirstByteMs": ttfa_ms,
             "ttsWarmHit": tts_warm_hit,
             "phraseCacheHit": False,
-            "localizedAck": True,
+            "localizedAck": mode == "delegation_ack",
             "language": self._language,
             "ttfaMs": ttfa_ms,
             "sentenceCount": 1,
@@ -975,6 +1128,8 @@ class VoiceHarnessSession:
         self._active_turn_played_seq = -1
 
         started = perf_counter()
+        self._turn_created_at[turn_id] = started
+        self._remember_turn_created(turn_id)
         ttft_ms: int | None = None
         ttfa_ms: int | None = None
         tts_first_byte_ms: int | None = None
@@ -1010,6 +1165,7 @@ class VoiceHarnessSession:
                         if ttfa_ms is None:
                             ttfa_ms = round((perf_counter() - started) * 1000)
                             self._last_ttfa_ms = ttfa_ms
+                            self._record_ttfa_sample(ttfa_ms)
                             self._playback_started_at = monotonic()
                             await self._set_state("SPEAKING", f"Streaming PCM chunk #{my_seq}")
                         total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
@@ -1273,6 +1429,17 @@ class VoiceHarnessSession:
             "activeJobCount": active_jobs,
             "completedJobCount": completed_jobs,
             "queuedInjectionCount": len(self._injection_queue),
+            "speechEagerness": voice_settings.speech_eagerness,
+            "holdAutoResumeMs": round(voice_settings.hold_auto_resume_sec * 1000),
+            "asrConnected": self._asr.is_connected,
+            "lastAudibleTtfaMs": self._last_audible_ttfa_ms,
+            "ttfaP50Ms": _percentile(self._ttfa_samples, 0.5),
+            "ttfaP95Ms": _percentile(self._ttfa_samples, 0.95),
+            "audibleTtfaP50Ms": _percentile(self._audible_samples, 0.5),
+            "audibleTtfaP95Ms": _percentile(self._audible_samples, 0.95),
+            "lastJobDurationMs": self._last_job_duration_ms,
+            "jobDurationP50Ms": _percentile(self._job_duration_samples, 0.5),
+            "jobDurationP95Ms": _percentile(self._job_duration_samples, 0.95),
             "models": voice_settings.models,
         }
 
@@ -1286,6 +1453,7 @@ class VoiceHarnessSession:
             "_hold_timer",
             "_backchannel_timer",
             "_backchannel_task",
+            "_job_progress_timer",
             "_injection_timer",
             "_playback_timer",
             "_spec_task",
