@@ -630,3 +630,51 @@ def test_translate_hindi_infers_en_source_and_retries_hinglish_output(tmp_path, 
     assert data["sarvamTrace"]["fallback"] is True
     assert data["apiCalls"] == 2
 
+
+def test_extras_and_speak_enforce_spend_guard(tmp_path, monkeypatch):
+    from safar import spend_guard
+
+    _base_env(tmp_path, monkeypatch, sarvam_on=True)
+    monkeypatch.setenv("SARVAM_SPEND_DB", str(tmp_path / "spend.sqlite"))
+    monkeypatch.setenv("SARVAM_DAILY_BUDGET_INR", "0.1")
+    spend_guard.reset_default_guard()
+    try:
+        with TestClient(app) as client:
+            sid = _create_session(client)
+            assert (
+                client.post(
+                    "/api/voice/speak",
+                    headers={"X-Safar-Session": sid},
+                    json={"text": "Hello", "language": "en-IN"},
+                ).status_code
+                == 429
+            )
+            assert (
+                client.post(
+                    "/api/journal/translate",
+                    json={"targetLanguage": "hi-IN", "title": "Jaipur"},
+                ).status_code
+                == 429
+            )
+            assert (
+                client.post(
+                    "/api/inspiration/analyze",
+                    json={
+                        "filename": "jaipur.png",
+                        "mimeType": "image/png",
+                        "imageBase64": base64.b64encode(PNG_BYTES).decode("ascii"),
+                    },
+                ).status_code
+                == 429
+            )
+            assert (
+                client.post(
+                    "/api/journal/recap-audio",
+                    json={"destinationName": "Jaipur", "days": 2, "language": "en-IN"},
+                ).status_code
+                == 429
+            )
+    finally:
+        spend_guard.reset_default_guard()
+
+

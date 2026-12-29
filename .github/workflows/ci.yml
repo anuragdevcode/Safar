@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   backend:
-    name: Backend (Python 3.12)
+    name: Backend (Python 3.13)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -24,10 +24,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: pip
           cache-dependency-path: SafarBackend/requirements-dev.txt
 
@@ -71,7 +71,7 @@ jobs:
         run: npm ci
 
       - name: Type-check with TypeScript
-        run: npx tsc --noEmit
+        run: npx tsc -p tsconfig.app.json --noEmit
 
       - name: Run frontend tests (if configured)
         run: npm test --if-present
@@ -111,9 +111,17 @@ jobs:
                   re.compile(
                       r"\b(?:SARVAM_API_KEY|SARVAM_VOICE_AGENT_API_KEY|DUFFEL_API_KEY|"
                       r"SERPAPI_API_KEY|LITEAPI_API_KEY|UNSPLASH_ACCESS_KEY|PEXELS_API_KEY|"
-                      r"RAPIDAPI_IRCTC_KEY|BUS_API_KEY)\s*[:=]\s*['\"]?"
-                      r"(?!<|\$|your|example|dummy|test|fake|mock|placeholder|changeme|redacted)"
+                      r"RAPIDAPI_IRCTC_KEY|BUS_API_KEY|AUTH_ADMIN_PASSWORD|SARVAM_CONSENT_SECRET|"
+                      r"SAFAR_MCP_TOKEN)\s*[:=]\s*['\"]?"
+                      r"(?!<|\$|your|example|dummy|test|fake|mock|placeholder|changeme|redacted|replace-)"
                       r"[A-Za-z0-9][A-Za-z0-9_./+=-]{20,}"
+                  ),
+              ),
+              (
+                  "database_url_with_credentials",
+                  re.compile(
+                      r"\bDATABASE_URL\s*[:=]\s*['\"]?postgres(?:ql)?(?:\+psycopg)?://"
+                      r"[^:\s'\"]+:[^@\s'\"]{4,}@[^\s'\"]+"
                   ),
               ),
           ]

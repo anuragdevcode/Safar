@@ -1658,25 +1658,26 @@ def test_asr_realtime_protocol_event_schema_and_query(monkeypatch):
     asyncio.run(run())
 
 
-def test_ws_voice_accepts_before_auth_and_session_lookup(monkeypatch):
+def test_ws_voice_authenticates_before_accept(monkeypatch):
     import safar.main as main_module
 
     async def run():
-        lookup_started = asyncio.Event()
-        release_lookup = asyncio.Event()
+        order: list[str] = []
 
         class FakeWs:
-            def __init__(self):
-                self.cookies = {"safar_workspace": "tok_123"}
+            def __init__(self, cookie: str | None = "tok_123"):
+                self.cookies = {"safar_workspace": cookie} if cookie else {}
                 self.headers: dict[str, str] = {}
                 self.accepted = False
                 self.closed_code: int | None = None
                 self.sent: list[dict] = []
 
             async def accept(self):
+                order.append("accept")
                 self.accepted = True
 
             async def close(self, code: int = 1000):
+                order.append(f"close:{code}")
                 self.closed_code = code
 
             async def send_json(self, payload):
@@ -1688,13 +1689,10 @@ def test_ws_voice_accepts_before_auth_and_session_lookup(monkeypatch):
             async def receive(self):
                 return {"type": "websocket.disconnect"}
 
-        ws = FakeWs()
-
         class FakeDb:
             async def session(self, session_id, _user):
-                assert ws.accepted is True
-                lookup_started.set()
-                await release_lookup.wait()
+                order.append("db_session")
+                assert not current_ws.accepted
                 return {
                     "sessionId": session_id,
                     "stateRevision": 1,
@@ -1702,20 +1700,527 @@ def test_ws_voice_accepts_before_auth_and_session_lookup(monkeypatch):
                 }
 
         async def fake_auth(_ws):
-            assert ws.accepted is True
+            order.append("auth")
+            assert not current_ws.accepted
             return {"id": "u_accept"}
 
+        current_ws = FakeWs()
         monkeypatch.setattr(main_module, "is_authenticated_ws", fake_auth)
         monkeypatch.setattr(main_module.app.state, "db", FakeDb(), raising=False)
         monkeypatch.setattr(main_module.app.state, "ai", None, raising=False)
         monkeypatch.setattr(main_module.app.state, "active", {}, raising=False)
-        task = asyncio.create_task(main_module.voice_socket(ws, "sess_accept"))
-        await asyncio.wait_for(lookup_started.wait(), timeout=1.0)
-        assert ws.accepted is True
-        assert not any(m.get("type") == "ready" for m in ws.sent)
-        release_lookup.set()
-        await asyncio.wait_for(task, timeout=1.0)
-        assert ws.closed_code is None
-        assert any(m.get("type") == "ready" for m in ws.sent)
+        await main_module.voice_socket(current_ws, "sess_accept")
+        assert order[:3] == ["auth", "db_session", "accept"]
+        assert current_ws.closed_code is None
+        assert any(m.get("type") == "ready" for m in current_ws.sent)
+
+        # Unauthenticated WS must be rejected with 1008 before accept().
+        order.clear()
+        current_ws = FakeWs()
+
+        async def deny_auth(_ws):
+            order.append("auth_denied")
+            return None
+
+        monkeypatch.setattr(main_module, "is_authenticated_ws", deny_auth)
+        await main_module.voice_socket(current_ws, "sess_accept")
+        assert current_ws.accepted is False
+        assert current_ws.closed_code == 1008
+
+    asyncio.run(run())
+
+
+def test_text_input_rejects_oversized_payload_without_history_or_llm():
+    events: list[dict] = []
+    routed: list[str] = []
+
+    async def run():
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        async def fake_route(utterance, _ctx, _http, **_kwargs):
+            routed.append(utterance)
+            return {
+                "decision": "QUICK_REPLY",
+                "probabilities": {
+                    "CONTINUE_LISTENING": 0.0,
+                    "QUICK_REPLY": 1.0,
+                    "DELEGATE_DEEP_WORK": 0.0,
+                },
+                "reason": "test",
+                "model": "mock",
+                "latencyMs": 1,
+            }
+
+        session = VoiceHarnessSession(send_json, send_binary, route_fn=fake_route)
+        await session.handle_client_message({"type": "text_input", "text": "A" * 5_000})
+        await asyncio.sleep(0.05)
+        assert routed == []
+        assert session._history == []
+        assert any(e.get("type") == "error" for e in events)
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_persistent_tts_serializes_concurrent_stream_sentence(monkeypatch):
+    from safar.voice_harness import tts as tts_module
+
+    async def run():
+        active_recvs = 0
+        collided = False
+
+        class FakeWs:
+            state = "State.OPEN"
+
+            async def send(self, _data):
+                return None
+
+            async def recv(self):
+                nonlocal active_recvs, collided
+                active_recvs += 1
+                if active_recvs > 1:
+                    collided = True
+                    active_recvs -= 1
+                    raise RuntimeError("cannot call recv concurrently")
+                await asyncio.sleep(0.04)
+                active_recvs -= 1
+                return json.dumps({"type": "event", "data": {"event_type": "final"}})
+
+            async def close(self):
+                self.state = "State.CLOSED"
+
+        monkeypatch.setenv("SAFAR_ENABLE_SARVAM", "1")
+        monkeypatch.setenv("SARVAM_API_KEY", "sk_dummy_not_real_0000000000000000")
+        monkeypatch.setenv("VOICE_MOCK_MODE", "0")
+
+        tts = tts_module.PersistentTtsSession()
+        tts._ws = FakeWs()
+
+        async def drain(text: str):
+            async for _ in tts.stream_sentence(text, 0, retry=False):
+                pass
+
+        await asyncio.gather(drain("First sentence."), drain("Second sentence."))
+        await tts.close()
+        assert collided is False
+
+    asyncio.run(run())
+
+
+def test_barge_in_cancels_localized_status_tts_and_progress_timer():
+    from safar.voice_harness.tts import PcmFrame
+
+    async def run():
+        entered_ack = asyncio.Event()
+        ack_cancelled = asyncio.Event()
+        events: list[dict] = []
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        async def fake_route(_u, _ctx, _http, **_kwargs):
+            return {
+                "decision": "DELEGATE_DEEP_WORK",
+                "probabilities": {
+                    "CONTINUE_LISTENING": 0.0,
+                    "QUICK_REPLY": 0.0,
+                    "DELEGATE_DEEP_WORK": 1.0,
+                },
+                "reason": "test",
+                "model": "mock",
+                "latencyMs": 1,
+            }
+
+        async def fake_tts(sentence, _seq, _on_meta):
+            if sentence != "Second turn.":
+                entered_ack.set()
+                try:
+                    await asyncio.sleep(5)
+                except asyncio.CancelledError:
+                    ack_cancelled.set()
+                    raise
+            yield PcmFrame(pcm=b"\x00\x00" * 100, sample_rate=22_050)
+
+        async def fake_deep(_job_id, _prompt, _emit):
+            await asyncio.sleep(5)
+            return "done"
+
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            route_fn=fake_route,
+            tts_fn=fake_tts,
+            deep_runner=fake_deep,
+        )
+        session._language = "hi-IN"
+        session._job_progress_timer = asyncio.create_task(asyncio.sleep(10))
+        progress_timer = session._job_progress_timer
+
+        ack_task = asyncio.create_task(session.handle_final_utterance("गोवा का प्लान बनाओ"))
+        await asyncio.wait_for(entered_ack.wait(), timeout=2.0)
+        await session.trigger_barge_in("user interrupted")
+        await asyncio.wait_for(ack_cancelled.wait(), timeout=2.0)
+        await asyncio.wait_for(ack_task, timeout=2.0)
+        assert progress_timer.cancelled() or progress_timer.done()
+        assert any(e.get("type") == "barge_in" for e in events)
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_streaming_asr_reconnect_backoff_and_failure_cap(monkeypatch):
+    from safar.voice_harness import asr as asr_module
+
+    async def run():
+        connect_calls = 0
+        errors: list[str] = []
+
+        async def fail_connect(*_args, **_kwargs):
+            nonlocal connect_calls
+            connect_calls += 1
+            raise OSError("network down")
+
+        async def noop(*_args):
+            return None
+
+        async def on_error(msg):
+            errors.append(msg)
+
+        now = [100.0]
+        monkeypatch.setenv("SAFAR_ENABLE_SARVAM", "1")
+        monkeypatch.setenv("SARVAM_API_KEY", "sk_dummy_not_real_0000000000000000")
+        monkeypatch.setenv("VOICE_MOCK_MODE", "0")
+        monkeypatch.setattr(asr_module.websockets, "connect", fail_connect)
+        monkeypatch.setattr(asr_module, "monotonic", lambda: now[0], raising=False)
+
+        adapter = asr_module.StreamingAsrAdapter(noop, noop, noop, on_error)
+        chunk = b"\x00\x00" * 512
+
+        # 5 rapid frames immediately after failure must only attempt 1 connect (no hot loop).
+        for _ in range(5):
+            await adapter.push_pcm16(chunk)
+            await asyncio.sleep(0.01)
+        assert connect_calls == 1
+        assert len(errors) == 1
+
+        # Advance clock past each backoff window until failure cap (5) pauses retries.
+        for step in range(4):
+            now[0] += 30.0
+            await adapter.push_pcm16(chunk)
+            await asyncio.sleep(0.01)
+            assert connect_calls == step + 2
+
+        # Past exhaustion, even advancing time far ahead must not auto-reconnect.
+        now[0] += 600.0
+        for _ in range(5):
+            await adapter.push_pcm16(chunk)
+            await asyncio.sleep(0.01)
+        assert connect_calls == 5
+        assert any("paused" in msg.lower() for msg in errors)
+
+        # Explicit start() resets backoff and allows reconnecting again.
+        adapter.start()
+        await asyncio.sleep(0.01)
+        assert connect_calls == 6
+        await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_streamed_split_secret_is_redacted_before_emit_and_tts():
+    from safar.voice_harness.tts import PcmFrame
+
+    async def run():
+        emitted_events: list[dict] = []
+        spoken_sentences: list[str] = []
+        secret_part_a = "sk_1234567890"
+        secret_part_b = "abcdefghijklmno"
+        full_secret = secret_part_a + secret_part_b
+
+        async def send_json(msg):
+            emitted_events.append(msg)
+
+        async def send_binary(_frame):
+            return None
+
+        async def fake_fast(_msgs, _http, mode="quick_reply", mock_text_override=None):
+            yield f"Key is {secret_part_a}"
+            yield f"{secret_part_b}. "
+            yield "All set."
+
+        async def fake_tts(sentence, _seq, _on_meta):
+            spoken_sentences.append(sentence)
+            yield PcmFrame(pcm=b"\x00\x00" * 50, sample_rate=22_050)
+
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            fast_fn=fake_fast,
+            tts_fn=fake_tts,
+        )
+        session._start_fast_turn(mode="quick_reply")
+        await asyncio.sleep(0.08)
+        assert spoken_sentences
+        for evt in emitted_events:
+            if evt.get("type") in ("llm_delta", "sentence_queued", "assistant_complete"):
+                for field in ("delta", "sentence", "text"):
+                    val = str(evt.get(field) or "")
+                    assert full_secret not in val
+                    assert secret_part_a not in val
+                    assert secret_part_b not in val
+        for sentence in spoken_sentences:
+            assert full_secret not in sentence
+        assert any("[REDACTED]" in sentence for sentence in spoken_sentences)
+        complete = next(e for e in emitted_events if e.get("type") == "assistant_complete")
+        assert complete["text"] == "Key is [REDACTED]. All set."
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_router_tight_deep_work_regex_and_invalid_json(monkeypatch):
+    from safar.voice_harness import router as router_module
+
+    # Casual chat with bare nouns ("book", "friends", "days") stays QUICK_REPLY.
+    assert mock_route_utterance("What is a good book to read while resting?")["decision"] == (
+        "QUICK_REPLY"
+    )
+    assert mock_route_utterance("Oh nice, my friends love mountains!")["decision"] == "QUICK_REPLY"
+    assert mock_route_utterance("Two days ago I talked to Mom")["decision"] == "QUICK_REPLY"
+    # Spaced rupee amounts now match properly.
+    assert mock_route_utterance("something under ₹ 5,000")["decision"] == "DELEGATE_DEEP_WORK"
+    assert mock_route_utterance("book a hotel in Jaipur")["decision"] == "DELEGATE_DEEP_WORK"
+
+    class BadJsonResp:
+        status_code = 200
+
+        def json(self):
+            raise ValueError("bad json")
+
+    class FakeHttp:
+        async def post(self, *_args, **_kwargs):
+            return BadJsonResp()
+
+    monkeypatch.setenv("SAFAR_ENABLE_SARVAM", "1")
+    monkeypatch.setenv("SARVAM_API_KEY", "sk_dummy_not_real_0000000000000000")
+    monkeypatch.setenv("VOICE_MOCK_MODE", "0")
+
+    async def run():
+        try:
+            await router_module.route_utterance("hello", "", FakeHttp())
+        except RuntimeError as exc:
+            assert "invalid json" in str(exc).lower()
+        else:
+            raise AssertionError("expected RuntimeError on invalid JSON")
+
+    asyncio.run(run())
+
+
+def test_asr_set_language_cancels_stale_connect(monkeypatch):
+    from safar.voice_harness import asr as asr_module
+
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        closed_urls: list[str] = []
+
+        class FakeWs:
+            def __init__(self, url: str):
+                self.url = url
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                await asyncio.sleep(5)
+                raise StopAsyncIteration
+
+            async def close(self):
+                closed_urls.append(self.url)
+
+        async def fake_connect(url, **_kwargs):
+            entered.set()
+            await release.wait()
+            return FakeWs(url)
+
+        async def noop(*_args):
+            return None
+
+        monkeypatch.setenv("SAFAR_ENABLE_SARVAM", "1")
+        monkeypatch.setenv("SARVAM_API_KEY", "sk_dummy_not_real_0000000000000000")
+        monkeypatch.setenv("VOICE_MOCK_MODE", "0")
+        monkeypatch.setenv("VOICE_ASR_LANGUAGE", "hi-IN")
+        monkeypatch.setattr(asr_module.websockets, "connect", fake_connect)
+
+        adapter = asr_module.StreamingAsrAdapter(noop, noop, noop, noop)
+        adapter.start()
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        adapter.set_language("ta-IN")
+        release.set()
+        await asyncio.sleep(0.05)
+        assert adapter._ws is None
+        assert adapter.effective_language == "ta-IN"
+        await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_backchannel_stops_on_main_turn_and_job_cancel_preserves_timer(monkeypatch):
+    from safar.voice_harness.tts import CachedPhrase, PcmFrame
+
+    async def run():
+        events: list[dict] = []
+        bc_started = asyncio.Event()
+        bc_release = asyncio.Event()
+
+        async def send_json(msg):
+            events.append(msg)
+
+        async def send_binary(_frame):
+            if int.from_bytes(_frame[:4], "little") >= 100_000:
+                events.append({"type": "bc_bin"})
+
+        async def fake_bc(_ctx, _http, **_kw):
+            return ("Oh nice!", "warm")
+
+        async def fake_bc_tts(_text, _tone):
+            bc_started.set()
+            await bc_release.wait()
+            yield PcmFrame(pcm=b"\x00\x00" * 50, sample_rate=22_050)
+
+        async def fake_fast(_msgs, _http, mode="quick_reply", mock_text_override=None):
+            yield "Main reply."
+
+        async def fake_tts(_sentence, _seq, _on_meta):
+            yield PcmFrame(pcm=b"\x00\x00" * 50, sample_rate=22_050)
+
+        monkeypatch.setenv("VOICE_JOB_PROGRESS_SEC", "5")
+        session = VoiceHarnessSession(
+            send_json,
+            send_binary,
+            backchannel_fn=fake_bc,
+            backchannel_tts_fn=fake_bc_tts,
+            fast_fn=fake_fast,
+            tts_fn=fake_tts,
+        )
+        await session._maybe_emit_backchannel("I am planning a long trip to Ladakh")
+        await asyncio.wait_for(bc_started.wait(), timeout=1.0)
+        session._start_fast_turn(mode="quick_reply")
+        bc_release.set()
+        await asyncio.sleep(0.05)
+        assert not any(e.get("type") == "bc_bin" for e in events)
+
+        # Job 1 cancellation must not clear Job 2's progress timer.
+        await session._on_job_update({"jobId": "job_2", "status": "running", "prompt": "new"})
+        timer_before = session._job_progress_timer
+        await session._on_job_update(
+            {"jobId": "job_1", "status": "failed", "cancelled": True, "prompt": "old"}
+        )
+        assert session._job_progress_timer is timer_before and timer_before is not None
+
+        # Cached ack history is only committed on normal completion, not duplicated on barge-in.
+        session._history.clear()
+        phrase = CachedPhrase(
+            text="Got it, putting that together now.",
+            frames=[PcmFrame(pcm=b"\x00\x00" * 22_050, sample_rate=22_050)],
+        )
+        await session._play_cached_ack("job_3", phrase, 5)
+        session._active_turn_played_seq = 0
+        await session.trigger_barge_in("user spoke")
+        assert len(session._history) == 1
+        assert session._history[0]["content"].endswith("[interrupted]")
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_history_cap_job_announcement_user_role_and_redacted_fast_error():
+    from safar.voice_harness.tts import PcmFrame
+
+    async def run():
+        seen_last_roles: list[str] = []
+        errors: list[str] = []
+
+        async def send_json(msg):
+            if msg.get("type") == "error":
+                errors.append(msg.get("message", ""))
+
+        async def send_binary(_frame):
+            return None
+
+        async def fake_tts(_sentence, _seq, _on_meta):
+            yield PcmFrame(pcm=b"\x00\x00" * 20, sample_rate=22_050)
+
+        async def fake_fast(msgs, _http, mode="quick_reply", mock_text_override=None):
+            seen_last_roles.append(msgs[-1]["role"])
+            if mode == "quick_reply":
+                raise RuntimeError("boom " + "sk_" + "1234567890abcdefghijklmnop")
+            yield "Announcement complete."
+
+        session = VoiceHarnessSession(send_json, send_binary, fast_fn=fake_fast, tts_fn=fake_tts)
+        for i in range(25):
+            session._append_history("assistant", f"note {i}")
+        assert len(session._history) == 20
+        session._start_fast_turn(mode="job_announcement", job_id="job_9", extra_note="done")
+        await asyncio.sleep(0.05)
+        assert seen_last_roles[-1] == "user"
+        assert len(session._history) == 20
+
+        session._start_fast_turn(mode="quick_reply")
+        await asyncio.sleep(0.05)
+        assert errors and "sk_1234567890" not in errors[-1]
+        assert "[REDACTED]" in errors[-1]
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_chunker_holds_split_decimal_and_abbreviation_fragments():
+    decimal_chunker = SentenceChunker(clause_word_threshold=12, first_clause_word_threshold=5)
+    assert decimal_chunker.push("It takes around 3.") == []
+    assert decimal_chunker.push("5 hours by bus.") == ["It takes around 3.5 hours by bus."]
+
+    abbr_chunker = SentenceChunker(clause_word_threshold=12, first_clause_word_threshold=5)
+    assert abbr_chunker.push("Pack warm clothes, e.") == []
+    assert abbr_chunker.push("g.") == []
+    assert abbr_chunker.push(" a jacket.") == ["Pack warm clothes, e.g. a jacket."]
+
+
+def test_job_manager_bounds_retained_completed_jobs():
+    from safar.voice_harness.job_manager import MAX_RETAINED_JOBS, JobManager
+
+    async def run():
+        async def noop(_payload):
+            return None
+
+        async def fast_runner(_jid, _prompt, _emit):
+            return "ok"
+
+        mgr = JobManager(
+            on_update=noop,
+            on_complete=noop,
+            on_agent_event=noop,
+            runner=fast_runner,
+        )
+        total = MAX_RETAINED_JOBS + 10
+        for i in range(total):
+            mgr.enqueue(f"trip {i}")
+        for _ in range(100):
+            active, completed = mgr.counts()
+            if active == 0 and completed == total:
+                break
+            await asyncio.sleep(0.01)
+        active, completed = mgr.counts()
+        assert active == 0
+        assert completed == total
+        assert len(mgr._jobs) <= MAX_RETAINED_JOBS
+        await mgr.close()
 
     asyncio.run(run())

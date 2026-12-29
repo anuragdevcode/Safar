@@ -1,6 +1,55 @@
+import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react';
 import type { AsyncStatus } from '../store/useSafarStore';
 import { SkeletonText, useDelayedLoading } from './Skeleton';
+
+interface SafarErrorBoundaryProps {
+  children: ReactNode;
+}
+
+interface SafarErrorBoundaryState {
+  hasError: boolean;
+}
+
+export class SafarErrorBoundary extends Component<
+  SafarErrorBoundaryProps,
+  SafarErrorBoundaryState
+> {
+  state: SafarErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): SafarErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[Safar] Uncaught render error:', error, info.componentStack);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <main className="safar-sunwash flex min-h-[100dvh] flex-col items-center justify-center gap-4 px-6 text-center text-[var(--color-ink)]">
+          <AlertTriangle className="h-7 w-7 text-[var(--color-danger-text)]" aria-hidden="true" />
+          <div className="max-w-[42ch] space-y-1.5">
+            <h1 className="font-editorial text-[2rem] leading-tight">Something interrupted Safar</h1>
+            <p className="text-[0.875rem] text-[var(--color-ink-secondary)]">
+              An unexpected display error occurred. Reload to restore your workspace.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="inline-flex h-10 items-center gap-2 rounded-[var(--radius-full)] bg-[var(--color-ink)] px-5 text-[0.875rem] font-medium text-[var(--color-paper-raised)] hover:opacity-90"
+          >
+            <RefreshCw className="h-4 w-4" aria-hidden="true" />
+            Reload Safar
+          </button>
+        </main>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 interface AsyncStateBoundaryProps {
   status: AsyncStatus;

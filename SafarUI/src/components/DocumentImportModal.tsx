@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   CheckCircle2,
@@ -53,11 +53,27 @@ export function DocumentImportModal({
   const [error, setError] = useState<string | null>(null);
   const [showMarkdown, setShowMarkdown] = useState(false);
   const [addedKeys, setAddedKeys] = useState<Record<number, boolean>>({});
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!open) {
+      reqSeqRef.current += 1;
+      setSubmitting(false);
+      return;
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   const bookings = result ? normalizeExtractedBookings(result.extracted) : [];
 
   const handleFilePick = (file: File | undefined) => {
     if (!file) return;
+    reqSeqRef.current += 1;
+    setSubmitting(false);
     setError(null);
     setResult(null);
     setAddedKeys({});
@@ -70,6 +86,7 @@ export function DocumentImportModal({
 
   const handleAnalyze = async () => {
     if (!selectedFile) return;
+    const reqId = ++reqSeqRef.current;
     setSubmitting(true);
     setError(null);
     setResult(null);
@@ -79,6 +96,7 @@ export function DocumentImportModal({
       mode,
       strategy,
     });
+    if (reqId !== reqSeqRef.current) return;
     setSubmitting(false);
     if (!res.ok) {
       setError(res.error);
@@ -88,6 +106,8 @@ export function DocumentImportModal({
   };
 
   const handleReset = () => {
+    reqSeqRef.current += 1;
+    setSubmitting(false);
     setSelectedFile(null);
     setResult(null);
     setError(null);

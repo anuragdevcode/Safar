@@ -29,6 +29,7 @@ export class AudioPlayer {
   private firstPlayStartedAt = 0;
   private echoTailUntil = 0;
   private ducked = false;
+  private fadeTimer: number | null = null;
 
   constructor(private readonly callbacks: PlayerCallbacks = {}) {}
 
@@ -152,7 +153,16 @@ export class AudioPlayer {
     if (this.activeTurnId !== null && turnId < this.activeTurnId) return null;
     if (this.activeTurnId !== turnId) {
       this.activeTurnId = turnId;
-      this.setDucking(false);
+      if (this.fadeTimer !== null) {
+        window.clearTimeout(this.fadeTimer);
+        this.fadeTimer = null;
+      }
+      if (this.context && this.masterGain) {
+        const t = this.context.currentTime;
+        this.masterGain.gain.cancelScheduledValues(t);
+        this.masterGain.gain.setValueAtTime(1, t);
+      }
+      this.ducked = false;
     }
 
     const { ctx, gain } = this.ensureContext();
@@ -205,6 +215,10 @@ export class AudioPlayer {
   }
 
   private stopSourcesWithFade(): void {
+    if (this.fadeTimer !== null) {
+      window.clearTimeout(this.fadeTimer);
+      this.fadeTimer = null;
+    }
     const sources = Array.from(this.playingSources);
     this.playingSources.clear();
     if (sources.length === 0) {
@@ -218,7 +232,8 @@ export class AudioPlayer {
       gain.gain.cancelScheduledValues(now);
       gain.gain.setValueAtTime(gain.gain.value, now);
       gain.gain.linearRampToValueAtTime(0.0001, now + 0.005);
-      window.setTimeout(() => {
+      this.fadeTimer = window.setTimeout(() => {
+        this.fadeTimer = null;
         for (const s of sources) {
           try {
             s.stop(0);
@@ -271,6 +286,10 @@ export class AudioPlayer {
   }
 
   dispose(): void {
+    if (this.fadeTimer !== null) {
+      window.clearTimeout(this.fadeTimer);
+      this.fadeTimer = null;
+    }
     this.abortedTurns.clear();
     this.firstPlayedTurns.clear();
     this.backchannelSources.forEach((s) => {

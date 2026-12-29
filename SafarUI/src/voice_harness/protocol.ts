@@ -58,6 +58,7 @@ export function decodePcmFrame(buffer: ArrayBuffer): {
 export interface DeepWorkJob {
   jobId: string;
   status: JobStatus;
+  cancelled?: boolean;
   prompt: string;
   startedAt: string;
   completedAt?: string;
@@ -144,6 +145,8 @@ export type ServerMessage =
         | 'backchannel';
       jobId?: string;
       tone?: BackchannelTone;
+      canvasMessageSent?: boolean;
+      language?: LanguageCode;
     }
   | { type: 'echo_suppressed'; source: 'client' | 'asr' | 'transcript'; reason: string }
   | { type: 'llm_delta'; turnId: number; delta: string; text: string }
@@ -162,3 +165,28 @@ export type ServerMessage =
   | { type: 'telemetry'; telemetry: TelemetrySnapshot }
   | { type: 'error'; message: string; scope?: string }
   | { type: 'pong'; ts: number };
+
+export function resolveVoiceWsUrl(
+  sessionId: string,
+  configured?: string,
+  origin?: string,
+): string {
+  const fallbackOrigin =
+    origin ?? (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173');
+  if (configured) {
+    try {
+      const parsed = new URL(configured, fallbackOrigin);
+      if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
+      else if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+      parsed.pathname = '/ws/voice';
+      parsed.searchParams.set('sessionId', sessionId);
+      return parsed.toString();
+    } catch {
+      const base = configured.replace(/\/ws\/safar\/?$/, '/ws/voice');
+      return `${base}${base.includes('?') ? '&' : '?'}sessionId=${encodeURIComponent(sessionId)}`;
+    }
+  }
+  const url = new URL('/ws/voice', fallbackOrigin.replace(/^http/, 'ws'));
+  url.searchParams.set('sessionId', sessionId);
+  return url.toString();
+}

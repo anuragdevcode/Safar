@@ -308,7 +308,7 @@ def compact_conversation(
             header += "\n- Mentioned constraints/dates: " + ", ".join(pinned_hits)
         raw_summary = header + "\n" + "\n".join(f"- {s}" for s in snippets)
         summary = trim_to_token_budget(
-            raw_summary, min(max_summary_tokens, max(60, max_tokens // 3))
+            raw_summary, min(max_summary_tokens, max(16, max_tokens // 3))
         )
 
     # Ensure recent messages + summary fit inside max_tokens.
@@ -319,9 +319,16 @@ def compact_conversation(
         cost = estimate_tokens(msg["text"]) + 4
         if used + cost > tail_budget and trimmed_tail:
             break
-        piece = trim_to_token_budget(msg["text"], max(20, tail_budget - used - 4))
-        trimmed_tail.append({"role": msg["role"], "text": piece})
-        used += estimate_tokens(piece) + 4
+        remaining_for_piece = tail_budget - used - 4
+        if remaining_for_piece <= 0:
+            if trimmed_tail:
+                break
+            piece = ""
+        else:
+            piece = trim_to_token_budget(msg["text"], remaining_for_piece)
+        if piece:
+            trimmed_tail.append({"role": msg["role"], "text": piece})
+            used += estimate_tokens(piece) + 4
     trimmed_tail.reverse()
 
     est = estimate_tokens(summary) + sum(estimate_tokens(m["text"]) + 4 for m in trimmed_tail)

@@ -17,7 +17,9 @@ Exposed tools (5):
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import hmac
 import json
 import os
 import time
@@ -27,7 +29,10 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
+from . import spend_guard
 from .agent import estimate_budget, get_destination, known_destinations
+from .auth.router import get_authenticated_user
+from .auth.settings import auth_settings
 from .config import sarvam_ready
 from .languages import SUPPORTED_LANGUAGES, serialize_languages
 from .models import Trip
@@ -170,6 +175,8 @@ async def _call_translate_phrase(
     phrase: str,
     target_language: str,
     source_language: str = "auto",
+    *,
+    guest_id: str | None = None,
 ) -> dict[str, Any]:
     clean_phrase = phrase.strip()[:500]
     target_code = to_od_in(target_language)
@@ -197,6 +204,22 @@ async def _call_translate_phrase(
             "note": "Sarvam Translate is offline; configure SARVAM_API_KEY and SAFAR_ENABLE_SARVAM=true for live translation.",
         }
 
+    allowed, spend_info = await asyncio.to_thread(
+        spend_guard.check_and_record,
+        "mayura-translate",
+        0.25,
+        guest_id=guest_id,
+    )
+    if not allowed:
+        reason = spend_info.get("reason")
+        if reason == "guest_daily_limit_exceeded":
+            raise RuntimeError(
+                f"Daily guest quota reached ({spend_info['guest_daily_limit']} calls/day)."
+            )
+        raise RuntimeError(
+            f"Daily Sarvam demo budget reached (₹{spend_info['daily_budget_inr']:.2f}/day)."
+        )
+
     shared_client = getattr(request.app.state, "http", None)
     headers = {"api-subscription-key": api_key, "Content-Type": "application/json"}
     models = ("mayura:v1", "sarvam-translate:v1")
@@ -218,6 +241,7 @@ async def _call_translate_phrase(
 
     started = time.monotonic()
     last_error = "Translation failed."
+    saw_timeout = False
     for idx, model in enumerate(models):
         try:
             if shared_client is not None:
@@ -225,6 +249,10 @@ async def _call_translate_phrase(
             else:
                 async with httpx.AsyncClient(timeout=15.0) as client:
                     resp = await _do_post(client, model)
+        except httpx.TimeoutException:
+            saw_timeout = True
+            last_error = "Translation service timed out."
+            continue
         except httpx.HTTPError:
             last_error = "Translation service unreachable."
             continue
@@ -251,10 +279,24 @@ async def _call_translate_phrase(
                 }
         else:
             last_error = f"Translation returned HTTP {resp.status_code}."
+    if not saw_timeout:
+        await asyncio.to_thread(
+            spend_guard.refund,
+            spend_info["bucket"],
+            spend_info["cost_inr"],
+            spend_info.get("guest_id"),
+            day=spend_info.get("day"),
+        )
     raise RuntimeError(last_error)
 
 
-async def _handle_tool_call(request: Request, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+async def _handle_tool_call(
+    request: Request,
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    auth_user: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if name == "list_supported_languages":
         langs = serialize_languages()
         for item in langs:
@@ -344,11 +386,17 @@ async def _handle_tool_call(request: Request, name: str, arguments: dict[str, An
                 is_error=True,
             )
         try:
+            guest_id = (
+                str(auth_user.get("id") or "guest")
+                if auth_user and (auth_user.get("role") == "guest" or auth_user.get("isGuest"))
+                else None
+            )
             result = await _call_translate_phrase(
                 request,
                 phrase,
                 target,
                 str(arguments.get("source_language") or "auto"),
+                guest_id=guest_id,
             )
             return _tool_text(result)
         except RuntimeError as exc:
@@ -363,8 +411,17 @@ async def _handle_tool_call(request: Request, name: str, arguments: dict[str, An
         if not session_id:
             return _tool_text(dict(_DEMO_TRIP_SUMMARY))
 
-        token_to_check = session_token or cookie_token
-        if not token_to_check:
+        db = getattr(request.app.state, "db", None)
+        if db is None:
+            return _tool_text({"error": "Session store unavailable."}, is_error=True)
+        snap = None
+        if session_token:
+            snap = await db.session(session_id, _digest(session_token))
+        elif auth_settings.required and auth_user and auth_user.get("id"):
+            snap = await db.session(session_id, _digest(f"auth:{auth_user['id']}"))
+        elif cookie_token:
+            snap = await db.session(session_id, _digest(cookie_token))
+        else:
             return _tool_text(
                 {
                     "error": "Valid session_token or workspace cookie required to access a private trip.",
@@ -372,10 +429,6 @@ async def _handle_tool_call(request: Request, name: str, arguments: dict[str, An
                 },
                 is_error=True,
             )
-        db = getattr(request.app.state, "db", None)
-        if db is None:
-            return _tool_text({"error": "Session store unavailable."}, is_error=True)
-        snap = await db.session(session_id, _digest(token_to_check))
         if not snap:
             return _tool_text(
                 {"error": "Session not found or token mismatch.", "scope": "denied"},
@@ -405,9 +458,32 @@ async def _handle_tool_call(request: Request, name: str, arguments: dict[str, An
     return _tool_text({"error": f"Unknown tool: {name}"}, is_error=True)
 
 
+async def _authorize_mcp(request: Request) -> tuple[bool, dict[str, Any] | None]:
+    configured_token = os.getenv("SAFAR_MCP_TOKEN", "").strip()
+    auth_header = (request.headers.get("authorization") or "").strip()
+    bearer_ok = False
+    if configured_token and auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+        bearer_ok = hmac.compare_digest(provided, configured_token)
+
+    req_user = getattr(request.state, "auth_user", None)
+    auth_user = req_user if isinstance(req_user, dict) else await get_authenticated_user(request)
+    if not auth_settings.required:
+        return True, auth_user
+    if bearer_ok or auth_user is not None:
+        return True, auth_user
+    return False, None
+
+
 @router.post("/api/mcp")
 async def mcp_endpoint(request: Request):
     """JSON-RPC 2.0 MCP endpoint compatible with Indus Cowork custom remote connectors."""
+    authorized, auth_user = await _authorize_mcp(request)
+    if not authorized:
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Authentication or valid SAFAR_MCP_TOKEN bearer token required."},
+        )
     try:
         payload = await request.json()
     except ValueError:
@@ -455,7 +531,7 @@ async def mcp_endpoint(request: Request):
         if tool_name not in known_names:
             return _rpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
         try:
-            result = await _handle_tool_call(request, tool_name, args)
+            result = await _handle_tool_call(request, tool_name, args, auth_user=auth_user)
             return _rpc_result(req_id, result)
         except Exception as exc:
             return _rpc_error(req_id, -32603, f"Tool execution error: {type(exc).__name__}")

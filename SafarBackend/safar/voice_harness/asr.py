@@ -8,12 +8,17 @@ import struct
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from time import monotonic
 from urllib.parse import urlencode
 
 import websockets
 
 from ..languages import stt_realtime_lang_code
 from .settings import voice_settings
+
+ASR_BACKOFF_BASE_SEC = 0.5
+ASR_BACKOFF_MAX_SEC = 15.0
+ASR_MAX_CONSECUTIVE_FAILURES = 5
 
 
 def wrap_pcm16_as_wav(pcm: bytes, sample_rate: int = 16_000) -> bytes:
@@ -69,6 +74,9 @@ class StreamingAsrAdapter:
         self._language = stt_realtime_lang_code(voice_settings.asr_language)
         self._active_language = self._language
         self._realtime = voice_settings.asr_realtime
+        self._consecutive_failures = 0
+        self._next_connect_at = 0.0
+        self._reconnect_exhausted = False
 
     @property
     def is_connected(self) -> bool:
@@ -90,6 +98,11 @@ class StreamingAsrAdapter:
         if configured and configured.lower() != "unknown":
             if mapped != self._language:
                 self._language = mapped
+                self._reset_backoff()
+                ct = self._connect_task
+                self._connect_task = None
+                if ct and not ct.done():
+                    ct.cancel()
                 ws = self._ws
                 if ws is not None:
                     self._ws = None
@@ -97,6 +110,35 @@ class StreamingAsrAdapter:
         else:
             self._language = "unknown"
         return self._language
+
+    def _reset_backoff(self) -> None:
+        self._consecutive_failures = 0
+        self._next_connect_at = 0.0
+        self._reconnect_exhausted = False
+
+    async def _record_connect_failure(self, message: str, *, notify: bool = True) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= ASR_MAX_CONSECUTIVE_FAILURES:
+            self._reconnect_exhausted = True
+            self._next_connect_at = monotonic() + ASR_BACKOFF_MAX_SEC
+            if notify and not self._closed:
+                await self._on_error(
+                    f"{message} (reconnect paused after {ASR_MAX_CONSECUTIVE_FAILURES} failures)"
+                )
+            return
+        delay = min(ASR_BACKOFF_MAX_SEC, ASR_BACKOFF_BASE_SEC * (2 ** (self._consecutive_failures - 1)))
+        self._next_connect_at = monotonic() + delay
+        if notify and not self._closed and self._consecutive_failures == 1:
+            await self._on_error(message)
+
+    def _ensure_connecting(self) -> None:
+        if self._closed or voice_settings.mock_mode or self._reconnect_exhausted:
+            return
+        if self._ws is not None or (self._connect_task and not self._connect_task.done()):
+            return
+        if monotonic() < self._next_connect_at:
+            return
+        self._connect_task = asyncio.create_task(self._connect())
 
     @staticmethod
     async def _close_quietly(ws) -> None:
@@ -109,6 +151,7 @@ class StreamingAsrAdapter:
         self._mock_speech_frames = 0
         self._mock_silence_frames = 0
         self._mock_chunks = 0
+        self._reset_backoff()
         if voice_settings.mock_mode:
             return
         if self._ws is not None or (self._connect_task and not self._connect_task.done()):
@@ -168,6 +211,7 @@ class StreamingAsrAdapter:
                 return
 
     async def _connect(self) -> None:
+        connect_lang = self._language
         self._realtime = voice_settings.asr_realtime
         if self._realtime:
             endpoint = "wss://api.sarvam.ai/speech-to-text-realtime/ws"
@@ -200,17 +244,18 @@ class StreamingAsrAdapter:
                 max_size=2 * 1024 * 1024,
                 open_timeout=10,
             )
-            if self._closed:
+            if self._closed or connect_lang != self._language:
                 await ws.close()
                 return
             self._ws = ws
+            self._reset_backoff()
             self._reader_task = asyncio.create_task(self._read_loop(ws))
             # Flush speech buffered while the socket was connecting so the opening
             # words are never dropped (parity with instant-connect voice transports).
             await self._flush_pending(ws)
         except Exception as exc:
             if not self._closed:
-                await self._on_error(f"saaras:v4 connection error: {type(exc).__name__}")
+                await self._record_connect_failure(f"saaras:v4 connection error: {type(exc).__name__}")
 
     async def _read_loop(self, ws) -> None:
         try:
@@ -287,7 +332,10 @@ class StreamingAsrAdapter:
             return
         except Exception as exc:
             if not self._closed:
-                await self._on_error(f"saaras:v4 stream error: {type(exc).__name__}")
+                await self._record_connect_failure(f"saaras:v4 stream error: {type(exc).__name__}")
+        else:
+            if not self._closed and self._ws is ws:
+                await self._record_connect_failure("saaras:v4 stream closed unexpectedly", notify=False)
         finally:
             if self._ws is ws:
                 self._ws = None
@@ -300,13 +348,14 @@ class StreamingAsrAdapter:
             return
         ws = self._ws
         if ws is None:
-            self.start()
+            self._ensure_connecting()
             self._queue_pending(chunk)
             return
         if not await self._send_audio_chunk(ws, chunk):
-            # Reconnect on the next frame while preserving this frame's audio.
+            # Reconnect with backoff on the next frame while preserving this frame's audio.
             self._queue_pending(chunk)
-            self.start()
+            await self._record_connect_failure("saaras:v4 send error", notify=False)
+            self._ensure_connecting()
 
     async def flush(self) -> None:
         if voice_settings.mock_mode:
@@ -359,6 +408,7 @@ class StreamingAsrAdapter:
         self._mock_chunks = 0
         self._pending_chunks.clear()
         self._pending_bytes = 0
+        self._reset_backoff()
         if self._connect_task and not self._connect_task.done():
             self._connect_task.cancel()
             with suppress(asyncio.CancelledError):

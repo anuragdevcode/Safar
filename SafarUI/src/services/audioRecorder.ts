@@ -130,12 +130,18 @@ export async function startClipRecorder(): Promise<ActiveClipRecorder> {
   const startedAt = Date.now();
   let cancelled = false;
 
+  let tracksStopped = false;
   const stopTracks = () => {
+    if (tracksStopped) return;
+    tracksStopped = true;
     stream.getTracks().forEach((t) => t.stop());
   };
 
   recorder.ondataavailable = (ev) => {
     if (ev.data.size > 0) chunks.push(ev.data);
+  };
+  recorder.onstop = () => {
+    stopTracks();
   };
   recorder.start(200);
 
@@ -167,8 +173,14 @@ export async function startClipRecorder(): Promise<ActiveClipRecorder> {
       }),
     cancel: () => {
       cancelled = true;
-      if (recorder.state !== 'inactive') recorder.stop();
-      else stopTracks();
+      if (recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Ignore stop race if already inactive.
+        }
+      }
+      stopTracks();
     },
   };
 }

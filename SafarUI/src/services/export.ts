@@ -13,7 +13,7 @@ export function formatShareSummary(
   dest: DestinationProfile,
   stops: ItineraryStop[]
 ): string {
-  const budget = computeBudget(trip);
+  const budget = computeBudget(trip, { [dest.id]: dest });
   const prov = summarizeTripProvenance(trip, { [dest.id]: dest });
   const transport = getSelectedTransport(trip, dest);
   const stay = getSelectedStay(trip, dest);
@@ -68,8 +68,11 @@ export function downloadCalendarIcs(
     const timeMatch = stop.time.match(/^(\d{1,2}):(\d{2})$/);
     const hours = timeMatch ? Number(timeMatch[1]) : 9;
     const minutes = timeMatch ? Number(timeMatch[2]) : 0;
-    const duration = Number(stop.duration.match(/(\d+)h/)?.[1] ?? 0) * 60 +
-      Number(stop.duration.match(/(\d+)m/)?.[1] ?? 0);
+    const hoursMatch = stop.duration.match(/(\d+(?:\.\d+)?)\s*h(?:ours?|rs?)?\b/i);
+    const minsMatch = stop.duration.match(/(\d+)\s*m(?:ins?|inutes?)?\b/i);
+    const duration =
+      Math.round((hoursMatch ? Number(hoursMatch[1]) : 0) * 60) +
+      (minsMatch ? Number(minsMatch[1]) : 0);
     // Floating destination-local times. UTC arithmetic handles midnight and month rollovers.
     const start = new Date(Date.UTC(year, month - 1, day + stop.day - 1 - Number(previousNight), hours, minutes));
     const end = new Date(start.getTime() + (duration || 60) * 60000);

@@ -18,12 +18,15 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
+import struct
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -63,6 +66,19 @@ _CALL_TOKEN_LOCK = threading.Lock()
 _CALL_TOKENS: dict[str, dict[str, Any]] = {}
 _COWORK_AGENT_LOCK = threading.Lock()
 _COWORK_AGENT_CACHE: dict[str, str] = {}
+_COWORK_ASYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_cowork_async_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _COWORK_AGENT_LOCK:
+        lock = _COWORK_ASYNC_LOCKS.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _COWORK_ASYNC_LOCKS[loop] = lock
+        return lock
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,120}$")
 _PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
@@ -201,6 +217,8 @@ def to_or_in(code: str | None, *, allow_auto: bool = False) -> str:
         return "auto"
     if raw == "or-IN":
         return "or-IN"
+    if raw and raw not in LANGUAGE_CODES:
+        logger.warning("Unsupported language code %r; falling back to en-IN", raw)
     norm = normalize_language_code(raw)
     if norm == "od-IN":
         return "or-IN"
@@ -212,6 +230,8 @@ def to_od_in(code: str | None) -> str:
     raw = (code or "").strip()
     if raw == "or-IN":
         return "od-IN"
+    if raw and raw not in LANGUAGE_CODES:
+        logger.warning("Unsupported language code %r; falling back to en-IN", raw)
     return normalize_language_code(raw)
 
 
@@ -477,13 +497,22 @@ def _parse_hhmm_minutes(hhmm: str | None) -> int | None:
     return int(m.group(1)) * 60 + int(m.group(2))
 
 
+_DURATION_PART_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b", re.IGNORECASE
+)
+
+
 def _parse_duration_minutes(duration: str | None) -> int:
     if not isinstance(duration, str):
         return 60
-    parts = re.findall(r"(\d+)\s*([hm])", duration.lower())
+    parts = _DURATION_PART_RE.findall(duration.lower())
     if not parts:
         return 60
-    return max(15, sum(int(n) * (60 if u == "h" else 1) for n, u in parts))
+    total = 0.0
+    for amount_str, unit in parts:
+        amount = float(amount_str)
+        total += amount * (60.0 if unit.startswith("h") else 1.0)
+    return max(15, int(round(total)))
 
 
 def _resolve_stops(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -933,6 +962,15 @@ TICKET_EXTRACT_SCHEMA: dict[str, Any] = {
 }
 
 _DOC_ALLOWED_EXTS = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".docx"}
+_DOC_ALLOWED_MIMES = frozenset(
+    {
+        "application/pdf",
+        "image/jpeg",
+        "image/png",
+        "image/tiff",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+)
 _DOC_TERMINAL_STATES = {"completed", "partially_completed", "failed", "rejected"}
 
 
@@ -941,6 +979,58 @@ def estimate_doc_ai_cost_inr(strategy: str, mode: str, pages: int = 1) -> float:
     if strategy == "parse":
         return round(0.5 * pg, 2)
     return round((2.5 if mode == "advanced" else 1.0) * pg, 2)
+
+
+_PDF_PAGE_OBJ_RE = re.compile(rb"/Type\s*/Page(?![sA-Za-z])")
+_PDF_PAGES_COUNT_RE = re.compile(rb"/Type\s*/Pages\b[^<>]{0,200}/Count\s+(\d{1,4})\b")
+MAX_ESTIMATED_DOC_PAGES = 500
+
+
+def estimate_document_pages(
+    file_bytes: bytes,
+    filename: str = "",
+    content_type: str = "",
+) -> int:
+    """Conservatively estimate PDF page count without external native PDF deps."""
+    if not file_bytes:
+        return 1
+    ext = Path(filename or "").suffix.lower()
+    is_pdf = (
+        ext == ".pdf"
+        or (content_type or "").lower() == "application/pdf"
+        or file_bytes[:5] == b"%PDF-"
+    )
+    if not is_pdf:
+        return 1
+    page_objs = len(_PDF_PAGE_OBJ_RE.findall(file_bytes))
+    counts = [int(raw) for raw in _PDF_PAGES_COUNT_RE.findall(file_bytes)]
+    max_tree_count = max(counts) if counts else 0
+    return max(1, min(MAX_ESTIMATED_DOC_PAGES, max(page_objs, max_tree_count)))
+
+
+def inspect_wav_duration_seconds(file_bytes: bytes) -> float | None:
+    """Parse exact duration from uncompressed RIFF/WAVE headers (None for other codecs)."""
+    if len(file_bytes) < 44 or file_bytes[:4] != b"RIFF" or file_bytes[8:12] != b"WAVE":
+        return None
+    pos = 12
+    byte_rate: int | None = None
+    data_size: int | None = None
+    total = len(file_bytes)
+    while pos + 8 <= total:
+        chunk_id = file_bytes[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", file_bytes, pos + 4)[0]
+        payload_start = pos + 8
+        if chunk_id == b"fmt " and chunk_size >= 16 and payload_start + 12 <= total:
+            byte_rate = struct.unpack_from("<I", file_bytes, payload_start + 8)[0]
+        elif chunk_id == b"data":
+            data_size = min(chunk_size, total - payload_start)
+        if byte_rate and data_size is not None:
+            break
+        # RIFF chunks are word-aligned (padded to even byte boundary).
+        pos = payload_start + chunk_size + (chunk_size & 1)
+    if byte_rate and byte_rate > 0 and data_size is not None and data_size >= 0:
+        return round(data_size / byte_rate, 3)
+    return None
 
 
 def _extract_markdown_from_results(results: Any) -> str:
@@ -1027,7 +1117,8 @@ async def import_travel_document(
 
     safe_name = Path(filename or "ticket.pdf").name[:120]
     ext = Path(safe_name).suffix.lower()
-    if ext and ext not in _DOC_ALLOWED_EXTS:
+    clean_mime = (content_type or "").split(";")[0].strip().lower()
+    if (ext and ext not in _DOC_ALLOWED_EXTS) or (not ext and clean_mime not in _DOC_ALLOWED_MIMES):
         raise SarvamProductError(400, "Supported formats: PDF, JPEG, PNG, TIFF, DOCX.")
 
     clean_mode = "advanced" if mode == "advanced" else "basic"
@@ -1035,7 +1126,13 @@ async def import_travel_document(
     lang_code = to_od_in(language)  # Document AI keeps od-IN.
     model = doc_ai_model()
     idempotency_key = hashlib.sha256(
-        file_bytes + b":" + clean_mode.encode() + b":" + clean_strategy.encode()
+        file_bytes
+        + b":"
+        + clean_mode.encode()
+        + b":"
+        + clean_strategy.encode()
+        + b":"
+        + lang_code.encode()
     ).hexdigest()
 
     async def _submit(op: str) -> tuple[str, dict[str, Any]]:
@@ -1158,7 +1255,11 @@ async def import_travel_document(
 
     extracted_masked, count_json = scrub_pii_recursive(raw_extracted)
     md_masked, count_md = scrub_pii(raw_md)
-    cost = estimate_doc_ai_cost_inr(used_strategy, clean_mode, pages=estimated_pages)
+    pages_billed = max(
+        int(estimated_pages or 1),
+        estimate_document_pages(file_bytes, safe_name, content_type),
+    )
+    cost = estimate_doc_ai_cost_inr(used_strategy, clean_mode, pages=pages_billed)
     return {
         "job_id": job_id,
         "strategy": used_strategy,
@@ -1881,11 +1982,23 @@ async def create_dubbing_job(
         raise SarvamProductError(400, "Clip file is empty.")
     if len(file_bytes) > MAX_DUB_BYTES:
         raise SarvamProductError(413, "Dubbing clip must be 25 MB or smaller.")
-    if duration_seconds <= 0 or duration_seconds > MAX_DUB_DURATION_SECONDS:
+    if (
+        not math.isfinite(duration_seconds)
+        or duration_seconds <= 0
+        or duration_seconds > MAX_DUB_DURATION_SECONDS
+    ):
         raise SarvamProductError(
             400,
             f"Dubbing clip duration must be between 1 and {MAX_DUB_DURATION_SECONDS} seconds.",
         )
+    wav_duration = inspect_wav_duration_seconds(file_bytes)
+    if wav_duration is not None:
+        if wav_duration > MAX_DUB_DURATION_SECONDS + 0.5:
+            raise SarvamProductError(
+                400,
+                f"Audio duration ({wav_duration:.1f}s) exceeds maximum of {MAX_DUB_DURATION_SECONDS} seconds.",
+            )
+        duration_seconds = max(duration_seconds, wav_duration)
 
     cost_estimate = estimate_dubbing_cost_inr(duration_seconds, target_count=1)
     if not confirm_cost:
@@ -2486,51 +2599,57 @@ async def _ensure_cowork_agent(client: httpx.AsyncClient, base_url: str) -> str:
     if cached:
         return cached
 
-    agent_name = f"safar-trip-cowork-{spec_hash}"
-    headers = _managed_agents_headers()
-    list_resp = await client.get(f"{base_url}/v2/agents?limit=100", headers=headers, timeout=15.0)
-    if list_resp.status_code < 400 and list_resp.content:
-        listed = list_resp.json()
-        agents = listed.get("data") or listed.get("agents") or (listed if isinstance(listed, list) else [])
-        for agent in agents:
-            if isinstance(agent, dict) and agent.get("name") == agent_name and agent.get("id"):
-                agent_id = str(agent["id"])
-                is_live = bool(agent.get("liveVersion")) or (
-                    bool(agent.get("deployState")) and agent.get("deployState") != "draft"
-                )
-                if not is_live:
-                    await _deploy_cowork_agent(client, base_url, headers, agent_id)
-                with _COWORK_AGENT_LOCK:
-                    _COWORK_AGENT_CACHE[spec_hash] = agent_id
-                return agent_id
+    async with _get_cowork_async_lock():
+        with _COWORK_AGENT_LOCK:
+            cached = _COWORK_AGENT_CACHE.get(spec_hash)
+        if cached:
+            return cached
 
-    create_resp = await client.post(
-        f"{base_url}/v2/agents",
-        headers=headers,
-        json={
-            "name": agent_name,
-            "description": "Safar group-trip coordination agent.",
-            "instructions": COWORK_INSTRUCTIONS,
-            "settings": COWORK_SETTINGS,
-        },
-        timeout=15.0,
-    )
-    if create_resp.status_code >= 400:
-        raise SarvamProductError(
-            create_resp.status_code,
-            _http_error_summary(create_resp, "Failed to create Cowork agent."),
+        agent_name = f"safar-trip-cowork-{spec_hash}"
+        headers = _managed_agents_headers()
+        list_resp = await client.get(f"{base_url}/v2/agents?limit=100", headers=headers, timeout=15.0)
+        if list_resp.status_code < 400 and list_resp.content:
+            listed = list_resp.json()
+            agents = listed.get("data") or listed.get("agents") or (listed if isinstance(listed, list) else [])
+            for agent in agents:
+                if isinstance(agent, dict) and agent.get("name") == agent_name and agent.get("id"):
+                    agent_id = str(agent["id"])
+                    is_live = bool(agent.get("liveVersion")) or (
+                        bool(agent.get("deployState")) and agent.get("deployState") != "draft"
+                    )
+                    if not is_live:
+                        await _deploy_cowork_agent(client, base_url, headers, agent_id)
+                    with _COWORK_AGENT_LOCK:
+                        _COWORK_AGENT_CACHE[spec_hash] = agent_id
+                    return agent_id
+
+        create_resp = await client.post(
+            f"{base_url}/v2/agents",
+            headers=headers,
+            json={
+                "name": agent_name,
+                "description": "Safar group-trip coordination agent.",
+                "instructions": COWORK_INSTRUCTIONS,
+                "settings": COWORK_SETTINGS,
+            },
+            timeout=15.0,
         )
-    created = create_resp.json() if create_resp.content else {}
-    agent_id = str(created.get("id") or "").strip()
-    if not agent_id:
-        raise SarvamProductError(502, "Cowork agent create missing id.")
+        if create_resp.status_code >= 400:
+            raise SarvamProductError(
+                create_resp.status_code,
+                _http_error_summary(create_resp, "Failed to create Cowork agent."),
+            )
+        created = create_resp.json() if create_resp.content else {}
+        agent_id = str(created.get("id") or "").strip()
+        if not agent_id:
+            raise SarvamProductError(502, "Cowork agent create missing id.")
 
-    if not created.get("liveVersion"):
-        await _deploy_cowork_agent(client, base_url, headers, agent_id)
+        if not created.get("liveVersion"):
+            await _deploy_cowork_agent(client, base_url, headers, agent_id)
 
-    with _COWORK_AGENT_LOCK:
-        _COWORK_AGENT_CACHE[spec_hash] = agent_id
-    return agent_id
+        with _COWORK_AGENT_LOCK:
+            _COWORK_AGENT_CACHE[spec_hash] = agent_id
+        return agent_id
 
 
 def clear_cowork_agent_cache() -> None:

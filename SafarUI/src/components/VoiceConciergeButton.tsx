@@ -27,7 +27,12 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 function pcmBase64ToFloat32(b64: string): Float32Array<ArrayBuffer> {
-  const binary = atob(b64);
+  let binary: string;
+  try {
+    binary = atob(b64);
+  } catch {
+    return new Float32Array(0);
+  }
   let bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   if (
@@ -101,6 +106,8 @@ export function VoiceConciergeButton({
   const mutedRef = useRef(false);
   const overRef = useRef(true);
   const readyRef = useRef(false);
+  const callAttemptRef = useRef(0);
+  const connectingRef = useRef(false);
 
   const hush = () => {
     for (const node of playingRef.current) {
@@ -121,6 +128,8 @@ export function VoiceConciergeButton({
   };
 
   const hangup = () => {
+    callAttemptRef.current += 1;
+    connectingRef.current = false;
     overRef.current = true;
     readyRef.current = false;
     if (timerRef.current) window.clearInterval(timerRef.current);
@@ -147,74 +156,124 @@ export function VoiceConciergeButton({
     setSeconds(0);
   };
 
-  useEffect(() => hangup, []);
+  useEffect(() => {
+    const onClaim = (event: Event) => {
+      const source = (event as CustomEvent<{ source?: string }>).detail?.source;
+      if (source && source !== 'concierge') {
+        hangup();
+        setOpen(false);
+        setStatus('idle');
+      }
+    };
+    window.addEventListener('safar:voice-claim', onClaim);
+    return () => {
+      window.removeEventListener('safar:voice-claim', onClaim);
+      hangup();
+    };
+  }, []);
 
   const connectCall = async () => {
+    if (connectingRef.current) return;
+    window.dispatchEvent(new CustomEvent('safar:voice-claim', { detail: { source: 'concierge' } }));
     hangup();
+    const attempt = ++callAttemptRef.current;
+    connectingRef.current = true;
+    overRef.current = false;
+    readyRef.current = false;
     setOpen(true);
     setStatus('loading');
     setCallPhase('connecting');
     setError(null);
     setLiveNote('');
 
-    const res = await fetchVoiceAgentSession(sessionId, language);
-    if (!res.ok) {
-      if (res.status === 503) {
-        setSession({ ready: false, setup_hint: res.error });
-        setStatus('unconfigured');
-      } else {
-        setError(res.error);
-        setStatus('error');
-      }
-      return;
-    }
-
-    setSession(res.data);
-    if (!res.data.ready || !res.data.url) {
-      setStatus('unconfigured');
-      return;
-    }
-
-    let mic: MediaStream;
-    try {
-      mic = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-    } catch {
-      setError('Allow microphone access to start the Samvaad call.');
-      setStatus('error');
-      return;
-    }
-
-    overRef.current = false;
-    readyRef.current = false;
-    streamRef.current = mic;
-
-    const sendClient = (type: string, extra: Record<string, unknown>) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN && !overRef.current) {
-        wsRef.current.send(
-          JSON.stringify({
-            type,
-            origin: 'client',
-            timestamp: Date.now() / 1000,
-            ...extra,
-          }),
-        );
-      }
+    // Create/resume AudioContexts synchronously inside the tap gesture for iOS Safari/WKWebView.
+    let inCtx: AudioContext | null = null;
+    let outCtx: AudioContext | null = null;
+    const cleanupAudioContexts = () => {
+      if (inCtx && inCtx.state !== 'closed') void inCtx.close().catch(() => {});
+      if (outCtx && outCtx.state !== 'closed') void outCtx.close().catch(() => {});
+      if (inCtxRef.current === inCtx) inCtxRef.current = null;
+      if (outCtxRef.current === outCtx) outCtxRef.current = null;
     };
 
     try {
-      const inCtx = new AudioContext();
-      const outCtx = new AudioContext({ sampleRate: OUT_SAMPLE_RATE });
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) {
+        setError('Web Audio is not supported in this browser.');
+        setStatus('error');
+        return;
+      }
+      inCtx = new AudioCtx();
+      outCtx = new AudioCtx({ sampleRate: OUT_SAMPLE_RATE });
       inCtxRef.current = inCtx;
       outCtxRef.current = outCtx;
-      void inCtx.resume();
-      void outCtx.resume();
+      void inCtx.resume().catch(() => {});
+      void outCtx.resume().catch(() => {});
+
+      const res = await fetchVoiceAgentSession(sessionId, language);
+      if (attempt !== callAttemptRef.current || overRef.current) {
+        cleanupAudioContexts();
+        return;
+      }
+      if (!res.ok) {
+        cleanupAudioContexts();
+        if (res.status === 503) {
+          setSession({ ready: false, setup_hint: res.error });
+          setStatus('unconfigured');
+        } else {
+          setError(res.error);
+          setStatus('error');
+        }
+        return;
+      }
+
+      setSession(res.data);
+      if (!res.data.ready || !res.data.url) {
+        cleanupAudioContexts();
+        setStatus('unconfigured');
+        return;
+      }
+
+      let mic: MediaStream;
+      try {
+        mic = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch {
+        cleanupAudioContexts();
+        if (attempt !== callAttemptRef.current || overRef.current) return;
+        setError('Allow microphone access to start the Samvaad call.');
+        setStatus('error');
+        return;
+      }
+
+      if (attempt !== callAttemptRef.current || overRef.current) {
+        mic.getTracks().forEach((t) => t.stop());
+        cleanupAudioContexts();
+        return;
+      }
+
+      streamRef.current = mic;
+
+      const sendClient = (type: string, extra: Record<string, unknown>) => {
+        if (wsRef.current?.readyState === WebSocket.OPEN && !overRef.current) {
+          wsRef.current.send(
+            JSON.stringify({
+              type,
+              origin: 'client',
+              timestamp: Date.now() / 1000,
+              ...extra,
+            }),
+          );
+        }
+      };
 
       const workletUrl = URL.createObjectURL(
         new Blob([CAPTURE_WORKLET], { type: 'application/javascript' }),
@@ -223,7 +282,11 @@ export function VoiceConciergeButton({
         .addModule(workletUrl)
         .finally(() => URL.revokeObjectURL(workletUrl));
 
-      if (overRef.current) return;
+      if (attempt !== callAttemptRef.current || overRef.current) {
+        mic.getTracks().forEach((t) => t.stop());
+        cleanupAudioContexts();
+        return;
+      }
 
       const ws = new WebSocket(res.data.url);
       wsRef.current = ws;
@@ -263,7 +326,7 @@ export function VoiceConciergeButton({
 
       const scheduleSettle = (fn: () => void) => {
         if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
-        const remainingMs = Math.max(0, spokenToRef.current - outCtx.currentTime) * 1000 + 700;
+        const remainingMs = Math.max(0, spokenToRef.current - outCtx!.currentTime) * 1000 + 700;
         settleTimerRef.current = window.setTimeout(() => {
           settleTimerRef.current = null;
           if (!overRef.current) fn();
@@ -277,16 +340,16 @@ export function VoiceConciergeButton({
         const faint = Math.sqrt(sumSq / samples.length) < 0.03;
         if (faint && !nextPlayAtRef.current) return;
 
-        const now = outCtx.currentTime;
+        const now = outCtx!.currentTime;
         calmSecRef.current = faint ? calmSecRef.current + samples.length / sampleRate : 0;
-        const buffer = outCtx.createBuffer(1, samples.length, sampleRate);
+        const buffer = outCtx!.createBuffer(1, samples.length, sampleRate);
         buffer.copyToChannel(samples, 0);
         if (nextPlayAtRef.current < now) nextPlayAtRef.current = now + JITTER_AHEAD_SEC;
 
         do {
-          const src = outCtx.createBufferSource();
+          const src = outCtx!.createBufferSource();
           src.buffer = buffer;
-          src.connect(outCtx.destination);
+          src.connect(outCtx!.destination);
           src.onended = () => playingRef.current.delete(src);
           playingRef.current.add(src);
           src.start(nextPlayAtRef.current);
@@ -387,9 +450,14 @@ export function VoiceConciergeButton({
         }
       };
     } catch {
+      if (attempt !== callAttemptRef.current || overRef.current) return;
       setError('Could not initialize Samvaad live audio.');
       setStatus('error');
       hangup();
+    } finally {
+      if (attempt === callAttemptRef.current) {
+        connectingRef.current = false;
+      }
     }
   };
 
@@ -421,7 +489,7 @@ export function VoiceConciergeButton({
     <div className={`relative inline-flex ${className}`}>
       <button
         type="button"
-        onClick={() => (open && status === 'connected' ? closePanel() : void connectCall())}
+        onClick={() => (open && (status === 'connected' || status === 'loading') ? closePanel() : void connectCall())}
         aria-label="Samvaad Voice Concierge Call"
         title="Voice Agents (Samvaad) concierge call mode"
         className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[var(--radius-full)] border px-2.5 text-[0.72rem] font-medium transition-colors ${

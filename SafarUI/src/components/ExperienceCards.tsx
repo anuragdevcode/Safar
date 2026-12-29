@@ -60,6 +60,12 @@ export function ExperienceCards({
   const [filter, setFilter] = useState<ExperienceCategory | 'all'>('all');
   const [showCompare, setShowCompare] = useState(false);
   const cardRefs = useRef<Record<string, HTMLElement | null>>({});
+  const destinationScope = experiences[0]?.destinationId ?? '';
+
+  useEffect(() => {
+    setFilter('all');
+    setShowCompare(false);
+  }, [destinationScope]);
 
   useEffect(() => {
     if (activeTargetId && cardRefs.current[activeTargetId]) {

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import httpx
 
-from ..agent.guardrails import redact_secrets
+from ..agent.guardrails import StreamingSecretRedactor, redact_secrets
 from ..agent.tracing import TurnTrace, get_default_trace_store
 from ..languages import detect_language, normalize_language_code, response_instruction_for
 from .asr import StreamingAsrAdapter
@@ -45,6 +45,8 @@ SendBinary = Callable[[bytes], Awaitable[None]]
 
 # Preserve Latin, digits, and all 10 Indian language Unicode script blocks (Devanagari..Malayalam).
 _TOKEN_RE = re.compile(r"[^a-z0-9\s\u0900-\u0DFF]")
+MAX_TEXT_INPUT_CHARS = 2_000
+MAX_HISTORY_MESSAGES = 20
 
 
 def tokenize_words(text: str) -> list[str]:
@@ -157,6 +159,8 @@ class VoiceHarnessSession:
         self._hold_timer: asyncio.Task | None = None
         self._playback_timer: asyncio.Task | None = None
         self._job_progress_timer: asyncio.Task | None = None
+        self._job_progress_job_id: str | None = None
+        self._pending_ack_history: tuple[int, str] | None = None
         self._awaiting_playback_turn: int | None = None
         self._playback_idle_turn: int | None = None
         self._audio_complete_turn: int | None = None
@@ -358,6 +362,15 @@ class VoiceHarnessSession:
             text = str(msg.get("text") or "").strip()
             if not text:
                 return
+            if len(text) > MAX_TEXT_INPUT_CHARS:
+                await self._send_json(
+                    {
+                        "type": "error",
+                        "message": f"Message too long (max {MAX_TEXT_INPUT_CHARS} characters).",
+                        "scope": "text_input",
+                    }
+                )
+                return
             if self._state in ("THINKING", "SPEAKING") or self._awaiting_playback_turn is not None:
                 await self.trigger_barge_in("New user message interrupted active turn")
             self._launch_utterance(text, bool(msg.get("simulateIncomplete")))
@@ -367,6 +380,8 @@ class VoiceHarnessSession:
             self._cancel_task("_backchannel_timer")
             self._cancel_task("_backchannel_task")
             self._cancel_task("_job_progress_timer")
+            self._job_progress_job_id = None
+            self._pending_ack_history = None
             self._pending_utterance = ""
             self._live_partial = ""
             self._recent_assistant.clear()
@@ -384,12 +399,18 @@ class VoiceHarnessSession:
             await self._set_state("IDLE", "Session cleared")
             await self._emit_telemetry()
 
+    def _append_history(self, role: str, content: str) -> None:
+        self._history.append({"role": role, "content": content})
+        if len(self._history) > MAX_HISTORY_MESSAGES:
+            self._history = self._history[-MAX_HISTORY_MESSAGES:]
+
     async def trigger_barge_in(self, reason: str = "User speech detected") -> None:
         turn_task = self._active_turn_task
         gate_task = self._gate_task
         spec_task = self._spec_task
+        bc_task = self._backchannel_task
         was_playing = self._awaiting_playback_turn is not None
-        if not turn_task and not gate_task and not spec_task and not was_playing:
+        if not turn_task and not gate_task and not spec_task and not bc_task and not was_playing:
             return
 
         aborted_turn_id = self._active_turn_id if (turn_task or was_playing) else 0
@@ -398,12 +419,13 @@ class VoiceHarnessSession:
             if heard > 0:
                 heard_text = " ".join(self._active_turn_sentences[:heard]).strip()
                 if heard_text:
-                    self._history.append(
-                        {"role": "assistant", "content": f"{heard_text} [interrupted]"}
-                    )
+                    self._append_history("assistant", f"{heard_text} [interrupted]")
             self._active_turn_sentences = []
             self._active_turn_played_seq = -1
 
+        self._pending_ack_history = None
+        self._cancel_task("_job_progress_timer")
+        self._job_progress_job_id = None
         self._cancel_task("_playback_timer")
         self._awaiting_playback_turn = None
         self._playback_idle_turn = None
@@ -411,9 +433,10 @@ class VoiceHarnessSession:
         self._active_turn_task = None
         self._gate_task = None
         self._spec_task = None
+        self._backchannel_task = None
 
         current = asyncio.current_task()
-        for task in (spec_task, turn_task, gate_task):
+        for task in (spec_task, turn_task, gate_task, bc_task):
             if task and task is not current and not task.done():
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -490,7 +513,9 @@ class VoiceHarnessSession:
         if job.get("status") == "running":
             self._arm_job_progress(job)
         elif job.get("status") in ("completed", "failed"):
-            self._cancel_task("_job_progress_timer")
+            if job.get("jobId") == self._job_progress_job_id:
+                self._cancel_task("_job_progress_timer")
+                self._job_progress_job_id = None
         await self._send_json({"type": "job_update", "job": job})
         await self._emit_telemetry()
 
@@ -499,8 +524,10 @@ class VoiceHarnessSession:
         self._cancel_task("_job_progress_timer")
         delay = voice_settings.job_progress_sec
         if delay <= 0 or self._closed:
+            self._job_progress_job_id = None
             return
         job_id = str(job.get("jobId") or "")
+        self._job_progress_job_id = job_id
 
         async def _tick() -> None:
             await asyncio.sleep(delay)
@@ -531,7 +558,9 @@ class VoiceHarnessSession:
     async def _on_job_complete(self, job: dict[str, Any]) -> None:
         if self._closed:
             return
-        self._cancel_task("_job_progress_timer")
+        if job.get("jobId") == self._job_progress_job_id:
+            self._cancel_task("_job_progress_timer")
+            self._job_progress_job_id = None
         duration = job.get("durationMs")
         if isinstance(duration, (int, float)):
             rounded = max(0, round(duration))
@@ -714,14 +743,25 @@ class VoiceHarnessSession:
                     stream_bc = stream_backchannel_tts(text, tone, language_code=self._language)
                 else:
                     stream_bc = self._backchannel_tts_fn(text, tone)
+                bc_aborted = False
                 async for frame in stream_bc:
-                    if self._closed:
+                    if (
+                        self._closed
+                        or self._active_turn_task
+                        or self._awaiting_playback_turn is not None
+                    ):
+                        bc_aborted = True
                         break
                     for pkt in split_and_encode_pcm_frames(
                         bc_turn, 0, frame.sample_rate, frame.pcm
                     ):
                         await self._send_binary(pkt)
-                if not self._closed:
+                if (
+                    not self._closed
+                    and not bc_aborted
+                    and not self._active_turn_task
+                    and self._awaiting_playback_turn is None
+                ):
                     await self._send_json(
                         {"type": "assistant_complete", "turnId": bc_turn, "text": text}
                     )
@@ -748,14 +788,17 @@ class VoiceHarnessSession:
                 return
             buffered = self._pending_utterance
             self._pending_utterance = ""
-            self._history.append({"role": "user", "content": buffered})
-            self._history = self._history[-20:]
+            self._append_history("user", buffered)
             self._start_fast_turn(mode="quick_reply")
 
         self._hold_timer = asyncio.create_task(_resume())
 
     async def _finish_playback_wait(self) -> None:
         self._cancel_task("_playback_timer")
+        pending_ack = self._pending_ack_history
+        self._pending_ack_history = None
+        if pending_ack and pending_ack[0] == self._awaiting_playback_turn:
+            self._append_history("assistant", pending_ack[1])
         self._awaiting_playback_turn = None
         self._playback_idle_turn = None
         if self._active_turn_task or self._closed:
@@ -897,8 +940,7 @@ class VoiceHarnessSession:
         self._cancel_task("_hold_timer")
         self._cancel_task("_backchannel_task")
         self._pending_utterance = ""
-        self._history.append({"role": "user", "content": combined})
-        self._history = self._history[-20:]
+        self._append_history("user", combined)
 
         if decision == "DELEGATE_DEEP_WORK":
             self._cancel_task("_spec_task")
@@ -1000,7 +1042,7 @@ class VoiceHarnessSession:
         self._last_ttfa_ms = ttfa_ms
         self._last_sentence_count = 1
         self._last_waterfall = waterfall
-        self._history.append({"role": "assistant", "content": cached.text})
+        self._pending_ack_history = (turn_id, cached.text)
         self._record_assistant_spoken(cached.text)
         await self._send_json(
             {
@@ -1071,82 +1113,101 @@ class VoiceHarnessSession:
         self._playback_started_at = monotonic()
         await self._set_state("SPEAKING", f"Playing localized {mode} ({self._language})")
 
-        tts_failed = False
-        for attempt in range(2):
-            yielded_any = total_audio_ms > 0
-            try:
-                async for frame in self._tts_fn(ack_text, 0, _on_meta):
-                    if self._closed or self._awaiting_playback_turn != turn_id:
-                        return
-                    yielded_any = True
-                    for pkt in split_and_encode_pcm_frames(
-                        turn_id, 0, frame.sample_rate, frame.pcm
-                    ):
-                        await self._send_binary(pkt)
-                    total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
-                break
-            except Exception as exc:
-                if attempt == 0 and not yielded_any:
-                    logger.warning(
-                        "Localized %s TTS failed; retrying once (%s)",
-                        mode,
-                        type(exc).__name__,
-                    )
-                    continue
-                tts_failed = True
-                logger.warning("Localized %s TTS failed (%s)", mode, type(exc).__name__)
-                break
-        if self._closed or self._awaiting_playback_turn != turn_id:
-            return
-        self._audio_complete_turn = turn_id
+        async def _stream_status() -> None:
+            nonlocal total_audio_ms
+            tts_failed = False
+            for attempt in range(2):
+                yielded_any = total_audio_ms > 0
+                try:
+                    async for frame in self._tts_fn(ack_text, 0, _on_meta):
+                        if self._closed or self._awaiting_playback_turn != turn_id:
+                            return
+                        yielded_any = True
+                        for pkt in split_and_encode_pcm_frames(
+                            turn_id, 0, frame.sample_rate, frame.pcm
+                        ):
+                            await self._send_binary(pkt)
+                        total_audio_ms += (len(frame.pcm) / 2 / frame.sample_rate) * 1000
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if attempt == 0 and not yielded_any:
+                        logger.warning(
+                            "Localized %s TTS failed; retrying once (%s)",
+                            mode,
+                            type(exc).__name__,
+                        )
+                        continue
+                    tts_failed = True
+                    logger.warning("Localized %s TTS failed (%s)", mode, type(exc).__name__)
+                    break
+            if self._closed or self._awaiting_playback_turn != turn_id:
+                return
+            self._audio_complete_turn = turn_id
 
-        ttfa_ms = round((perf_counter() - started) * 1000)
-        self._record_ttfa_sample(ttfa_ms)
-        waterfall = {
-            "turnId": turn_id,
-            "mode": mode,
-            "gateMs": gate_ms,
-            "speculativeLlmUsed": False,
-            "llmTtftMs": 0,
-            "ttsFirstByteMs": ttfa_ms,
-            "ttsWarmHit": tts_warm_hit,
-            "phraseCacheHit": False,
-            "localizedAck": mode == "delegation_ack",
-            "language": self._language,
-            "ttfaMs": ttfa_ms,
-            "sentenceCount": 1,
-        }
-        self._last_ttft_ms = 0
-        self._last_ttfa_ms = ttfa_ms
-        self._last_sentence_count = 1
-        self._last_waterfall = waterfall
-        self._history.append({"role": "assistant", "content": ack_text})
-        self._record_assistant_spoken(ack_text)
-        await self._send_json(
-            {
-                "type": "assistant_complete",
+            ttfa_ms = round((perf_counter() - started) * 1000)
+            self._record_ttfa_sample(ttfa_ms)
+            waterfall = {
                 "turnId": turn_id,
-                "text": ack_text,
-                "ttftMs": 0,
+                "mode": mode,
+                "gateMs": gate_ms,
+                "speculativeLlmUsed": False,
+                "llmTtftMs": 0,
+                "ttsFirstByteMs": ttfa_ms,
+                "ttsWarmHit": tts_warm_hit,
+                "phraseCacheHit": False,
+                "localizedAck": mode == "delegation_ack",
+                "language": self._language,
                 "ttfaMs": ttfa_ms,
-                "waterfall": waterfall,
+                "sentenceCount": 1,
             }
-        )
-        if tts_failed and total_audio_ms <= 0:
+            self._last_ttft_ms = 0
+            self._last_ttfa_ms = ttfa_ms
+            self._last_sentence_count = 1
+            self._last_waterfall = waterfall
+            self._pending_ack_history = (turn_id, ack_text)
+            self._record_assistant_spoken(ack_text)
             await self._send_json(
                 {
-                    "type": "error",
-                    "message": "Voice playback was unavailable. Please try again.",
-                    "scope": "tts",
+                    "type": "assistant_complete",
+                    "turnId": turn_id,
+                    "text": ack_text,
+                    "ttftMs": 0,
+                    "ttfaMs": ttfa_ms,
+                    "waterfall": waterfall,
                 }
             )
-        await self._emit_telemetry()
-        if total_audio_ms <= 0:
-            await self._finish_playback_wait()
-            return
-        await self._arm_playback_watchdog(
-            turn_id, max(0.4, (total_audio_ms + 450) / 1000)
-        )
+            if tts_failed and total_audio_ms <= 0:
+                await self._send_json(
+                    {
+                        "type": "error",
+                        "message": "Voice playback was unavailable. Please try again.",
+                        "scope": "tts",
+                    }
+                )
+            await self._emit_telemetry()
+            if total_audio_ms <= 0:
+                await self._finish_playback_wait()
+                return
+            await self._arm_playback_watchdog(
+                turn_id, max(0.4, (total_audio_ms + 450) / 1000)
+            )
+
+        status_task = asyncio.create_task(_stream_status())
+        self._active_turn_task = status_task
+        try:
+            await status_task
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if caller is not None and caller.cancelling():
+                status_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await status_task
+                raise
+        finally:
+            if self._active_turn_task is status_task:
+                self._active_turn_task = None
 
     def _start_fast_turn(
         self,
@@ -1287,6 +1348,24 @@ class VoiceHarnessSession:
             await self._send_json(start_msg)
             await self._emit_telemetry()
 
+            redactor = StreamingSecretRedactor()
+
+            async def _emit_safe_delta(safe_delta: str) -> None:
+                nonlocal full_text
+                if not safe_delta:
+                    return
+                full_text += safe_delta
+                await self._send_json(
+                    {
+                        "type": "llm_delta",
+                        "turnId": turn_id,
+                        "delta": safe_delta,
+                        "text": full_text,
+                    }
+                )
+                for sentence in chunker.push(safe_delta):
+                    await _enqueue(sentence)
+
             if spec_queue is not None:
                 while True:
                     delta = await spec_queue.get()
@@ -1296,23 +1375,13 @@ class VoiceHarnessSession:
                         if full_text:
                             raise delta
                         # Speculative stream failed before emitting text; fall back once cleanly.
+                        redactor = StreamingSecretRedactor()
                         spec_fallback = True
                         break
                     if ttft_ms is None:
                         ttft_ms = round((perf_counter() - started) * 1000)
                         self._last_ttft_ms = ttft_ms
-                    safe_delta, _ = redact_secrets(delta)
-                    full_text += safe_delta
-                    await self._send_json(
-                        {
-                            "type": "llm_delta",
-                            "turnId": turn_id,
-                            "delta": safe_delta,
-                            "text": full_text,
-                        }
-                    )
-                    for sentence in chunker.push(safe_delta):
-                        await _enqueue(sentence)
+                    await _emit_safe_delta(redactor.feed(delta))
 
             if spec_queue is None or spec_fallback:
                 lang_hint = response_instruction_for(self._language, is_hinglish=self._is_hinglish)
@@ -1320,6 +1389,17 @@ class VoiceHarnessSession:
                     lang_hint, self._voice_context(), extra_note
                 )
                 messages = [{"role": "system", "content": system_prompt}, *self._history[-10:]]
+                if mode == "job_announcement" and (
+                    len(messages) == 1 or messages[-1]["role"] != "user"
+                ):
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Background update {job_id or ''} finished. Share the update briefly."
+                            ).strip(),
+                        }
+                    )
                 async for delta in self._fast_fn(
                     messages,
                     self._http,
@@ -1329,19 +1409,9 @@ class VoiceHarnessSession:
                     if ttft_ms is None:
                         ttft_ms = round((perf_counter() - started) * 1000)
                         self._last_ttft_ms = ttft_ms
-                    safe_delta, _ = redact_secrets(delta)
-                    full_text += safe_delta
-                    await self._send_json(
-                        {
-                            "type": "llm_delta",
-                            "turnId": turn_id,
-                            "delta": safe_delta,
-                            "text": full_text,
-                        }
-                    )
-                    for sentence in chunker.push(safe_delta):
-                        await _enqueue(sentence)
+                    await _emit_safe_delta(redactor.feed(delta))
 
+            await _emit_safe_delta(redactor.flush())
             for sentence in chunker.flush():
                 await _enqueue(sentence)
             await tts_queue.put(None)
@@ -1370,7 +1440,7 @@ class VoiceHarnessSession:
             self._last_waterfall = waterfall
             cleaned, _ = redact_secrets(full_text.strip())
             if cleaned:
-                self._history.append({"role": "assistant", "content": cleaned})
+                self._append_history("assistant", cleaned)
             if self._user:
                 get_default_trace_store().record(
                     self._user,
@@ -1424,7 +1494,8 @@ class VoiceHarnessSession:
             with suppress(asyncio.CancelledError):
                 await tts_worker
             logger.warning("Fast voice turn failed (%s)", type(exc).__name__)
-            await self._send_json({"type": "error", "message": str(exc), "scope": "fast_turn"})
+            safe_err, _ = redact_secrets(str(exc))
+            await self._send_json({"type": "error", "message": safe_err, "scope": "fast_turn"})
         finally:
             if spec_task and not spec_task.done():
                 spec_task.cancel()

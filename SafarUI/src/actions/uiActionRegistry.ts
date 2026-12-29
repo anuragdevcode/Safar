@@ -438,17 +438,18 @@ function bootstrapCoreActions(): void {
         const targetStop = current.find(
           (s) => s.id === payload.stopId || (payload.experienceId && s.experienceId === payload.experienceId)
         );
-        const expId = payload.experienceId ?? targetStop?.experienceId;
+        if (!targetStop) return;
+        const expId = payload.experienceId ?? targetStop.experienceId;
         store.commitTrip(
           {
-            customItinerary: current.filter((s) => s.id !== targetStop?.id),
+            customItinerary: current.filter((s) => s.id !== targetStop.id),
             ...(expId
               ? {
                   selectedExperienceIds: store.trip.selectedExperienceIds.filter((id) => id !== expId),
                 }
               : {}),
             lastChange: {
-              summary: `Removed ${targetStop?.title ?? 'stop'}`,
+              summary: `Removed ${targetStop.title}`,
               details: ['Budget and timeline updated'],
               affectedIds: expId ? [expId] : [],
               timestamp: Date.now(),
@@ -462,6 +463,7 @@ function bootstrapCoreActions(): void {
       if (payload.operation === 'reorder' && payload.stopId && payload.direction) {
         const idx = current.findIndex((s) => s.id === payload.stopId);
         if (idx === -1) return;
+        if (current[idx].category === 'transit' || current[idx].category === 'stay') return;
         const swapIdx = payload.direction === 'up' ? idx - 1 : idx + 1;
         if (swapIdx < 0 || swapIdx >= current.length) return;
         if (current[swapIdx].category === 'transit' || current[swapIdx].category === 'stay') return;

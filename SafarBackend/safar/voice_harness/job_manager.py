@@ -17,6 +17,9 @@ logger = logging.getLogger("safar.voice_harness.jobs")
 DeepRunner = Callable[[str, str, Callable[[dict[str, Any]], Awaitable[None]]], Awaitable[str]]
 
 
+MAX_RETAINED_JOBS = 25
+
+
 class JobManager:
     """Queues async Safar Agent turns without blocking the fast conversational voice loop."""
 
@@ -47,8 +50,19 @@ class JobManager:
         self._session_id = session_id
         self._user = user
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._completed_total = 0
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
+
+    def _prune_jobs(self) -> None:
+        finished = [
+            jid
+            for jid, info in self._jobs.items()
+            if info.get("status") in ("completed", "failed")
+        ]
+        excess = len(finished) - MAX_RETAINED_JOBS
+        for jid in finished[: max(0, excess)]:
+            self._jobs.pop(jid, None)
 
     def enqueue(
         self,
@@ -99,6 +113,7 @@ class JobManager:
                     job_id, prompt, language=language, is_hinglish=is_hinglish
                 )
             job["status"] = "completed"
+            self._completed_total += 1
             job["completedAt"] = datetime.now(UTC).isoformat()
             job["durationMs"] = round((perf_counter() - started) * 1000)
             job["canvasMessageSent"] = canvas_sent
@@ -138,6 +153,7 @@ class JobManager:
         if not self._closed:
             await self._on_update(dict(job))
             await self._on_complete(dict(job))
+        self._prune_jobs()
 
     async def _run_safar_agent(
         self,
@@ -202,6 +218,10 @@ class JobManager:
             if agent.last_snapshot and self._on_snapshot_updated is not None:
                 self._on_snapshot_updated(agent.last_snapshot)
             return spoken_summary or "I've updated your trip plan.", canvas_message_sent
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await agent.mark_interrupted("Superseded by newer request")
+            raise
         finally:
             if (
                 self._active_registry is not None
@@ -213,13 +233,13 @@ class JobManager:
 
     def counts(self) -> tuple[int, int]:
         active = sum(1 for j in self._jobs.values() if j["status"] in ("queued", "running"))
-        completed = sum(1 for j in self._jobs.values() if j["status"] == "completed")
-        return active, completed
+        return active, self._completed_total
 
     def clear(self) -> None:
         for task in list(self._tasks):
             task.cancel()
         self._jobs.clear()
+        self._completed_total = 0
 
     async def close(self) -> None:
         self._closed = True

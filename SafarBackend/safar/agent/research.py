@@ -13,8 +13,13 @@ from mcp.server.fastmcp import FastMCP
 from ..config import service_config_status
 from ..models import PLACES, ROOT, Category, Mode
 from .planning import estimate_budget
-from .providers import get_destination, pool, register_destination
-from .providers.base import fetch_json, live_research_enabled, make_provenance
+from .providers import cache_destination_fares, get_destination, pool, register_destination
+from .providers.base import (
+    fetch_json,
+    live_research_enabled,
+    make_provenance,
+)
+from .providers.base import resolve_month_date as _base_resolve_month_date
 from .providers.geo import lookup_known_city, resolve_country_code
 
 load_dotenv(ROOT / ".env")
@@ -22,31 +27,14 @@ mcp = FastMCP("Safar travel")
 mcp.tool()(estimate_budget)
 
 
-def resolve_month_date(month: str | None, start_date: str | None = None) -> str | None:
+def resolve_month_date(
+    month: str | None,
+    start_date: str | None = None,
+    *,
+    today: date | None = None,
+) -> str | None:
     """Return a future ISO date matching ``month`` when ``start_date`` is missing, stale, or mismatched."""
-    today = date.today()
-    months = list(calendar.month_name)
-    valid_month = month if month in months[1:] else None
-    if start_date:
-        try:
-            parsed = date.fromisoformat(start_date)
-            if parsed >= today and (valid_month is None or months[parsed.month] == valid_month):
-                return parsed.isoformat()
-        except ValueError:
-            pass
-    if not valid_month:
-        return None
-    m_idx = months.index(valid_month)
-    last_day = calendar.monthrange(today.year, m_idx)[1]
-    if m_idx == today.month:
-        if today.day + 14 <= last_day:
-            return date(today.year, m_idx, today.day + 14).isoformat()
-        year = today.year + 1
-    elif m_idx > today.month:
-        year = today.year
-    else:
-        year = today.year + 1
-    return date(year, m_idx, min(15, calendar.monthrange(year, m_idx)[1])).isoformat()
+    return _base_resolve_month_date(month, start_date, today=today)
 
 
 def live() -> bool:
@@ -142,7 +130,29 @@ async def resolve_destination(
     )
     if not profile:
         return source("Destination not found", destination=None)
-    register_destination(profile)
+    # Scope origin/date/pax-specific fares in _FARE_CACHE; keep global _DYNAMIC static only.
+    cache_destination_fares(
+        profile["id"],
+        origin=origin,
+        start_date=resolved_date,
+        days=days,
+        travellers=travellers,
+        transport_options=profile.get("transportOptions"),
+        stay_options=profile.get("stayOptions"),
+        weather=profile.get("weather"),
+        month=month,
+        pricing_summary=profile.get("pricingSummary"),
+        pricing_expires_at=profile.get("pricingExpiresAt"),
+        sources=profile.get("sources"),
+    )
+    static_profile = {
+        **profile,
+        "transportOptions": [],
+        "stayOptions": [],
+        "pricingSummary": {},
+        "pricingExpiresAt": None,
+    }
+    register_destination(static_profile)
     return source(
         "Safar services pool",
         destination=profile,
@@ -382,6 +392,33 @@ async def search_transport(
                     livePriced=_has_verified_live(opts),
                     isSandbox=_has_sandbox(opts),
                 )
+
+    if destination in PLACES and not is_catalog_delhi and not live():
+        adjusted = []
+        for opt in base_opts:
+            prov = dict(opt.get("provenance") or {})
+            prov.setdefault("status", "estimate")
+            prov.setdefault("provider", "Safar catalog")
+            prov["source"] = "Safar catalog (Delhi reference)"
+            prov["disclaimer"] = (
+                f"Delhi-reference estimate shown for {origin} while live research is disabled; "
+                "enable live research for origin-specific fares."
+            )
+            adjusted.append(
+                {
+                    **opt,
+                    "originHub": f"{origin} (Delhi ref)",
+                    "source": "Safar catalog (Delhi reference)",
+                    "provenance": prov,
+                }
+            )
+        return source(
+            "Safar catalog (Delhi reference)",
+            options=adjusted,
+            links=links,
+            livePriced=False,
+            isSandbox=False,
+        )
 
     return source(
         "Safar catalog" if destination in PLACES else "Indicative estimates",

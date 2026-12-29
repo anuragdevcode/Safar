@@ -6,16 +6,17 @@ authoritative state always takes precedence and deleting memories never
 affects trips, goals, confirmed decisions, or progress.
 """
 
+import hashlib
 import re
 from typing import Any
-from uuid import uuid4
 
-from .compaction import compact_conversation
+from .compaction import compact_conversation, content_fingerprint
 from .providers import known_destinations
 from .schemas import AuthoritativeState, MemoryEntry
 
-_INR_RE = re.compile(r"(?:₹|rs\.?|inr)\s*([\d,]+)", re.IGNORECASE)
+_INR_RE = re.compile(r"(?:₹|rs\.?|inr)\s*(\d[\d,]*)", re.IGNORECASE)
 _DAYS_RE = re.compile(r"\b(\d{1,2})\s*days?\b", re.IGNORECASE)
+_GROUP_TOTAL_PREFIX_RE = re.compile(r"(?:group\s+total|total)\s*$", re.IGNORECASE)
 
 
 class MemoryManager:
@@ -25,15 +26,27 @@ class MemoryManager:
         self._db = db
 
     async def save_summary(
-        self, owner: str, trip_id: str, content: str, *, revision: int, kind: str = "summary"
+        self,
+        owner: str,
+        trip_id: str,
+        content: str,
+        *,
+        revision: int,
+        kind: str = "summary",
+        memory_id: str | None = None,
     ) -> MemoryEntry:
         clean = content.strip()[:2000]
-        memory_id = f"mem_{uuid4().hex[:12]}"
+        clean_kind = kind if kind in ("summary", "preference_hint", "note") else "summary"
+        if memory_id is None:
+            digest = hashlib.sha256(
+                f"{owner}:{trip_id}:{clean_kind}:{content_fingerprint(clean)}".encode()
+            ).hexdigest()[:12]
+            memory_id = f"mem_{digest}"
         entry = MemoryEntry(
             memoryId=memory_id,
             owner=owner,
             tripId=trip_id,
-            kind=kind if kind in ("summary", "preference_hint", "note") else "summary",  # type: ignore[arg-type]
+            kind=clean_kind,  # type: ignore[arg-type]
             content=clean,
             revision=revision,
         )
@@ -56,7 +69,12 @@ class MemoryManager:
         result = compact_conversation(messages, keep_recent=keep_recent)
         if not result.summary:
             return None
-        return await self.save_summary(owner, trip_id, result.summary, revision=revision)
+        rolling_id = (
+            "mem_" + hashlib.sha256(f"{owner}:{trip_id}:summary".encode()).hexdigest()[:12]
+        )
+        return await self.save_summary(
+            owner, trip_id, result.summary, revision=revision, memory_id=rolling_id
+        )
 
     @staticmethod
     def reconcile_with_authoritative(
@@ -75,20 +93,35 @@ class MemoryManager:
         )
         auth_days_match = re.search(r"days=(\d+)", decisions_text)
         auth_dest_match = re.search(r"destination=([a-z0-9_-]+)", decisions_text)
+        auth_origin = next(
+            (
+                item.split("=", 1)[1].strip().lower()
+                for item in state.goal.confirmedDecisions
+                if item.lower().startswith("origin=")
+            ),
+            "",
+        )
 
         for mem in memories:
             text = mem.content
             flagged = False
             if auth_budget_match:
-                auth_budget = int(auth_budget_match.group(1).replace(",", ""))
-                for m in _INR_RE.finditer(text):
-                    mem_budget = int(m.group(1).replace(",", ""))
-                    if mem_budget != auth_budget and 500 <= mem_budget <= 500_000:
-                        conflicts.append(
-                            f"Memory {mem.memoryId} cites INR {mem_budget:,}, overridden by authoritative INR {auth_budget:,}."
-                        )
-                        flagged = True
-                        break
+                auth_digits = auth_budget_match.group(1).replace(",", "")
+                if auth_digits:
+                    auth_budget = int(auth_digits)
+                    for m in _INR_RE.finditer(text):
+                        if _GROUP_TOTAL_PREFIX_RE.search(text[: m.start()][-24:]):
+                            continue
+                        mem_digits = m.group(1).replace(",", "")
+                        if not mem_digits:
+                            continue
+                        mem_budget = int(mem_digits)
+                        if mem_budget != auth_budget and 500 <= mem_budget <= 500_000:
+                            conflicts.append(
+                                f"Memory {mem.memoryId} cites INR {mem_budget:,}, overridden by authoritative INR {auth_budget:,}."
+                            )
+                            flagged = True
+                            break
             if auth_days_match:
                 auth_days = int(auth_days_match.group(1))
                 for m in _DAYS_RE.finditer(text):
@@ -112,6 +145,8 @@ class MemoryManager:
                 rivals.setdefault("tokyo", "japan")
                 for token, rival_id in rivals.items():
                     if len(token) < 3 or rival_id == dest:
+                        continue
+                    if auth_origin and token == auth_origin:
                         continue
                     if dest == "japan" and token == "tokyo":
                         continue

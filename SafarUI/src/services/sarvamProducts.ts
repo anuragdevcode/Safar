@@ -613,11 +613,23 @@ async function requestJson<T>(
 ): Promise<ProductResult<T>> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const parentSignal = init.signal;
+  const onParentAbort = () => controller.abort();
+  let requestSignal: AbortSignal = controller.signal;
+  if (parentSignal) {
+    if (typeof AbortSignal.any === 'function') {
+      requestSignal = AbortSignal.any([controller.signal, parentSignal]);
+    } else if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
   try {
     const res = await fetch(`${configuredBase}${path}`, {
       credentials: 'include',
       ...init,
-      signal: init.signal ?? controller.signal,
+      signal: requestSignal,
       headers: {
         Accept: 'application/json',
         ...(init.headers ?? {}),
@@ -647,6 +659,7 @@ async function requestJson<T>(
     };
   } finally {
     window.clearTimeout(timer);
+    parentSignal?.removeEventListener('abort', onParentAbort);
   }
 }
 

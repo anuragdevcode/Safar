@@ -68,6 +68,8 @@ export class MicStreamer {
   private mutedFrame: ArrayBuffer = new ArrayBuffer(1024);
   private audioMode: AudioOutputMode = 'speakers';
   private active = false;
+  private startSeq = 0;
+  private legacyResamplePos = 0;
 
   constructor(
     private readonly callbacks: MicCallbacks,
@@ -115,6 +117,8 @@ export class MicStreamer {
     }
 
     let context: AudioContext | null = null;
+    let stream: MediaStream | null = null;
+    const attempt = ++this.startSeq;
     try {
       context = new AudioCtx();
       if (context.state === 'suspended') {
@@ -122,7 +126,6 @@ export class MicStreamer {
       }
 
       // Invoke getUserMedia immediately inside the tap gesture; fall back if mobile rejects constraints.
-      let stream: MediaStream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -144,8 +147,19 @@ export class MicStreamer {
         }
       }
 
+      if (attempt !== this.startSeq) {
+        stream.getTracks().forEach((track) => track.stop());
+        void context.close().catch(() => {});
+        return false;
+      }
+
       if (context.state === 'suspended') {
         await context.resume().catch(() => {});
+      }
+      if (attempt !== this.startSeq) {
+        stream.getTracks().forEach((track) => track.stop());
+        void context.close().catch(() => {});
+        return false;
       }
 
       const source = context.createMediaStreamSource(stream);
@@ -163,8 +177,13 @@ export class MicStreamer {
       if (context.audioWorklet) {
         try {
           await context.audioWorklet.addModule('/pcm-worklet.js');
-          if (!this.active) {
-            this.stop();
+          if (!this.active || attempt !== this.startSeq) {
+            if (attempt === this.startSeq) {
+              this.stop();
+            } else {
+              stream.getTracks().forEach((track) => track.stop());
+              void context.close().catch(() => {});
+            }
             return false;
           }
           const worklet = new AudioWorkletNode(context, 'pcm-capture-processor');
@@ -176,22 +195,33 @@ export class MicStreamer {
           this.worklet = worklet;
           workletAttached = true;
         } catch {
+          if (!this.active || attempt !== this.startSeq) {
+            if (attempt !== this.startSeq) {
+              stream.getTracks().forEach((track) => track.stop());
+              void context.close().catch(() => {});
+            }
+            return false;
+          }
           // Fall back smoothly to ScriptProcessorNode on older iOS / WebView builds.
           workletAttached = false;
         }
       }
 
       if (!workletAttached) {
+        this.legacyResamplePos = 0;
         const processor = context.createScriptProcessor(2048, 1, 1);
         processor.onaudioprocess = (event) => {
           const input = event.inputBuffer.getChannelData(0);
           const ratio = context!.sampleRate / 16000;
-          const outLen = Math.floor(input.length / ratio);
-          const pcm = new Int16Array(outLen);
-          for (let i = 0; i < outLen; i++) {
-            const sample = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)]));
-            pcm[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+          const samples: number[] = [];
+          while (this.legacyResamplePos < input.length) {
+            const sample = Math.max(-1, Math.min(1, input[Math.floor(this.legacyResamplePos)]));
+            samples.push(sample < 0 ? sample * 0x8000 : sample * 0x7fff);
+            this.legacyResamplePos += ratio;
           }
+          this.legacyResamplePos -= input.length;
+          if (samples.length === 0) return;
+          const pcm = Int16Array.from(samples);
           this.handlePcmFrame(pcm.buffer);
         };
         source.connect(processor);
@@ -200,6 +230,11 @@ export class MicStreamer {
       }
       return true;
     } catch (err) {
+      stream?.getTracks().forEach((track) => track.stop());
+      if (attempt !== this.startSeq) {
+        if (context) void context.close().catch(() => {});
+        return false;
+      }
       if (!this.context && context) {
         void context.close().catch(() => {});
       }
@@ -340,6 +375,7 @@ export class MicStreamer {
   }
 
   stop(): void {
+    this.startSeq += 1;
     this.active = false;
     this.speaking = false;
     this.ducked = false;
@@ -347,6 +383,7 @@ export class MicStreamer {
     this.quietCount = 0;
     this.micHistory = [];
     this.spkHistory = [];
+    this.legacyResamplePos = 0;
     if (this.worklet) this.worklet.port.onmessage = null;
     this.worklet?.disconnect();
     this.legacyNode?.disconnect();

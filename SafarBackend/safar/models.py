@@ -3,7 +3,7 @@
 import calendar
 import json
 import re
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlparse
@@ -23,8 +23,10 @@ Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
 
 
 def _safe_url(url: str) -> bool:
+    if not url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url) or "\\" in url:
+        return False
     if url.startswith("/"):
-        return True
+        return not url.startswith("//")
     parsed = urlparse(url)
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
@@ -57,25 +59,64 @@ class Coordinates(BaseModel):
     lng: float = Field(ge=-180, le=180)
 
 
+MAX_PRICING_TTL_SECONDS = 48 * 3600
+
+
 class DynamicDestinationProfile(BaseModel):
     """Safety validation for client-submitted dynamic destination profiles."""
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="ignore")
 
     id: Slug
     name: str = Field(min_length=1, max_length=120)
+    region: str | None = Field(default=None, max_length=120)
+    country: str | None = Field(default=None, max_length=120)
+    countryCode: str | None = Field(default=None, max_length=8)
     coords: Coordinates
+    coordLabel: str | None = Field(default=None, max_length=120)
+    tagline: str | None = Field(default=None, max_length=300)
     heroImage: str | None = Field(default=None, max_length=2000)
     galleryImages: list[str] = Field(default_factory=list, max_length=12)
+    idealFor: list[str] = Field(default_factory=list, max_length=16)
+    distanceFromDelhiKm: float | None = Field(default=None, ge=0)
+    distanceFromOriginKm: float | None = Field(default=None, ge=0)
+    dailyMeals: float | None = Field(default=None, ge=0)
+    typicalWeekendBudget: float | None = Field(default=None, ge=0)
+    defaultDays: int | None = Field(default=None, ge=1, le=30)
+    bestMonths: list[str] = Field(default_factory=list, max_length=12)
+    weather: dict | None = None
+    localFoodNote: str | None = Field(default=None, max_length=500)
+    dietaryNote: str | None = Field(default=None, max_length=500)
+    accessibilityNote: str | None = Field(default=None, max_length=500)
     transportOptions: list[dict] = Field(default_factory=list, max_length=20)
     stayOptions: list[dict] = Field(default_factory=list, max_length=20)
     experiences: list[dict] = Field(default_factory=list, max_length=40)
+    packingBase: list[dict] = Field(default_factory=list, max_length=40)
+    keywords: list[str] = Field(default_factory=list, max_length=40)
+    visualCue: str | None = Field(default=None, max_length=300)
+    timezone: str | None = Field(default=None, max_length=80)
+    isDynamic: bool | None = None
+    sources: dict | None = None
     pricingSummary: dict | None = None
     pricingExpiresAt: str | None = Field(default=None, max_length=80)
-    distanceFromOriginKm: float | None = Field(default=None, ge=0)
-    countryCode: str | None = Field(default=None, max_length=8)
     photoAttribution: str | None = Field(default=None, max_length=300)
-    bestMonths: list[str] = Field(default_factory=list, max_length=12)
+    routeGuidance: dict | None = None
+    travelNotes: list[str] = Field(default_factory=list, max_length=20)
+    planningNotes: list[str] = Field(default_factory=list, max_length=20)
+    preferredTransportMode: Mode | None = None
+    preferredStayStyle: Stay | None = None
+
+    @field_validator("pricingExpiresAt")
+    @classmethod
+    def check_pricing_expiry(cls, value: str | None):
+        if value is None or not value.strip():
+            return value
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        if dt.timestamp() > datetime.now(UTC).timestamp() + MAX_PRICING_TTL_SECONDS:
+            raise ValueError("pricingExpiresAt exceeds maximum allowed TTL")
+        return value
 
     @field_validator("heroImage")
     @classmethod

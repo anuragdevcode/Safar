@@ -64,12 +64,25 @@ function readStorage<T>(key: string, fallback: T): T {
   }
 }
 
-function writeStorage<T>(key: string, value: T): void {
-  if (typeof window === 'undefined') return;
+const MAX_SAVED_CONVERSATION_TURNS = 100;
+
+function writeStorage<T>(key: string, value: T): boolean {
+  if (typeof window === 'undefined') return true;
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch (err) {
+    console.error(`[Safar] Failed to persist ${key} to localStorage:`, err);
+    return false;
+  }
+}
+
+function removeStorage(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
   } catch {
-    // ignore storage quota errors
+    // ignore storage access errors
   }
 }
 
@@ -186,6 +199,7 @@ export interface SafarStoreState {
   commitTrip: (patch: Partial<TripState>, label: string, skipHistory?: boolean) => void;
   loadTrip: (trip: TripState) => void;
   resetTrip: () => void;
+  resetUserState: () => void;
   undoTrip: () => boolean;
   saveCurrentTrip: () => void;
   deleteSavedTrip: (id: string) => void;
@@ -429,7 +443,7 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
   updateProfile: (patch) =>
     set((s) => {
       const next = { ...s.preferences.profile, ...patch };
-      writeStorage('safar.profile.v1', next);
+      const persisted = writeStorage('safar.profile.v1', next);
       return {
         ...(s.trip.phase === 'arrival' ? { trip: { ...s.trip, origin: next.homeCity.trim() || 'Delhi',
           dietary: next.dietary, accessibility: next.accessibility } } : {}),
@@ -439,6 +453,7 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
           dietary: patch.dietary ?? s.preferences.dietary,
           accessibility: patch.accessibility ?? s.preferences.accessibility,
         },
+        ...(persisted ? {} : { ui: { ...s.ui, errorBanner: 'Device storage is full; profile changes are kept for this session only.' } }),
       };
     }),
 
@@ -526,6 +541,9 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
       },
       map: {
         ...s.map,
+        activeTargetId: null,
+        highlightedTargetId: null,
+        pointerTarget: null,
         routePoints: [],
         center: dest?.coords ?? { lat: 26.8, lng: 77.2 },
         showRoute: Boolean(dest),
@@ -541,11 +559,16 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
       agent: {
         ...s.agent,
         status: 'idle',
+        statusMessage: '',
+        activeTurnId: null,
+        liveTranscript: '',
+        error: null,
         isResearching: false,
         stateRevision: s.agent.stateRevision + 1,
       },
       ui: {
         ...s.ui,
+        inputValue: '',
         history: [],
         pendingConfirmation: null,
         errorBanner: null,
@@ -609,6 +632,86 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
       },
     })),
 
+  resetUserState: () => {
+    removeStorage('safar.profile.v1');
+    removeStorage('safar.trips.v1');
+    set(() => ({
+      agent: {
+        status: 'idle',
+        statusMessage: '',
+        sessionId: makeSessionId(),
+        activeTurnId: null,
+        cancelledTurnIds: [],
+        lastEventId: null,
+        processedEventIds: [],
+        stateRevision: 1,
+        provider: 'mock',
+        connectionStatus: 'disconnected',
+        isResearching: false,
+        liveTranscript: '',
+        amplitude: 0,
+        error: null,
+      },
+      conversation: {
+        turns: [],
+        quickPrompts: [],
+      },
+      preferences: {
+        profile: { ...DEFAULT_PROFILE },
+        interests: [],
+        comfortLevel: 'Balanced',
+        dietary: DEFAULT_PROFILE.dietary,
+        accessibility: DEFAULT_PROFILE.accessibility,
+      },
+      trip: blankWithProfile(DEFAULT_PROFILE),
+      research: {
+        status: 'idle',
+        steps: [],
+        weather: null,
+        transportStatus: 'idle',
+        transportOptions: [],
+        transportError: null,
+        hotelsStatus: 'idle',
+        stayOptions: [],
+        hotelsError: null,
+        experiencesStatus: 'idle',
+        experiences: [],
+        experiencesError: null,
+        destinationsById: { ...DESTINATIONS },
+        error: null,
+        lastUpdatedAt: null,
+      },
+      map: {
+        center: { lat: 26.8, lng: 77.2 },
+        zoom: 5,
+        mode: 'regional',
+        activeTargetId: null,
+        highlightedTargetId: null,
+        pointerTarget: null,
+        showRoute: false,
+        routePoints: [],
+        mobilePane: 'canvas',
+      },
+      ui: {
+        openDrawer: null,
+        pendingConfirmation: null,
+        inputValue: '',
+        errorBanner: null,
+        showDevPanel: false,
+        history: [],
+        savedTrips: [createSavedUdaipurTrip()],
+        eventLog: [],
+      },
+      booking: {
+        status: 'idle',
+        preview: null,
+        confirmedAt: null,
+        bookingRef: null,
+        error: null,
+      },
+    }));
+  },
+
   undoTrip: () => {
     const { history } = get().ui;
     if (history.length === 0) return false;
@@ -633,7 +736,7 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
       const isDynamic = Boolean(dest && !DESTINATIONS[dest.id]);
       const next: TripState = {
         ...s.trip,
-        conversation: s.conversation.turns,
+        conversation: s.conversation.turns.slice(-MAX_SAVED_CONVERSATION_TURNS),
         researchSteps: s.research.steps,
         pendingInspiration: null,
         destinationProfile: isDynamic ? dest : null,
@@ -644,15 +747,27 @@ export const useSafarStore = create<SafarStoreState>((set, get) => ({
         idx >= 0
           ? s.ui.savedTrips.map((item, i) => (i === idx ? next : item))
           : [next, ...s.ui.savedTrips];
-      writeStorage('safar.trips.v1', savedTrips);
-      return { ui: { ...s.ui, savedTrips } };
+      const persisted = writeStorage('safar.trips.v1', savedTrips);
+      return {
+        ui: {
+          ...s.ui,
+          savedTrips,
+          ...(persisted ? {} : { errorBanner: 'Device storage is full; this trip is kept for this session only.' }),
+        },
+      };
     }),
 
   deleteSavedTrip: (id) =>
     set((s) => {
       const savedTrips = s.ui.savedTrips.filter((t) => t.id !== id);
-      writeStorage('safar.trips.v1', savedTrips);
-      return { ui: { ...s.ui, savedTrips } };
+      const persisted = writeStorage('safar.trips.v1', savedTrips);
+      return {
+        ui: {
+          ...s.ui,
+          savedTrips,
+          ...(persisted ? {} : { errorBanner: 'Device storage could not be updated.' }),
+        },
+      };
     }),
 
   patchResearch: (patch) =>

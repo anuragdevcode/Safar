@@ -211,20 +211,26 @@ export function TransitTicket({
           {options.map((opt) => {
             const active = opt.mode === transport.mode;
             const optStatus = resolveProvenanceStatus(opt);
+            const unavailable = optStatus === 'unavailable';
             const pricedOptions = options.filter((o) => o.available !== false && o.costPerPersonRoundTrip > 0);
             const lowestCost = pricedOptions.length > 0
               ? Math.min(...pricedOptions.map((o) => o.costPerPersonRoundTrip))
               : Infinity;
-            const isCheapest = opt.available !== false && opt.costPerPersonRoundTrip === lowestCost;
+            const isCheapest = !unavailable && opt.costPerPersonRoundTrip === lowestCost;
             return (
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => onSelectMode(opt.mode)}
-                className={`flex items-center gap-2 rounded-[var(--radius-md)] border px-2.5 py-2 text-left transition-colors ${
+                disabled={unavailable}
+                aria-disabled={unavailable}
+                title={unavailable ? (opt.unavailableReason || 'Unavailable for this route') : undefined}
+                onClick={() => {
+                  if (!unavailable) onSelectMode(opt.mode);
+                }}
+                className={`flex items-center gap-2 rounded-[var(--radius-md)] border px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
                   active || activeTargetId === opt.id
                     ? 'border-[var(--color-ink)] bg-[var(--color-paper-raised)] shadow-[var(--shadow-subtle)]'
-                    : 'border-[var(--color-border)] bg-[var(--color-surface)]/55 hover:border-[var(--color-border-strong)]'
+                    : 'border-[var(--color-border)] bg-[var(--color-surface)]/55 hover:border-[var(--color-border-strong)] disabled:hover:border-[var(--color-border)]'
                 }`}
               >
                 <TransitEmblem mode={opt.mode} size={28} />

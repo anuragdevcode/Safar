@@ -1,10 +1,9 @@
 """Real-time pricing & honest fallback adapters for flights, hotels, trains, buses, and cabs."""
 
-import calendar
 import math
 import os
 import re
-from datetime import date, timedelta
+from datetime import date
 from urllib.parse import quote_plus, urlparse
 
 from .activities import OVERPASS_ENDPOINTS
@@ -17,6 +16,7 @@ from .base import (
     now_iso,
     safe_booking_url,
 )
+from .base import resolve_travel_dates as _base_resolve_travel_dates
 from .geo import (
     DEFAULT_IMAGE,
     convert_to_inr,
@@ -95,14 +95,20 @@ def _format_inr(amount: int | float) -> str:
     return f"{sign}₹{','.join(reversed(groups))},{tail}"
 
 
-def _parse_month_number(month: str | None) -> int | None:
-    if not month or not isinstance(month, str):
+def _is_delhi_origin(origin: str | None) -> bool:
+    return (origin or "").strip().lower() in ("delhi", "new delhi")
+
+
+def _positive_finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
         return None
-    norm = month.strip().lower()
-    for idx in range(1, 13):
-        if norm in (calendar.month_name[idx].lower(), calendar.month_abbr[idx].lower()):
-            return idx
-    return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
 
 
 def resolve_travel_dates(
@@ -112,37 +118,8 @@ def resolve_travel_dates(
     *,
     today: date | None = None,
 ) -> tuple[str, str]:
-    """Resolve outbound/return ISO dates inside the requested month (never defaulting to Jan for Feb)."""
-    ref_today = today or date.today()
-    base: date | None = None
-    if start_date:
-        try:
-            parsed = date.fromisoformat(start_date)
-            if parsed >= ref_today:
-                base = parsed
-        except ValueError:
-            pass
-    if base is None:
-        target_month = _parse_month_number(month)
-        if target_month is not None:
-            if target_month > ref_today.month:
-                year = ref_today.year
-                day = min(15, calendar.monthrange(year, target_month)[1])
-            elif target_month < ref_today.month:
-                year = ref_today.year + 1
-                day = min(15, calendar.monthrange(year, target_month)[1])
-            else:
-                last_day = calendar.monthrange(ref_today.year, target_month)[1]
-                candidate_day = max(15, ref_today.day + 7)
-                if candidate_day <= last_day:
-                    year, day = ref_today.year, candidate_day
-                else:
-                    year = ref_today.year + 1
-                    day = min(15, calendar.monthrange(year, target_month)[1])
-            base = date(year, target_month, day)
-        else:
-            base = ref_today + timedelta(days=21)
-    return base.isoformat(), (base + timedelta(days=max(1, days))).isoformat()
+    """Resolve outbound/return ISO dates inside the requested month (delegates to base)."""
+    return _base_resolve_travel_dates(start_date, days, month=month, today=today)
 
 
 def _dates(start_date: str | None, days: int, month: str | None = None) -> tuple[str, str]:
@@ -456,19 +433,22 @@ class DuffelFlightsProvider(ServiceProvider):
         retrieved_at = now_iso()
         fallback_url = _google_flights_url(orig_hub[0], dest_hub[0], out_date, ret_date)
         parsed_offers: list[dict] = []
-        for idx, offer in enumerate(
-            sorted(raw_offers, key=lambda o: float(o.get("total_amount") or 1e12))[:12]
-        ):
-            raw_total = offer.get("total_amount")
-            cur = str(offer.get("total_currency") or "USD").upper()
-            try:
-                raw_float = float(raw_total)
-            except (TypeError, ValueError):
+        valid_offers: list[tuple[float, str, dict]] = []
+        for offer in raw_offers:
+            raw_float = _positive_finite_float(offer.get("total_amount"))
+            if raw_float is None:
                 continue
+            cur = str(offer.get("total_currency") or "USD").upper()
             converted = await convert_to_inr(raw_float, cur)
             if converted is None:
                 continue  # Refuse to fabricate FX conversion for unknown currencies.
             total_inr, fx_rate, _ = converted
+            valid_offers.append((total_inr, cur, {"offer": offer, "raw_float": raw_float, "fx_rate": fx_rate}))
+        valid_offers.sort(key=lambda row: row[0])
+        for idx, (total_inr, cur, meta) in enumerate(valid_offers[:12]):
+            offer = meta["offer"]
+            raw_float = meta["raw_float"]
+            fx_rate = meta["fx_rate"]
             per_person = max(500, round(total_inr / pax))
             slice0 = (offer.get("slices") or [{}])[0]
             segs = slice0.get("segments") or [{}]
@@ -756,7 +736,7 @@ class EstimatedFlightsProvider(ServiceProvider):
             disclaimer="Distance-based estimate. Configure SERPAPI_API_KEY or DUFFEL_API_KEY for live fares.",
         )
         dest_hub_label = dest_hub[1] if dest_hub else f"{dest_name} Airport"
-        air_note = str((air_access or {}).get("note") or "").strip()
+        air_note = str((air_access or {}).get("note") or "").strip() if _is_delhi_origin(origin) else ""
         if air_access and air_access.get("hubSuffix"):
             dest_hub_label = f"{dest_hub_label} {air_access['hubSuffix']}"[:120]
         pros = "Fastest option. Configure SERPAPI_API_KEY or DUFFEL_API_KEY for live fares."
@@ -865,10 +845,10 @@ class RapidApiIrctcProvider(ServiceProvider):
         retrieved_at = now_iso()
         options = []
         for idx, row in enumerate(trains[:3]):
-            fare = row.get("fare") or row.get("price") or row.get("oneWayCost")
-            if not isinstance(fare, (int, float)) or fare <= 0:
+            fare = _positive_finite_float(row.get("fare") or row.get("price") or row.get("oneWayCost"))
+            if fare is None:
                 continue
-            one_way = int(round(float(fare)))
+            one_way = int(round(fare))
             label = str(row.get("train_name") or row.get("name") or "Express Train")
             number = str(row.get("train_number") or row.get("number") or "").strip()
             prov = make_provenance(
@@ -986,7 +966,10 @@ class EstimatedTrainsProvider(ServiceProvider):
             transfer_hours = float(rail_access.get("transferHours") or 0.0)
             transfer_cost = int(rail_access.get("transferCostPerPerson") or 0)
             transfer_road_km = int(rail_access.get("transferRoadKm") or 0)
-            rail_km = float(rail_access.get("railheadDistanceKm") or rail_km)
+            if _is_delhi_origin(origin) and rail_access.get("railheadDistanceKm"):
+                rail_km = float(rail_access["railheadDistanceKm"])
+            else:
+                rail_km = max(50.0, rail_km - float(transfer_road_km))
             dest_stn = railhead_code or None
         total_min = int(round(rail_km / (64.0 if is_india else 95.0) * 60))
         if no_station:
@@ -1127,10 +1110,10 @@ class BusPartnerApiProvider(ServiceProvider):
         retrieved_at = now_iso()
         options = []
         for idx, row in enumerate(buses[:3]):
-            fare = row.get("fare") or row.get("price") or row.get("oneWayCost")
-            if not isinstance(fare, (int, float)) or fare <= 0:
+            fare = _positive_finite_float(row.get("fare") or row.get("price") or row.get("oneWayCost"))
+            if fare is None:
                 continue
-            one_way = int(round(float(fare)))
+            one_way = int(round(fare))
             label = str(row.get("label") or row.get("operator") or "AC Volvo Coach")[:120]
             prov = make_provenance(
                 status="live",
@@ -1215,7 +1198,7 @@ class EstimatedBusesProvider(ServiceProvider):
             dest_country_code=dest_country_code,
         ):
             return None
-        guide = get_guide(dest_id, dest_name)
+        guide = get_guide(dest_id, dest_name) if _is_delhi_origin(origin) else None
         guide_road_km = (guide or {}).get("roadKm")
         actual_road_km = (
             float(road_km)
@@ -1355,7 +1338,7 @@ class EstimatedCabsProvider(ServiceProvider):
             dest_country_code=dest_country_code,
         ):
             return None
-        guide = get_guide(dest_id, dest_name)
+        guide = get_guide(dest_id, dest_name) if _is_delhi_origin(origin) else None
         guide_road_km = (guide or {}).get("roadKm")
         actual_road_km = (
             float(road_km)
@@ -1661,11 +1644,11 @@ class LiteApiHotelsProvider(ServiceProvider):
             if not room_types:
                 continue
             offer = room_types[0].get("offerRetailRate") or {}
-            amount = offer.get("amount")
+            raw_amount = _positive_finite_float(offer.get("amount"))
             currency = str(offer.get("currency") or "USD").upper()
-            if not isinstance(amount, (int, float)) or isinstance(amount, bool) or amount <= 0:
+            if raw_amount is None:
                 continue
-            converted = await convert_to_inr(float(amount), currency)
+            converted = await convert_to_inr(raw_amount, currency)
             if converted is None:
                 continue  # Never fabricate FX rate for unknown currencies.
             total_inr, fx_rate, _ = converted
@@ -1688,7 +1671,7 @@ class LiteApiHotelsProvider(ServiceProvider):
                 is_sandbox=is_sandbox,
                 retrieved_at=retrieved_at,
                 currency_original=currency,
-                price_original=float(amount) / (nights * pax),
+                price_original=raw_amount / (nights * pax),
                 fx_rate=fx_rate,
                 disclaimer=(
                     "Synthetic LiteAPI sandbox rate — not a real bookable hotel price."

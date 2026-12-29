@@ -17,6 +17,19 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _redact_value(value: Any) -> Any:
+    """Recursively redact secrets from strings, lists, tuples, and dict values."""
+    if isinstance(value, str):
+        return redact_secrets(value)[0]
+    if isinstance(value, dict):
+        return {k: _redact_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [_redact_value(v) for v in value]
+    return value
+
+
 class ToolTraceEntry(BaseModel):
     """Per-tool telemetry captured during a single turn."""
 
@@ -121,14 +134,14 @@ class TurnTrace(BaseModel):
                 }
                 for t in self.toolCalls
             ],
-            "loopDetections": self.loopDetections,
+            "loopDetections": _redact_value(self.loopDetections),
             "injectionFlags": self.injectionFlags,
             "verificationPassed": self.verificationPassed,
             "remediations": self.remediations,
             "outcome": self.outcome,
             "durationMs": self.durationMs,
             "createdAt": self.createdAt,
-            **({"metadata": self.metadata} if self.metadata else {}),
+            **({"metadata": _redact_value(self.metadata)} if self.metadata else {}),
         }
 
 

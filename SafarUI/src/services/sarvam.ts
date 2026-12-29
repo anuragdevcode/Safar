@@ -23,8 +23,13 @@ export function isVoiceRecognitionSupported() {
   );
 }
 
+const activeRemoteStops = new Set<() => void>();
+
 export function stopAllSpeech() {
   getSynth()?.cancel();
+  for (const stop of Array.from(activeRemoteStops)) {
+    stop();
+  }
 }
 
 function speechChunks(text: string): string[] {
@@ -81,6 +86,7 @@ export function speakReply(text: string, language: Language, onStart: () => void
   const finish = (failed = false) => {
     if (ended || signal.aborted) return;
     ended = true;
+    activeRemoteStops.delete(cancel);
     controller.abort();
     cleanup();
     onEnd(failed);
@@ -172,17 +178,24 @@ export function speakReply(text: string, language: Language, onStart: () => void
       await audio.play();
     }
   };
-  void play().catch(() => finish(true));
-  return () => {
+  const cancel = () => {
     if (ended || signal.aborted) return;
     ended = true;
+    activeRemoteStops.delete(cancel);
     controller.abort();
     clearTimers();
-    source?.stop();
+    try {
+      source?.stop();
+    } catch {
+      // Source may already have ended.
+    }
     audio?.pause();
     if (!remote) getSynth()?.cancel();
     cleanup();
   };
+  activeRemoteStops.add(cancel);
+  void play().catch(() => finish(true));
+  return cancel;
 }
 
 export interface JournalTranslateStopInput {

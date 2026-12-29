@@ -211,11 +211,14 @@ class AgentHarness:
                     )
                     calls: list[ToolCallRequest] = list(llm_resp.tool_calls)
                     if not calls:
-                        final_reply = (
-                            (llm_resp.structured or {}).get("reply")
-                            if isinstance(llm_resp.structured, dict)
-                            else None
-                        ) or llm_resp.text
+                        if isinstance(llm_resp.structured, dict):
+                            final_reply = (
+                                llm_resp.structured.get("reply")
+                                or llm_resp.structured.get("answer")
+                                or llm_resp.text
+                            )
+                        else:
+                            final_reply = llm_resp.text
                         break
 
                     await self.state.commit_progress(

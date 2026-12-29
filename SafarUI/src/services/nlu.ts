@@ -502,7 +502,12 @@ export function matchInspiration(input: {
   const combined = `${input.label} ${input.rawInput ?? ''}`.toLowerCase();
 
   for (const dest of DESTINATION_LIST) {
-    if (dest.keywords.some((kw) => combined.includes(kw)) || combined.includes(dest.id)) {
+    const terms = [...dest.keywords, dest.id];
+    const matched = terms.some((kw) => {
+      const escaped = kw.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`).test(combined);
+    });
+    if (matched) {
       return {
         destinationId: dest.id,
         confidenceNote: `Possible match from the filename or link text (${dest.visualCue.toLowerCase()}).`,

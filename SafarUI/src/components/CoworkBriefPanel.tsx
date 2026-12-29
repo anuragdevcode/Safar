@@ -99,10 +99,12 @@ export function CoworkBriefPanel({
     }
   };
 
-  const numericPassed =
+  const numericPassed: boolean | null =
     typeof result?.numeric_check === 'boolean'
       ? result.numeric_check
-      : result?.numeric_check?.passed ?? true;
+      : typeof result?.numeric_check?.passed === 'boolean'
+        ? result.numeric_check.passed
+        : null;
 
   const splitBill = result
     ? normalizeSplitBill(result.split_bill, travellersCount)
@@ -131,13 +133,19 @@ export function CoworkBriefPanel({
           <div className="flex flex-wrap items-center gap-1.5">
             <span
               className={`inline-flex items-center gap-1 rounded-[var(--radius-full)] border px-2.5 py-0.5 font-meta text-[0.68rem] font-medium ${
-                numericPassed
+                numericPassed === true
                   ? 'border-[var(--color-forest)]/35 bg-[var(--color-forest-soft)] text-[var(--color-forest-text)]'
-                  : 'border-[var(--color-danger)]/35 bg-[var(--color-danger-soft)] text-[var(--color-danger-text)]'
+                  : numericPassed === false
+                    ? 'border-[var(--color-danger)]/35 bg-[var(--color-danger-soft)] text-[var(--color-danger-text)]'
+                    : 'border-[var(--color-border-strong)] bg-[var(--color-surface)] text-[var(--color-ink-secondary)]'
               }`}
             >
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-              {numericPassed ? 'Verified against math' : 'Numeric check flagged'}
+              {numericPassed === true
+                ? 'Verified against math'
+                : numericPassed === false
+                  ? 'Numeric check flagged'
+                  : 'Math check unverified'}
             </span>
             {result.used_fallback && (
               <span className="rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-2.5 py-0.5 font-meta text-[0.68rem] font-medium text-[var(--color-warning)]">

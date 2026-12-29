@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import App from '../App';
 import { getStrings } from '../constants/i18n';
 import { fetchAuthStatus, logoutSession, type AuthStatus, type AuthUser } from '../services/auth';
-import { fetchSarvamHealth, type SarvamHealthPayload } from '../services/sarvamProducts';
-import { disposeRealtimeTransport } from '../services/intentRouter';
+import { clearSarvamTrace, fetchSarvamHealth, type SarvamHealthPayload } from '../services/sarvamProducts';
+import { resetEventDispatcherState } from '../services/eventDispatcher';
+import { resetRealtimeTransport } from '../services/intentRouter';
 import { useSafarStore } from '../store/useSafarStore';
 import { LoginPage } from './LoginPage';
 import { SafarLogo } from './SafarLogo';
@@ -25,6 +26,8 @@ export function AuthGate() {
   const preferredLanguage = useSafarStore((s) => s.preferences.profile.preferredLanguage);
   const updateProfile = useSafarStore((s) => s.updateProfile);
   const t = getStrings(preferredLanguage);
+  const errorReachServerRef = useRef(t.errorReachServer);
+  errorReachServerRef.current = t.errorReachServer;
 
   const checkSession = useCallback(async () => {
     setError(null);
@@ -40,10 +43,10 @@ export function AuthGate() {
       setError(
         err instanceof Error && err.message.includes('wake up')
           ? err.message
-          : t.errorReachServer,
+          : errorReachServerRef.current,
       );
     }
-  }, [t.errorReachServer]);
+  }, []);
 
   useEffect(() => {
     void checkSession();
@@ -58,19 +61,26 @@ export function AuthGate() {
     return () => window.clearTimeout(timer);
   }, [status, error]);
 
+  const clearClientSession = useCallback(() => {
+    resetRealtimeTransport();
+    resetEventDispatcherState();
+    clearSarvamTrace();
+    useSafarStore.getState().resetUserState();
+  }, []);
+
   const handleLogout = useCallback(async () => {
-    disposeRealtimeTransport();
+    clearClientSession();
     await logoutSession();
     setStatus((prev) =>
       prev
         ? { ...prev, authenticated: !prev.authRequired, user: null }
         : prev,
     );
-  }, []);
+  }, [clearClientSession]);
 
   useEffect(() => {
     const onUnauthorized = () => {
-      disposeRealtimeTransport();
+      clearClientSession();
       setStatus((prev) =>
         prev && prev.authRequired
           ? { ...prev, authenticated: false, user: null }
@@ -86,7 +96,7 @@ export function AuthGate() {
       window.removeEventListener('safar:unauthorized', onUnauthorized);
       window.removeEventListener('safar:logout', onLogout);
     };
-  }, [handleLogout]);
+  }, [clearClientSession, handleLogout]);
 
   const handleLoginSuccess = useCallback((user: AuthUser) => {
     setStatus((prev) =>

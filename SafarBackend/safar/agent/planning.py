@@ -215,12 +215,15 @@ def choices(
 def nights(t, transport):
     dep = _safe_hhmm(transport.get("departure"), "09:00")
     arr = _safe_hhmm(transport.get("arrival"), "09:00")
+    dur_parts = re.findall(r"(\d+(?:\.\d+)?)\s*([hm])", str(transport.get("duration") or "").lower())
+    dur_min = round(sum(float(n) * (60 if u == "h" else 1) for n, u in dur_parts))
+    early_long_overnight = dep >= "18:00" and dur_min >= 8 * 60
     is_overnight = (
         transport.get("available", True) is not False
         and transport.get("mode") == "bus"
         and t.days >= 3
-        and dep >= "20:00"
         and arr < dep
+        and (dep >= "20:00" or early_long_overnight)
     )
     return max(0, t.days - 1 - int(is_overnight))
 

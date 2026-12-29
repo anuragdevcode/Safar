@@ -42,6 +42,8 @@ export function DictateButton({
   const recorderRef = useRef<ActiveClipRecorder | null>(null);
   const timerRef = useRef<number | null>(null);
   const autoStopRef = useRef<number | null>(null);
+  const attemptRef = useRef(0);
+  const startingRef = useRef(false);
 
   const clearTimers = () => {
     if (timerRef.current) window.clearInterval(timerRef.current);
@@ -51,7 +53,23 @@ export function DictateButton({
   };
 
   useEffect(() => {
+    const onClaim = (event: Event) => {
+      const source = (event as CustomEvent<{ source?: string }>).detail?.source;
+      if (source && source !== 'dictate') {
+        attemptRef.current += 1;
+        startingRef.current = false;
+        clearTimers();
+        recorderRef.current?.cancel();
+        recorderRef.current = null;
+        setPhase('idle');
+        setElapsed(0);
+      }
+    };
+    window.addEventListener('safar:voice-claim', onClaim);
     return () => {
+      window.removeEventListener('safar:voice-claim', onClaim);
+      attemptRef.current += 1;
+      startingRef.current = false;
       clearTimers();
       recorderRef.current?.cancel();
       recorderRef.current = null;
@@ -61,6 +79,8 @@ export function DictateButton({
   const stopAndUpload = async () => {
     const rec = recorderRef.current;
     if (!rec) return;
+    const uploadAttempt = ++attemptRef.current;
+    startingRef.current = false;
     recorderRef.current = null;
     clearTimers();
     setPhase('uploading');
@@ -68,11 +88,13 @@ export function DictateButton({
 
     try {
       const clip = await rec.stop();
+      if (uploadAttempt !== attemptRef.current) return;
       const res = await submitDictation(clip.blob, language, {
         sessionId,
         outputRules,
         filename: clip.filename,
       });
+      if (uploadAttempt !== attemptRef.current) return;
       if (!res.ok) {
         setError(res.error);
         setPhase('idle');
@@ -81,21 +103,30 @@ export function DictateButton({
       setPreview(res.data);
       setPhase('idle');
     } catch (err) {
+      if (uploadAttempt !== attemptRef.current) return;
       setError(err instanceof Error ? err.message : 'Dictation failed.');
       setPhase('idle');
     }
   };
 
   const startRecording = async () => {
+    if (startingRef.current || recorderRef.current || phase !== 'idle') return;
     if (!isMediaRecorderSupported()) {
       setError('Microphone recording is unavailable in this browser.');
       return;
     }
+    window.dispatchEvent(new CustomEvent('safar:voice-claim', { detail: { source: 'dictate' } }));
+    const attempt = ++attemptRef.current;
+    startingRef.current = true;
     setPreview(null);
     setError(null);
     setElapsed(0);
     try {
       const rec = await startClipRecorder();
+      if (attempt !== attemptRef.current) {
+        rec.cancel();
+        return;
+      }
       recorderRef.current = rec;
       setPhase('recording');
       timerRef.current = window.setInterval(() => {
@@ -105,16 +136,23 @@ export function DictateButton({
         void stopAndUpload();
       }, MAX_DICTATE_SECONDS * 1000);
     } catch (err) {
+      if (attempt !== attemptRef.current) return;
       setError(
         err instanceof Error && err.message.toLowerCase().includes('denied')
           ? 'Microphone permission denied.'
           : 'Could not start microphone for dictation.',
       );
       setPhase('idle');
+    } finally {
+      if (attempt === attemptRef.current) {
+        startingRef.current = false;
+      }
     }
   };
 
   const cancelRecording = () => {
+    attemptRef.current += 1;
+    startingRef.current = false;
     clearTimers();
     recorderRef.current?.cancel();
     recorderRef.current = null;

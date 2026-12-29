@@ -86,18 +86,47 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # Secret / credential redaction rules (matches CI secret-hygiene expectations without literals).
-_SECRET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("sarvam_sk_key", re.compile(r"\bsk_[A-Za-z0-9]{16,}\b")),
-    ("provider_sk_key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
-    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._+/=-]{16,}\b", re.IGNORECASE)),
-    ("duffel_key", re.compile(r"\bduffel_(?:live|test)_[A-Za-z0-9_-]{16,}\b")),
-    ("liteapi_sandbox_key", re.compile(r"\bsand_[A-Za-z0-9_-]{16,}\b")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{24,}\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{24,}\b")),
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("env_assignment", re.compile(r"\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*=\s*\S{8,}")),
-    ("dotenv_path", re.compile(r"(?:^|[\s'\"(/])\.env(?:\.[A-Za-z0-9_-]+)?\b")),
+_SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("sarvam_sk_key", re.compile(r"\bsk_[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    ("provider_sk_key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b"), "[REDACTED]"),
+    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._+/=-]{16,}\b", re.IGNORECASE), "[REDACTED]"),
+    ("duffel_key", re.compile(r"\bduffel_(?:live|test)_[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    ("liteapi_sandbox_key", re.compile(r"\bsand_[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{24,}\b"), "[REDACTED]"),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{24,}\b"), "[REDACTED]"),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (
+        "secret_header",
+        re.compile(
+            r"(?i)\b(x-api-key|x-rapidapi-key|api-subscription-key|proxy-authorization|authorization)"
+            r"\s*:\s*(?:Bearer\s+|Basic\s+)?([^\s'\",;}{\\]{8,})"
+        ),
+        r"\1: [REDACTED]",
+    ),
+    (
+        "secret_param",
+        re.compile(
+            r"(?i)\b(api[-_]?key|apikey|access[-_]?token|auth[-_]?token|client[-_]?secret|token|secret|password)"
+            r"\s*=\s*([^&\s'\"#;,()\\]{8,})"
+        ),
+        r"\1=[REDACTED]",
+    ),
+    (
+        "env_assignment",
+        re.compile(r"\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*=\s*\S{8,}"),
+        "[REDACTED]",
+    ),
+    (
+        "dotenv_path",
+        re.compile(r"(?:^|[\s'\"(/])\.env(?:\.[A-Za-z0-9_-]+)?\b"),
+        "[redacted-config]",
+    ),
 )
+
+_SECRET_INTRODUCER_RE = re.compile(
+    r"(?i)^(?:bearer|basic|x-api-key:|x-rapidapi-key:|api-subscription-key:|proxy-authorization:|authorization:)$"
+)
+_STREAM_MAX_BUFFER = 512
 
 _CLOSING_TAG_RE = re.compile(r"<\s*/\s*(untrusted_data|supplementary_memory)\s*>", re.IGNORECASE)
 
@@ -108,12 +137,59 @@ def redact_secrets(text: str) -> tuple[str, list[str]]:
         return "", []
     hits: list[str] = []
     cleaned = text
-    for rule_name, pattern in _SECRET_RULES:
+    for rule_name, pattern, replacement in _SECRET_RULES:
         if pattern.search(cleaned):
             hits.append(rule_name)
-            placeholder = "[redacted-config]" if rule_name == "dotenv_path" else "[REDACTED]"
-            cleaned = pattern.sub(placeholder, cleaned)
+            cleaned = pattern.sub(replacement, cleaned)
     return cleaned, hits
+
+
+class StreamingSecretRedactor:
+    """Rolling-tail redactor preventing secrets split across streaming chunks from leaking."""
+
+    def __init__(self, *, max_buffer: int = _STREAM_MAX_BUFFER) -> None:
+        self._buffer = ""
+        self._max_buffer = max(64, max_buffer)
+
+    def _safe_cut_index(self, buf: str) -> int:
+        # Hold back the trailing non-whitespace token (and an adjacent secret introducer token
+        # such as "Bearer " or "X-API-Key: ") until whitespace completes it.
+        tokens = [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"\S+", buf)]
+        if not tokens:
+            return 0
+        ends_with_ws = buf[-1].isspace()
+        last_start, _, last_tok = tokens[-1]
+        if not ends_with_ws:
+            cut = last_start
+            if len(tokens) >= 2 and _SECRET_INTRODUCER_RE.match(tokens[-2][2]):
+                cut = tokens[-2][0]
+            return cut
+        if _SECRET_INTRODUCER_RE.match(last_tok):
+            return last_start
+        return len(buf)
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buffer += chunk
+        cut = self._safe_cut_index(self._buffer)
+        if cut <= 0:
+            if len(self._buffer) > self._max_buffer:
+                # Bound memory on very long whitespace-free tokens while redacting any known pattern.
+                redacted, _ = redact_secrets(self._buffer)
+                self._buffer = ""
+                return redacted
+            return ""
+        ready = self._buffer[:cut]
+        self._buffer = self._buffer[cut:]
+        return redact_secrets(ready)[0]
+
+    def flush(self) -> str:
+        if not self._buffer:
+            return ""
+        tail = self._buffer
+        self._buffer = ""
+        return redact_secrets(tail)[0]
 
 
 def sanitize_untrusted_text(text: str, *, max_chars: int = 4000) -> tuple[str, list[str]]:
@@ -285,8 +361,8 @@ def _hhmm_to_min(raw: Any) -> int | None:
 def _duration_to_min(raw: Any) -> int:
     if not isinstance(raw, str):
         return 0
-    parts = re.findall(r"(\d+)\s*([hm])", raw.lower())
-    return sum(int(n) * (60 if u == "h" else 1) for n, u in parts)
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([hm])", raw.lower())
+    return round(sum(float(n) * (60 if u == "h" else 1) for n, u in parts))
 
 
 class PlanVerifier:
@@ -399,7 +475,9 @@ class PlanVerifier:
             if misled:
                 cleaned = _MISLEADING_LIVE_RE.sub("estimated/sandbox", cleaned)
                 remediations.append("corrected_misleading_live_claim")
-            if has_sandbox and "sandbox" not in cleaned.lower() and "test" not in cleaned.lower():
+            if has_sandbox and not re.search(
+                r"\b(?:sandbox|test(?:ing|[- ]mode)?)\b", cleaned, re.IGNORECASE
+            ):
                 cleaned = (
                     cleaned.rstrip()
                     + " Note: quotes include sandbox test data, not live bookable fares."

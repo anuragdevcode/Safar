@@ -8,6 +8,7 @@ let ws: SafarWsClient | null = null;
 let ready: Promise<boolean> | undefined;
 let unsubscribe: (() => void) | undefined;
 let stopped = false;
+let connectionEpoch = 0;
 const current = useSafarStore.getState;
 
 function failure(message: string) {
@@ -16,11 +17,16 @@ function failure(message: string) {
   if (current().booking.status === 'loading') current().patchBooking({ status: 'error', error: message });
 }
 
+function backgroundWarning(message: string) {
+  current().patchUi({ errorBanner: message });
+}
+
 async function connect() {
+  const epoch = ++connectionEpoch;
   const session = await api.createSession(current().serializeWorkspaceState());
-  if (stopped || !session.data) {
-    ready = undefined;
-    if (!stopped) failure('Cannot reach Safar. Check the backend connection and try again.');
+  if (stopped || epoch !== connectionEpoch || !session.data) {
+    if (epoch === connectionEpoch) ready = undefined;
+    if (!stopped && epoch === connectionEpoch) failure('Cannot reach Safar. Check the backend connection and try again.');
     return false;
   }
   const { sessionId, sarvam } = session.data;
@@ -30,18 +36,28 @@ async function connect() {
   ws?.connect();
 
   const initial = current();
+  const initialTripIds = new Set(initial.ui.savedTrips.map(t => t.id));
+  const localDeletedIds = new Set<string>();
   let hydratingWorkspace = false;
   // Workspace hydration is optional background data; never block session/voice readiness on it.
   void api.workspace().then((result) => {
-    if (stopped || !result.data) return;
+    if (stopped || epoch !== connectionEpoch || !result.data) return;
     const { profile, trips } = result.data;
     hydratingWorkspace = true;
     try {
       if (profile && current().preferences.profile === initial.preferences.profile) current().updateProfile(profile);
-      if (current().ui.savedTrips === initial.ui.savedTrips) {
-        const ids = new Set(trips.map(t => t.id));
-        current().patchUi({ savedTrips: [...trips, ...initial.ui.savedTrips.filter(t => !ids.has(t.id))] });
-      }
+      const localTrips = current().ui.savedTrips;
+      const localById = new Map(localTrips.map(t => [t.id, t]));
+      const mergedServer = trips
+        .filter(t => !localDeletedIds.has(t.id))
+        .map(t => {
+          const local = localById.get(t.id);
+          // Preserve edits made locally while hydration was in flight.
+          return local && local !== initial.ui.savedTrips.find(i => i.id === t.id) ? local : t;
+        });
+      const serverIds = new Set(mergedServer.map(t => t.id));
+      const extras = localTrips.filter(t => !serverIds.has(t.id) && (initialTripIds.has(t.id) || !trips.some(s => s.id === t.id)));
+      current().patchUi({ savedTrips: [...mergedServer, ...extras] });
     } finally {
       hydratingWorkspace = false;
     }
@@ -53,18 +69,20 @@ async function connect() {
     if (next.preferences.profile !== prev.preferences.profile) {
       window.clearTimeout(profileTimer);
       profileTimer = window.setTimeout(async () => {
-        if (!(await api.saveProfile(current().preferences.profile)).ok) failure('Profile changes are saved on this device only.');
+        if (!(await api.saveProfile(current().preferences.profile)).ok) backgroundWarning('Profile changes are saved on this device only.');
       }, 350);
     }
     if (next.ui.savedTrips !== prev.ui.savedTrips) {
       for (const trip of next.ui.savedTrips) {
         if (!prev.ui.savedTrips.includes(trip)) {
-          void api.saveTrip(trip).then(res => { if (!res.ok) failure('This trip was saved on this device only.'); });
+          localDeletedIds.delete(trip.id);
+          void api.saveTrip(trip).then(res => { if (!res.ok) backgroundWarning('This trip was saved on this device only.'); });
         }
       }
       for (const trip of prev.ui.savedTrips) {
         if (!next.ui.savedTrips.some(t => t.id === trip.id)) {
-          void api.deleteTrip(trip.id).then(res => { if (!res.ok) failure('Could not remove the server copy.'); });
+          localDeletedIds.add(trip.id);
+          void api.deleteTrip(trip.id).then(res => { if (!res.ok) backgroundWarning('Could not remove the server copy.'); });
         }
       }
     }
@@ -85,10 +103,18 @@ export function initRealtimeTransport() {
 export function disposeRealtimeTransport() {
   stopped = true;
   unsubscribe?.();
+  unsubscribe = undefined;
   ws?.disconnect();
   ws = null;
   // React StrictMode immediately re-mounts the app during development.
   queueMicrotask(() => { if (stopped) ready = undefined; });
+}
+
+/** Hard-reset transport on logout/401 so in-flight workspace/session responses cannot bleed into the next user. */
+export function resetRealtimeTransport() {
+  connectionEpoch += 1;
+  ready = undefined;
+  disposeRealtimeTransport();
 }
 
 export async function emitUserIntent(type: UserIntent['type'], payload: Record<string, unknown> = {}) {
@@ -102,12 +128,14 @@ export async function emitUserIntent(type: UserIntent['type'], payload: Record<s
     return;
   }
 
-  const turnId = store.startTurn();
   const chat = type === 'user.voice' || type === 'user.message';
+  const cleanText = chat ? (typeof payload.text === 'string' ? payload.text.trim().slice(0, 2000) : '') : '';
+  if (chat && !cleanText) return;
+  const turnId = store.startTurn();
   if (chat) {
     store.patchAgent({ status: 'understanding', isResearching: false });
     store.appendTurn({
-      id: 'u_' + turnId, role: 'user', text: String(payload.text).slice(0, 2000),
+      id: 'u_' + turnId, role: 'user', text: cleanText,
       timestamp: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
       source: type === 'user.voice' ? 'voice' : 'text',
     });
@@ -123,11 +151,13 @@ export async function emitUserIntent(type: UserIntent['type'], payload: Record<s
   if (ws?.sendIntent(intent, snapshot)) return;
   const res = await api.sendIntent(intent, snapshot);
   if (!res.ok && current().agent.activeTurnId === turnId) {
-    if (res.status === 404 || res.status === 401) {
+    if (res.status === 404) {
       disposeRealtimeTransport();
       ready = undefined;
-      initRealtimeTransport();
+      void initRealtimeTransport();
     }
-    failure('Safar could not process this request. Try again.');
+    if (res.status !== 401) {
+      failure('Safar could not process this request. Try again.');
+    }
   }
 }

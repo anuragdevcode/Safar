@@ -1,12 +1,13 @@
 """Base abstractions, circuit breaker health tracking, provenance helpers, and paced HTTP cache."""
 
 import asyncio
+import calendar
 import json
 import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 from urllib.parse import urlparse
 from weakref import WeakKeyDictionary
@@ -63,6 +64,74 @@ def is_liteapi_sandbox_key(token: str | None = None) -> bool:
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _parse_month_index(month: str | None) -> int | None:
+    if not month or not isinstance(month, str):
+        return None
+    norm = month.strip().lower()
+    for idx in range(1, 13):
+        if norm in (calendar.month_name[idx].lower(), calendar.month_abbr[idx].lower()):
+            return idx
+    return None
+
+
+def resolve_month_date(
+    month: str | None,
+    start_date: str | None = None,
+    *,
+    today: date | None = None,
+) -> str | None:
+    """Return a future ISO date matching ``month`` when ``start_date`` is missing, stale, or mismatched."""
+    ref_today = today or date.today()
+    target_month = _parse_month_index(month)
+    if start_date:
+        try:
+            parsed = date.fromisoformat(start_date)
+            if parsed >= ref_today and (target_month is None or parsed.month == target_month):
+                return parsed.isoformat()
+        except ValueError:
+            pass
+    if target_month is None:
+        return None
+    if target_month > ref_today.month:
+        year = ref_today.year
+        day = min(15, calendar.monthrange(year, target_month)[1])
+    elif target_month < ref_today.month:
+        year = ref_today.year + 1
+        day = min(15, calendar.monthrange(year, target_month)[1])
+    else:
+        last_day = calendar.monthrange(ref_today.year, target_month)[1]
+        candidate_day = max(15, ref_today.day + 7)
+        if candidate_day <= last_day:
+            year, day = ref_today.year, candidate_day
+        else:
+            year = ref_today.year + 1
+            day = min(15, calendar.monthrange(year, target_month)[1])
+    return date(year, target_month, day).isoformat()
+
+
+def resolve_travel_dates(
+    start_date: str | None,
+    days: int,
+    month: str | None = None,
+    *,
+    today: date | None = None,
+) -> tuple[str, str]:
+    """Resolve outbound/return ISO dates inside the requested month (shared single source of truth)."""
+    ref_today = today or date.today()
+    base: date | None = None
+    if start_date:
+        try:
+            parsed = date.fromisoformat(start_date)
+            if parsed >= ref_today:
+                base = parsed
+        except ValueError:
+            pass
+    if base is None:
+        month_iso = resolve_month_date(month, None, today=ref_today)
+        base = date.fromisoformat(month_iso) if month_iso else (ref_today + timedelta(days=21))
+    return base.isoformat(), (base + timedelta(days=max(1, days))).isoformat()
 
 
 def safe_booking_url(url: str | None) -> str | None:

@@ -366,7 +366,8 @@ class ServicesPool:
         oc = origin_country_code or resolve_country_code(origin_country)
         dc = dest_country_code or resolve_country_code(dest_country)
         guide = get_guide(dest_id, dest_name)
-        if road_km is None and guide and guide.get("roadKm"):
+        is_delhi_origin = (origin or "").strip().lower() in ("delhi", "new delhi")
+        if road_km is None and is_delhi_origin and guide and guide.get("roadKm"):
             road_km = float(guide["roadKm"])
         if road_km is None and set(caps) & {"buses", "trains", "cabs"}:
             road_km = await _driving_distance_km(origin_coords, dest_coords)
@@ -493,7 +494,11 @@ class ServicesPool:
         )
 
         async def _resolve_road_km() -> float | None:
-            if guide and guide.get("roadKm"):
+            if (
+                (origin or "").strip().lower() in ("delhi", "new delhi")
+                and guide
+                and guide.get("roadKm")
+            ):
                 return float(guide["roadKm"])
             return await _driving_distance_km(origin_coords, coords)
 
@@ -585,7 +590,11 @@ class ServicesPool:
         cheapest_stay = min((s["costPerPersonPerNight"] for s in stay_options), default=0)
         daily_meals = country_meal_rate(dest_cc, country)
         typical_budget = int(round((cheapest_tr + cheapest_stay * 2 + daily_meals * 3) / 100) * 100)
-        if guide and guide.get("typicalWeekendBudget"):
+        if (
+            (origin or "").strip().lower() in ("delhi", "new delhi")
+            and guide
+            and guide.get("typicalWeekendBudget")
+        ):
             typical_budget = int(guide["typicalWeekendBudget"])
 
         tagline = _clean_tagline(

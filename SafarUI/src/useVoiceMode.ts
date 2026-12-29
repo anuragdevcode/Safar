@@ -16,10 +16,7 @@ export function useVoiceMode() {
   const harness = useVoiceHarness();
   const activeRef = useRef(harness.active);
   const stopText = useRef<(() => void) | undefined>(undefined);
-
-  useEffect(() => {
-    activeRef.current = harness.active;
-  }, [harness.active]);
+  activeRef.current = harness.active;
 
   const end = useCallback(() => {
     harness.end();

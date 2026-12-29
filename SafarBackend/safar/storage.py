@@ -15,6 +15,7 @@ from sqlalchemy import (
     Table,
     create_engine,
     delete,
+    event,
     insert,
     select,
     update,
@@ -152,6 +153,7 @@ def background(fn):
 
 
 PRICING_TTL_SECONDS = 1800  # 30-min default freshness window for live/sandbox pricing.
+MAX_PRICING_TTL_SECONDS = 48 * 3600  # Reject untrusted far-future expiry timestamps.
 
 
 def is_pricing_fresh(profile: dict | None, *, now_epoch: float | None = None) -> bool:
@@ -167,7 +169,8 @@ def is_pricing_fresh(profile: dict | None, *, now_epoch: float | None = None) ->
             dt = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=UTC)
-            return dt.timestamp() > now
+            ts = dt.timestamp()
+            return now < ts <= (now + MAX_PRICING_TTL_SECONDS)
         except ValueError:
             return False
     # Fall back to newest retrievedAt across pricingSummary / options if no explicit expiry.
@@ -222,6 +225,15 @@ class Store:
             path.chmod(0o600)
             db_url = f"sqlite:///{path}"
         self.engine = create_engine(db_url, pool_pre_ping=True)
+        if self.engine.dialect.name == "sqlite":
+            @event.listens_for(self.engine, "connect")
+            def _configure_sqlite(dbapi_conn, _conn_record):
+                cursor = dbapi_conn.cursor()
+                try:
+                    cursor.execute("PRAGMA busy_timeout=5000")
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                finally:
+                    cursor.close()
         self.upsert = pg_insert if self.engine.dialect.name == "postgresql" else sqlite_insert
         meta.create_all(self.engine)
         self.cleanup()
@@ -269,14 +281,17 @@ class Store:
             )
 
     @background
-    def sync(self, snap):
+    def sync(self, snap, owner: str | None = None):
+        conditions = [
+            sessions.c.id == snap.sessionId,
+            sessions.c.revision <= snap.stateRevision,
+        ]
+        if owner is not None:
+            conditions.append(sessions.c.owner == owner)
         with self.engine.begin() as db:
             result = db.execute(
                 update(sessions)
-                .where(
-                    sessions.c.id == snap.sessionId,
-                    sessions.c.revision <= snap.stateRevision,
-                )
+                .where(*conditions)
                 .values(
                     snapshot=snap.model_dump(),
                     revision=snap.stateRevision,

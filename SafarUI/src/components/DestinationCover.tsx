@@ -137,6 +137,7 @@ export function DestinationCover({
         />
 
         {/* Top-right AI Cover Indicator & Swap Trigger (in normal flow so it never overlaps title on mobile) */}
+        {gallery.length > 1 && (
         <div className="no-print relative z-20 flex flex-col items-end gap-2">
           <button
             type="button"
@@ -152,7 +153,7 @@ export function DestinationCover({
           </button>
 
           <AnimatePresence>
-            {pickerOpen && gallery.length > 1 && (
+            {pickerOpen && (
               <motion.div
                 initial={{ opacity: 0, y: -6, scale: 0.97 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -196,6 +197,7 @@ export function DestinationCover({
             )}
           </AnimatePresence>
         </div>
+        )}
 
         {/* Bottom-aligned Editorial Title & Essential Context */}
         <div className="relative z-10 mt-6 flex flex-wrap items-end justify-between gap-3 text-[var(--color-paper-raised)]">

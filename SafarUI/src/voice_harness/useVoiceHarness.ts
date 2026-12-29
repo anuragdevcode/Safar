@@ -6,24 +6,16 @@ import { useSafarStore } from '../store/useSafarStore';
 import type { CompanionState } from '../types/trip';
 import { AudioPlayer } from './AudioPlayer';
 import { MicStreamer } from './MicStreamer';
-import type {
-  AudioOutputMode,
-  BackchannelTone,
-  ServerMessage,
-  VoicePhase,
-  VoiceState,
+import {
+  resolveVoiceWsUrl,
+  type AudioOutputMode,
+  type BackchannelTone,
+  type ServerMessage,
+  type VoicePhase,
+  type VoiceState,
 } from './protocol';
 
 const getStore = useSafarStore.getState;
-
-function resolveVoiceWsUrl(sessionId: string): string {
-  const configured = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
-    ?.VITE_SAFAR_WS_URL;
-  const base = configured
-    ? configured.replace(/\/ws\/safar\/?$/, '/ws/voice')
-    : `${window.location.origin.replace(/^http/, 'ws')}/ws/voice`;
-  return `${base}${base.includes('?') ? '&' : '?'}sessionId=${encodeURIComponent(sessionId)}`;
-}
 
 function nowLabel(): string {
   return new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
@@ -54,10 +46,14 @@ export function useVoiceHarness() {
   const activeRef = useRef(false);
   const turnModesRef = useRef<Map<number, string>>(new Map());
   const voiceTurnIdsRef = useRef<Map<number, string>>(new Map());
+  const suppressedCanvasTurnsRef = useRef<Set<number>>(new Set());
+  const cancelledJobTurnsRef = useRef<Set<string>>(new Set());
+  const acceptedJobTurnRevsRef = useRef<Map<string, number>>(new Map());
   const activeJobIdsRef = useRef<Set<string>>(new Set());
   const eventQueueRef = useRef<Promise<void>>(Promise.resolve());
   const heartbeatRef = useRef<number | null>(null);
   const audioModeRef = useRef<AudioOutputMode>('speakers');
+  const lastSentLangRef = useRef<LanguageCode | null>(null);
   const mutedRef = useRef(false);
 
   const [voice, setVoice] = useState<VoiceState | null>(null);
@@ -99,7 +95,11 @@ export function useVoiceHarness() {
     wsRef.current = null;
     turnModesRef.current.clear();
     voiceTurnIdsRef.current.clear();
+    suppressedCanvasTurnsRef.current.clear();
+    cancelledJobTurnsRef.current.clear();
+    acceptedJobTurnRevsRef.current.clear();
     activeJobIdsRef.current.clear();
+    lastSentLangRef.current = null;
     eventQueueRef.current = Promise.resolve();
     mutedRef.current = false;
     setVoice(null);
@@ -133,6 +133,7 @@ export function useVoiceHarness() {
 
   const setLanguage = useCallback(
     (language: LanguageCode) => {
+      lastSentLangRef.current = language;
       getStore().updateProfile({ preferredLanguage: language });
       sendJson({ type: 'set_language', language });
       setVoice((prev) => (prev ? { ...prev, language } : prev));
@@ -201,6 +202,8 @@ export function useVoiceHarness() {
             toneTimerRef.current = window.setTimeout(() => {
               setVoice((prev) => (prev ? { ...prev, backchannelTone: null } : prev));
             }, 2200);
+          } else if (msg.canvasMessageSent) {
+            suppressedCanvasTurnsRef.current.add(msg.turnId);
           } else {
             const uiId = `va_${msg.turnId}_${Date.now().toString(36)}`;
             voiceTurnIdsRef.current.set(msg.turnId, uiId);
@@ -220,7 +223,12 @@ export function useVoiceHarness() {
           break;
 
         case 'llm_delta': {
-          if (turnModesRef.current.get(msg.turnId) === 'backchannel') return;
+          if (
+            turnModesRef.current.get(msg.turnId) === 'backchannel' ||
+            suppressedCanvasTurnsRef.current.has(msg.turnId)
+          ) {
+            return;
+          }
           const uiId = voiceTurnIdsRef.current.get(msg.turnId);
           if (uiId) store.updateTurn(uiId, { text: msg.text });
           break;
@@ -229,7 +237,9 @@ export function useVoiceHarness() {
         case 'assistant_complete': {
           const mode = turnModesRef.current.get(msg.turnId);
           turnModesRef.current.delete(msg.turnId);
-          if (mode === 'backchannel') return;
+          if (suppressedCanvasTurnsRef.current.delete(msg.turnId) || mode === 'backchannel') {
+            return;
+          }
           const uiId = voiceTurnIdsRef.current.get(msg.turnId);
           voiceTurnIdsRef.current.delete(msg.turnId);
           if (uiId) store.updateTurn(uiId, { text: msg.text });
@@ -244,7 +254,13 @@ export function useVoiceHarness() {
         case 'job_update': {
           const running = msg.job.status === 'queued' || msg.job.status === 'running';
           if (running) activeJobIdsRef.current.add(msg.job.jobId);
-          else activeJobIdsRef.current.delete(msg.job.jobId);
+          else {
+            activeJobIdsRef.current.delete(msg.job.jobId);
+            if (msg.job.cancelled || msg.job.status === 'failed') {
+              cancelledJobTurnsRef.current.add(`vt_${msg.job.jobId}`);
+              acceptedJobTurnRevsRef.current.delete(`vt_${msg.job.jobId}`);
+            }
+          }
           const count = activeJobIdsRef.current.size;
           const shortPrompt = msg.job.prompt ? msg.job.prompt.slice(0, 72) : 'trip research';
           store.patchAgent({
@@ -262,11 +278,26 @@ export function useVoiceHarness() {
 
         case 'agent_event': {
           // Real Safar Agent events execute in strict FIFO order on the canvas while voice stays open.
-          // Use source='ws' (valid Zod enum) so dispatchAgentEvent does not trigger legacy speakReply.
-          const evt = { ...msg.event, enforceRevision: false, source: 'ws' };
+          // Enforce cancellation & revision checks before passing source='ws' (prevents legacy speakReply).
+          const turnKey = typeof msg.event.turnId === 'string' ? msg.event.turnId : '';
+          const evtRev =
+            typeof msg.event.stateRevision === 'number' ? msg.event.stateRevision : undefined;
+          const isErrorEvt = msg.event.type === 'agent.error';
           eventQueueRef.current = eventQueueRef.current
             .then(async () => {
               if (!activeRef.current) return;
+              if (turnKey && cancelledJobTurnsRef.current.has(turnKey) && !isErrorEvt) return;
+              if (evtRev !== undefined && !isErrorEvt) {
+                const acceptedRev = turnKey ? acceptedJobTurnRevsRef.current.get(turnKey) : undefined;
+                const currentRev = getStore().agent.stateRevision;
+                if (acceptedRev === undefined) {
+                  if (evtRev < currentRev) return;
+                  if (turnKey) acceptedJobTurnRevsRef.current.set(turnKey, evtRev);
+                } else if (evtRev < acceptedRev) {
+                  return;
+                }
+              }
+              const evt = { ...msg.event, enforceRevision: false, source: 'ws' };
               await dispatchAgentEvent(evt);
               if (activeRef.current) syncSnapshot();
             })
@@ -302,6 +333,7 @@ export function useVoiceHarness() {
 
   const start = useCallback(async () => {
     if (activeRef.current) return;
+    window.dispatchEvent(new CustomEvent('safar:voice-claim', { detail: { source: 'harness' } }));
     activeRef.current = true;
     mutedRef.current = false;
 
@@ -380,14 +412,18 @@ export function useVoiceHarness() {
 
     // Open the voice socket as soon as the session exists instead of waiting on mic permission.
     const sessionId = getStore().agent.sessionId;
-    const ws = new WebSocket(resolveVoiceWsUrl(sessionId));
+    const configuredWs = (import.meta as ImportMeta & { env?: Record<string, string | undefined> })
+      .env?.VITE_SAFAR_WS_URL;
+    const ws = new WebSocket(resolveVoiceWsUrl(sessionId, configuredWs, window.location.origin));
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
 
     ws.onopen = () => {
       if (!activeRef.current || wsRef.current !== ws) return;
+      const initialLang = getStore().preferences.profile.preferredLanguage;
+      lastSentLangRef.current = initialLang;
       sendJson({ type: 'set_audio_mode', mode: audioModeRef.current });
-      sendJson({ type: 'set_language', language: getStore().preferences.profile.preferredLanguage });
+      sendJson({ type: 'set_language', language: initialLang });
       syncSnapshot();
       sendJson({ type: 'start_listening' });
       setVoice((prev) => (prev ? { ...prev, phase: 'listening' } : prev));
@@ -417,17 +453,23 @@ export function useVoiceHarness() {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (wsRef.current === ws && activeRef.current) {
+        if (event.code !== 1000 && event.code !== 1001) {
+          getStore().patchUi({
+            errorBanner: 'Voice connection closed unexpectedly. Tap the compass to retry.',
+          });
+        }
         stop();
       }
     };
 
     let syncTimer = 0;
-    syncUnsubRef.current = useSafarStore.subscribe((next, prev) => {
+    const unsubStore = useSafarStore.subscribe((next, prev) => {
       if (next.preferences.profile.preferredLanguage !== prev.preferences.profile.preferredLanguage) {
         const lang = next.preferences.profile.preferredLanguage;
-        if (activeRef.current) {
+        if (activeRef.current && lang !== lastSentLangRef.current) {
+          lastSentLangRef.current = lang;
           sendJson({ type: 'set_language', language: lang });
           setVoice((v) => (v ? { ...v, language: lang } : v));
         }
@@ -439,6 +481,10 @@ export function useVoiceHarness() {
         }, 250);
       }
     });
+    syncUnsubRef.current = () => {
+      window.clearTimeout(syncTimer);
+      unsubStore();
+    };
 
     const micStarted = await micPromise;
     if (!activeRef.current || !micStarted) {
@@ -447,7 +493,17 @@ export function useVoiceHarness() {
     }
   }, [handleServerMessage, sendJson, stop, syncSnapshot]);
 
-  useEffect(() => stop, [stop]);
+  useEffect(() => {
+    const onClaim = (event: Event) => {
+      const source = (event as CustomEvent<{ source?: string }>).detail?.source;
+      if (source && source !== 'harness' && activeRef.current) stop();
+    };
+    window.addEventListener('safar:voice-claim', onClaim);
+    return () => {
+      window.removeEventListener('safar:voice-claim', onClaim);
+      stop();
+    };
+  }, [stop]);
 
   const canInterrupt = !!voice && ['thinking', 'speaking'].includes(voice.phase);
   const toggle = useCallback(() => {

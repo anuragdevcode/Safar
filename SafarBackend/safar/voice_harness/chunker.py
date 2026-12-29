@@ -96,6 +96,15 @@ class SentenceChunker:
                         continue
                 if ch == "।" and nxt == "।":
                     continue
+                if ch == "." and nxt is None and i > 0:
+                    if text[i - 1].isdigit():
+                        continue
+                    word_start = i
+                    while word_start > 0 and text[word_start - 1].isalpha():
+                        word_start -= 1
+                    frag_len = i - word_start
+                    if 1 <= frag_len <= 2 and (word_start == 0 or not text[word_start - 1].isalnum()):
+                        continue
                 if nxt is None or nxt.isspace():
                     return i
         return -1

@@ -442,8 +442,16 @@ def run_probes(max_budget_inr: float) -> dict[str, Any]:
                             if job_status in ("completed", "partially_completed", "failed", "rejected"):
                                 break
                 ms = round((time.perf_counter() - t0) * 1000)
-                ok = bool(job_id) and job_status in ("completed", "partially_completed", "pending", "processing", "submitted")
-                probes.append(_record(plan, status="pass" if ok else "fail", http_status=r.status_code, latency_ms=ms, estimated_cost_inr=plan.estimated_cost_inr, note=f"job_status={job_status}" if job_id else _sanitized_http_note(r)))
+                if job_id and job_status in ("completed", "partially_completed"):
+                    status = "pass"
+                    note = f"job_status={job_status}"
+                elif job_id and job_status in ("pending", "processing", "submitted"):
+                    status = "warn"
+                    note = f"job_timed_out_status={job_status}"
+                else:
+                    status = "fail"
+                    note = f"job_status={job_status}" if job_id else _sanitized_http_note(r)
+                probes.append(_record(plan, status=status, http_status=r.status_code, latency_ms=ms, estimated_cost_inr=plan.estimated_cost_inr, note=note))
             except Exception as exc:
                 probes.append(_record(plan, status="fail", http_status=None, latency_ms=round((time.perf_counter() - t0) * 1000), estimated_cost_inr=0.0, note=f"Error: {type(exc).__name__}"))
 
@@ -505,6 +513,7 @@ def run_probes(max_budget_inr: float) -> dict[str, Any]:
         "totalEstimatedCostInr": round(spent, 4),
         "summary": {
             "passed": sum(1 for p in probes if p["status"] == "pass"),
+            "warned": sum(1 for p in probes if p["status"] == "warn"),
             "failed": sum(1 for p in probes if p["status"] == "fail"),
             "skipped": sum(1 for p in probes if p["status"] == "skipped"),
         },

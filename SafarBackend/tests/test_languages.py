@@ -132,3 +132,15 @@ def test_voice_harness_switches_language_and_native_tts_speaker(monkeypatch):
         await session.close()
 
     asyncio.run(run())
+
+
+def test_single_hinglish_keyword_does_not_flip_language():
+    assert detect_language("Plan a yatra to Rishikesh for 2 days", preferred="en-IN") == (
+        "en-IN",
+        False,
+    )
+    assert detect_language("hum char dost Rishikesh jaana chahte hain", preferred="en-IN") == (
+        "hi-IN",
+        True,
+    )
+

@@ -670,3 +670,76 @@ def test_money_indian_grouping_and_switch_resets_stale_defaults(client):
     assert research.resolve_month_date("March", "2027-02-14").endswith("-03-15")
     assert research.resolve_month_date("March", "2027-03-22") == "2027-03-22"
 
+
+def test_save_trip_does_not_poison_global_destinations_and_safe_url_blocks_protocol_relative(client):
+    from safar.agent import get_destination
+    from safar.models import DynamicDestinationProfile, _safe_url
+    from safar.storage import is_pricing_fresh
+
+    assert _safe_url("//evil.example/phish") is False
+    assert _safe_url("/\\evil.example/phish") is False
+    assert _safe_url("/images/jaipur.jpg") is True
+    assert _safe_url("https://example.com/ok") is True
+
+    # Far-future pricingExpiresAt is rejected by model and treated as stale by storage.
+    with pytest.raises(ValueError):
+        DynamicDestinationProfile(
+            id="far-future",
+            name="Far Future",
+            coords={"lat": 0, "lng": 0},
+            pricingExpiresAt="9999-12-31T23:59:59Z",
+        )
+    assert (
+        is_pricing_fresh({"isDynamic": True, "pricingExpiresAt": "9999-12-31T23:59:59Z"})
+        is False
+    )
+
+    session(client)
+    slug = "poison-check-dest"
+    r = client.put(
+        "/api/trips/t-poison",
+        json={
+            "id": "t-poison",
+            "destinationId": slug,
+            "destinationName": "Goa",
+            "destinationProfile": {
+                "id": slug,
+                "name": "Goa POISONED",
+                "coords": {"lat": 15.3, "lng": 74.1},
+                "heroImage": "https://example.com/hero.jpg",
+                "extraEvil": "should-be-dropped",
+                "transportOptions": [],
+                "stayOptions": [],
+                "experiences": [],
+            },
+        },
+    )
+    assert r.status_code == 200
+    assert get_destination(slug) is None
+    saved = client.get("/api/workspace").json()["trips"][0]
+    assert "extraEvil" not in saved["destinationProfile"]
+    assert saved["destinationProfile"]["name"] == "Goa POISONED"
+
+
+def test_voice_ws_rejects_oversized_text_input(client):
+    s = session(client)
+    with client.websocket_connect(f"/ws/voice?sessionId={s['sessionId']}") as ws:
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_json({"type": "text_input", "text": "x" * 2001})
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+
+
+def test_store_enables_wal_and_sync_enforces_owner(client):
+    from safar.models import Snapshot
+
+    with app.state.db.engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode").scalar().lower() == "wal"
+
+    s = session(client)
+    snap = Snapshot.model_validate({**s, "stateRevision": 5})
+    assert asyncio.run(app.state.db.sync(snap, owner="wrong-owner")) is False
+    assert asyncio.run(app.state.db.session(s["sessionId"], "wrong-owner")) is None
+
+
+

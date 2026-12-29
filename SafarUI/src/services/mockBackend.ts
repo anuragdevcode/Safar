@@ -748,7 +748,7 @@ export function buildDynamicDestinationDemoEvents(sessionId: string): unknown[] 
         image: '/images/destination-default.svg',
         amenities: ['Wi-Fi', 'Tea room', 'Bicycle rental'],
         comfort: 'Quiet',
-        rating: 9.1,
+        rating: 4.6,
         reviewCount: 184,
         roomType: 'Tatami twin',
         provenance: {

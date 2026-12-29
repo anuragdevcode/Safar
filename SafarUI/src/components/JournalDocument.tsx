@@ -138,6 +138,8 @@ export function JournalDocument({
   const [translationCache, setTranslationCache] = useState<
     Partial<Record<LanguageCode, JournalTranslateResponse>>
   >({});
+  const [translationNotice, setTranslationNotice] = useState<string | null>(null);
+  const hadTranslationRef = useRef(false);
 
   const [recapState, setRecapState] = useState<'idle' | 'loading' | 'playing'>('idle');
   const [recapError, setRecapError] = useState<string | null>(null);
@@ -213,6 +215,10 @@ export function JournalDocument({
     setTranslationCache({});
     setShowTranslated(false);
     setTranslateError(null);
+    if (hadTranslationRef.current) {
+      hadTranslationRef.current = false;
+      setTranslationNotice('Plan edited — showing English. Re-select your language to re-translate.');
+    }
   }, [contentFingerprint]);
 
   useEffect(() => {
@@ -272,14 +278,17 @@ export function JournalDocument({
     setRecapMeta(null);
     setSelectedLang(nextLang);
     setTranslateError(null);
+    setTranslationNotice(null);
 
     if (nextLang === 'en-IN') {
+      hadTranslationRef.current = false;
       setShowTranslated(false);
       setTranslating(false);
       return;
     }
 
     if (translationCache[nextLang]) {
+      hadTranslationRef.current = true;
       setShowTranslated(true);
       setTranslating(false);
       return;
@@ -309,8 +318,15 @@ export function JournalDocument({
     if (controller.signal.aborted) return;
     setTranslating(false);
     if (res.ok) {
+      hadTranslationRef.current = true;
       setTranslationCache((prev) => ({ ...prev, [nextLang]: res.data }));
       setShowTranslated(true);
+      const truncParts: string[] = [];
+      if (stops.length > 30) truncParts.push(`first 30 of ${stops.length} stops`);
+      if (trip.packingList.length > 40) truncParts.push(`first 40 of ${trip.packingList.length} packing items`);
+      if (truncParts.length > 0) {
+        setTranslationNotice(`Translated ${truncParts.join(' and ')}; remaining entries stay in English.`);
+      }
     } else if (res.status !== 499) {
       setShowTranslated(false);
       setTranslateError(res.error);
@@ -625,12 +641,12 @@ export function JournalDocument({
             </button>
           </div>
 
-          {(translateError || recapError) && (
+          {(translateError || recapError || translationNotice) && (
             <p
               role="status"
               className="mt-2 rounded-[var(--radius-sm)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-3 py-1.5 text-[0.75rem] text-[var(--color-warning)]"
             >
-              {translateError || recapError}
+              {translateError || recapError || translationNotice}
             </p>
           )}
 

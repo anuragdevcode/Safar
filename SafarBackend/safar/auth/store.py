@@ -14,6 +14,17 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .security import digest_token, hash_password, verify_password
 
+_DUMMY_PASSWORD_HASH: str | None = None
+_UNUSABLE_PASSWORD_SENTINEL = "!"
+_GUEST_CLEANUP_GRACE_SECONDS = 3600
+
+
+def _dummy_password_hash() -> str:
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        _DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(24))
+    return _DUMMY_PASSWORD_HASH
+
 auth_meta = MetaData()
 
 auth_users = Table(
@@ -52,6 +63,16 @@ class AuthStore:
         now = int(time.time())
         with self.engine.begin() as db:
             db.execute(delete(auth_sessions).where(auth_sessions.c.expires_at < now))
+            active_user_ids = select(auth_sessions.c.user_id).where(
+                auth_sessions.c.expires_at >= now
+            )
+            db.execute(
+                delete(auth_users).where(
+                    auth_users.c.role == "guest",
+                    auth_users.c.created_at < now - _GUEST_CLEANUP_GRACE_SECONDS,
+                    auth_users.c.id.not_in(active_user_ids),
+                )
+            )
 
     @staticmethod
     def _user_dict(
@@ -73,7 +94,6 @@ class AuthStore:
         now = int(time.time())
         user_id = f"gst_{uuid4().hex[:16]}"
         guest_email = f"guest-{uuid4().hex[:12]}@demo.safar.local"
-        pw_hash = hash_password(secrets.token_urlsafe(24))
         clean_name = name.strip() or "Demo Guest"
         with self.engine.begin() as db:
             db.execute(
@@ -82,7 +102,7 @@ class AuthStore:
                     email=guest_email,
                     name=clean_name,
                     role="guest",
-                    password_hash=pw_hash,
+                    password_hash=_UNUSABLE_PASSWORD_SENTINEL,
                     is_active=True,
                     created_at=now,
                     updated_at=now,
@@ -95,7 +115,6 @@ class AuthStore:
         now = int(time.time())
         user_id = f"gst_{uuid4().hex[:16]}"
         guest_email = f"guest-{uuid4().hex[:12]}@demo.safar.local"
-        pw_hash = hash_password(secrets.token_urlsafe(24))
         clean_name = name.strip() or "Demo Guest"
         with self.engine.begin() as db:
             db.execute(
@@ -104,7 +123,7 @@ class AuthStore:
                     email=guest_email,
                     name=clean_name,
                     role="guest",
-                    password_hash=pw_hash,
+                    password_hash=_UNUSABLE_PASSWORD_SENTINEL,
                     is_active=True,
                     created_at=now,
                     updated_at=now,
@@ -151,7 +170,9 @@ class AuthStore:
             )
         return self._user_dict(user_id, norm_email, values["name"], role)
 
-    def list_users(self) -> list[dict]:
+    def list_users(self, *, limit: int = 500, offset: int = 0) -> list[dict]:
+        safe_limit = max(1, min(1000, int(limit)))
+        safe_offset = max(0, int(offset))
         with self.engine.connect() as db:
             rows = db.execute(
                 select(
@@ -160,7 +181,10 @@ class AuthStore:
                     auth_users.c.name,
                     auth_users.c.role,
                     auth_users.c.is_active,
-                ).order_by(auth_users.c.created_at.asc())
+                )
+                .order_by(auth_users.c.created_at.asc())
+                .limit(safe_limit)
+                .offset(safe_offset)
             ).all()
         return [
             self._user_dict(r.id, r.email, r.name, r.role, is_active=bool(r.is_active))
@@ -185,7 +209,9 @@ class AuthStore:
             return None
         with self.engine.connect() as db:
             row = db.execute(select(auth_users).where(auth_users.c.email == norm_email)).first()
-        if not row or not row.is_active:
+        if not row or not row.is_active or row.password_hash == _UNUSABLE_PASSWORD_SENTINEL:
+            # Equalize scrypt work so unknown/guest emails do not leak via timing.
+            verify_password(password, _dummy_password_hash())
             return None
         if not verify_password(password, row.password_hash):
             return None

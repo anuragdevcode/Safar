@@ -5,7 +5,7 @@ import logging
 from collections import defaultdict, deque
 from time import monotonic
 
-from fastapi import APIRouter, HTTPException, Request, Response, WebSocket
+from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket
 from pydantic import BaseModel, Field
 
 from .security import generate_session_token
@@ -16,6 +16,21 @@ logger = logging.getLogger("safar.auth")
 
 _LOGIN_ATTEMPTS: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 _GUEST_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
+_MAX_RATE_LIMIT_KEYS = 4096
+
+
+def _prune_rate_bucket(store: dict, now: float) -> None:
+    if len(store) <= _MAX_RATE_LIMIT_KEYS:
+        return
+    for k, q in list(store.items()):
+        while q and q[0] < now - 60:
+            q.popleft()
+        if not q:
+            del store[k]
+    if len(store) > _MAX_RATE_LIMIT_KEYS:
+        oldest = sorted(store.items(), key=lambda item: item[1][-1] if item[1] else 0.0)
+        for k, _ in oldest[: len(store) - _MAX_RATE_LIMIT_KEYS]:
+            store.pop(k, None)
 
 
 class LoginRequest(BaseModel):
@@ -36,6 +51,7 @@ def _check_login_rate_limit(key: tuple[str, str], max_attempts: int) -> None:
     if len(bucket) >= max_attempts:
         raise HTTPException(429, "Too many login attempts. Please wait a minute and try again.")
     bucket.append(now)
+    _prune_rate_bucket(_LOGIN_ATTEMPTS, now)
 
 
 def _check_guest_rate_limit(ip: str, max_attempts: int = 20) -> None:
@@ -48,6 +64,7 @@ def _check_guest_rate_limit(ip: str, max_attempts: int = 20) -> None:
             429, "Too many guest demo sessions created from this IP. Please wait a minute."
         )
     bucket.append(now)
+    _prune_rate_bucket(_GUEST_ATTEMPTS, now)
 
 
 def reset_rate_limits() -> None:
@@ -202,6 +219,9 @@ def create_auth_router() -> APIRouter:
         if not user:
             raise HTTPException(401, "Invalid email or password.")
 
+        prev_token = request.cookies.get(auth_settings.cookie_name)
+        if prev_token:
+            await asyncio.to_thread(auth_store.revoke_session, prev_token)
         token = generate_session_token()
         ttl_hours = auth_settings.session_ttl_hours
         await asyncio.to_thread(auth_store.create_session, user["id"], token, ttl_hours)
@@ -214,21 +234,35 @@ def create_auth_router() -> APIRouter:
         }
 
     @router.get("/admin/users")
-    async def admin_list_users(request: Request):
+    async def admin_list_users(
+        request: Request,
+        limit: int = Query(500, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
+    ):
         await require_admin_user(request)
         auth_store: AuthStore = request.app.state.auth
-        return {"users": await asyncio.to_thread(auth_store.list_users)}
+        return {
+            "users": await asyncio.to_thread(auth_store.list_users, limit=limit, offset=offset)
+        }
 
     @router.post("/logout")
     async def logout(request: Request, response: Response):
         auth_store: AuthStore = request.app.state.auth
         token = request.cookies.get(auth_settings.cookie_name)
         await asyncio.to_thread(auth_store.revoke_session, token)
+        cookie_secure = _is_https(request)
         response.delete_cookie(
             auth_settings.cookie_name,
             httponly=True,
             samesite="strict",
-            secure=_is_https(request),
+            secure=cookie_secure,
+            path="/",
+        )
+        response.delete_cookie(
+            "safar_workspace",
+            httponly=True,
+            samesite="strict",
+            secure=cookie_secure,
             path="/",
         )
         return {"authenticated": False}

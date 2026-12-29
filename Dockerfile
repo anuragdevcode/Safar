@@ -19,6 +19,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SARVAM_DICTATE_MODEL=dictate-v1 \
     SARVAM_DOC_AI_MODEL=sarvam-vision-v1 \
     SARVAM_MANAGED_AGENTS_URL=https://chat.sarvamclaw.sarvam.ai \
+    FORWARDED_ALLOW_IPS=127.0.0.1 \
     PORT=8000
 
 WORKDIR /app/SafarBackend
@@ -41,4 +42,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/api/health', timeout=4)"
 
 # Single Uvicorn worker keeps session turn cancellation & rate-limit state consistent.
-CMD ["sh", "-c", "exec uvicorn safar.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --ws-max-size 131072 --proxy-headers --forwarded-allow-ips='*'"]
+CMD ["sh", "-c", "exec uvicorn safar.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --ws-max-size 131072 --proxy-headers --forwarded-allow-ips=\"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]

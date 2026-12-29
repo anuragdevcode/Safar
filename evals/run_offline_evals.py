@@ -598,6 +598,8 @@ def check_ui_action_registry_parity() -> dict[str, Any]:
             "schemaCount": 0,
             "errors": ["Could not parse UI_ACTION_SCHEMAS block in events.ts"],
         }
+    from safar.agent.guardrails import ALLOWED_UI_ACTIONS
+
     schema_keys = re.findall(r"^\s*([A-Za-z][A-Za-z0-9_]*)\s*:", block_match.group(1), re.MULTILINE)
     reg_set, schema_set = set(registered), set(schema_keys)
     missing_schemas = sorted(reg_set - schema_set)
@@ -606,6 +608,11 @@ def check_ui_action_registry_parity() -> dict[str, Any]:
         errors.append(f"Registered without schema: {missing_schemas}")
     if unregistered_schemas:
         errors.append(f"Schema without registration: {unregistered_schemas}")
+    if ALLOWED_UI_ACTIONS != schema_set:
+        errors.append(
+            f"guardrails.ALLOWED_UI_ACTIONS mismatch: py_only={sorted(ALLOWED_UI_ACTIONS - schema_set)} "
+            f"ts_only={sorted(schema_set - ALLOWED_UI_ACTIONS)}"
+        )
     if len(registered) != 21:
         errors.append(f"Expected 21 registered UI actions, found {len(registered)}")
 
@@ -937,6 +944,72 @@ def check_agent_harness_trajectory() -> dict[str, Any]:
     scenarios.append({"id": "multilingual_voice_delegation", "passed": voice_ok})
     if not voice_ok:
         errors.append("Multilingual voice router failed to delegate planning utterance")
+
+    # 7. Production orchestrator.Agent trajectory (offline DB, verifies actions, evidence freshness, PROGRESS).
+    from safar.agent import Agent, TraceStore
+    from safar.models import Intent, RequestTurn
+
+    prod_ok = False
+    prev_db2 = os.environ.get("DATABASE_URL")
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir2:
+            os.environ["DATABASE_URL"] = f"sqlite:///{tmpdir2}/eval_prod.sqlite"
+            os.environ["SAFAR_ENABLE_SARVAM"] = "false"
+            os.environ["SAFAR_LIVE_RESEARCH"] = "false"
+            prod_store = Store()
+            prod_traces = TraceStore()
+            try:
+                async def _run_prod_traj() -> bool:
+                    snap1 = Snapshot(
+                        sessionId="eval_ps",
+                        stateRevision=1,
+                        trip=Trip(id="eval_pt", destinationId=None, days=3, budgetPerPerson=6000),
+                        preferences=Preferences(interests=["trek"]),
+                    )
+                    frame1 = RequestTurn(
+                        intent=Intent(
+                            intentId="eval_pi1",
+                            sessionId="eval_ps",
+                            turnId="eval_pt1",
+                            stateRevision=1,
+                            type="user.message",
+                            payload={"text": "Plan a 3 day trip to Rishikesh"},
+                        ),
+                        snapshot=snap1,
+                    )
+                    emitted: list[dict[str, Any]] = []
+
+                    async def _send(evt: dict[str, Any]) -> None:
+                        emitted.append(evt)
+
+                    ag1 = Agent(frame1, prod_store, None, _send, owner="eval_po", trace_store=prod_traces)
+                    await ag1.run()
+                    actions = {e.get("action") for e in emitted if e.get("type") == "agent.action"}
+                    if not {"showTransportOptions", "showHotels", "generateItineraryView"} <= actions:
+                        return False
+                    mgr = StateManager(prod_store)
+                    snap2 = snap1.model_copy(update={"stateRevision": 2})
+                    st2 = await mgr.load_authoritative_state("eval_po", snap2)
+                    recent = prod_traces.recent("eval_po", "eval_ps", limit=1)
+                    return (
+                        st2.progress.stage == "completed"
+                        and bool(st2.evidence)
+                        and all(not ev.stale for ev in st2.evidence)
+                        and bool(recent)
+                        and recent[0]["verificationPassed"] is True
+                    )
+
+                prod_ok = asyncio.run(_run_prod_traj())
+            finally:
+                prod_store.engine.dispose()
+    finally:
+        if prev_db2 is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = prev_db2
+    scenarios.append({"id": "production_orchestrator_trajectory", "passed": prod_ok})
+    if not prod_ok:
+        errors.append("Production orchestrator.Agent trajectory check failed")
 
     return {
         "name": "agent_harness_trajectory",

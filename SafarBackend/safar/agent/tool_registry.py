@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Literal
@@ -213,6 +214,21 @@ class ToolRegistry:
         self._tools: dict[str, ToolSpec] = {}
         self._pre_hooks: list[PreToolHook] = []
         self._post_hooks: list[PostToolHook] = []
+        self._idem_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+
+    @asynccontextmanager
+    async def _acquire_idem_lock(self, key: str):
+        lock, waiters = self._idem_locks.get(key, (asyncio.Lock(), 0))
+        self._idem_locks[key] = (lock, waiters + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            cur_lock, cur_waiters = self._idem_locks[key]
+            if cur_waiters <= 1:
+                self._idem_locks.pop(key, None)
+            else:
+                self._idem_locks[key] = (cur_lock, cur_waiters - 1)
 
     def register(self, spec: ToolSpec) -> None:
         self._tools[spec.name] = spec
@@ -311,6 +327,20 @@ class ToolRegistry:
         args_hash = canonical_args_hash(args_dict)
         idem_key = compute_idempotency_key(ctx, name, args_hash)
 
+        if spec.side_effect and self._db is not None:
+            async with self._acquire_idem_lock(idem_key):
+                return await self._execute_locked(spec, name, args_dict, args_hash, idem_key, ctx)
+        return await self._execute_locked(spec, name, args_dict, args_hash, idem_key, ctx)
+
+    async def _execute_locked(
+        self,
+        spec: ToolSpec,
+        name: str,
+        args_dict: dict[str, Any],
+        args_hash: str,
+        idem_key: str,
+        ctx: ToolContext,
+    ) -> tuple[dict[str, Any], ToolExecutionRecord, bool]:
         # Prevent duplicate execution of side-effecting operations.
         if self._db is not None and spec.side_effect:
             prior = await self._db.get_tool_execution(idem_key)
@@ -341,7 +371,7 @@ class ToolRegistry:
         duration_ms = round((perf_counter() - started) * 1000)
 
         if last_exc is not None:
-            safe_err = redact_secrets(f"{type(last_exc).__name__}: {str(last_exc)[:300]}")[0]
+            safe_err = redact_secrets(f"{type(last_exc).__name__}: {str(last_exc)}")[0][:300]
             record = ToolExecutionRecord(
                 idempotencyKey=idem_key,
                 toolName=name,

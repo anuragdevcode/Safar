@@ -205,7 +205,8 @@ def detect_language(text: str, preferred: str = "en-IN") -> tuple[str, bool]:
         if pref == "mr-IN" or _MARATHI_MARKERS_RE.search(text):
             return "mr-IN", False
         return "hi-IN", False
-    if _HINGLISH_RE.search(text):
+    hinglish_hits = {match.lower() for match in _HINGLISH_RE.findall(text)}
+    if len(hinglish_hits) >= 2:
         return "hi-IN", True
     return pref, False
 

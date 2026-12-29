@@ -31,13 +31,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from sarvamai import AsyncSarvamAI
 
-from . import mcp_server, sarvam_products, sarvam_products_router
+from . import mcp_server, sarvam_products, sarvam_products_router, spend_guard
 from .agent import (
     Agent,
     StateManager,
     event,
     get_default_trace_store,
-    get_destination,
     pool,
     register_destination,
 )
@@ -73,7 +72,7 @@ from .sarvam_extras import (
     synthesize_recap_audio,
     translate_journal_payload,
 )
-from .storage import Store, is_pricing_fresh
+from .storage import Store
 from .voice_harness import VoiceHarnessSession, voice_settings, warm_delegation_ack_cache
 
 logger = logging.getLogger("safar")
@@ -121,7 +120,7 @@ def _allowed_origin_tuples() -> set[tuple[str, str, int]]:
 
 
 def _is_origin_allowed(origin: str | None, conn: Request | WebSocket) -> bool:
-    """Allow explicit ``SAFAR_ORIGINS`` or exact same-origin (honoring ``X-Forwarded-Proto``/``Host``)."""
+    """Allow explicit ``SAFAR_ORIGINS``/``RENDER_EXTERNAL_URL``; never trust spoofed ``Host``/``X-Forwarded-Proto``."""
     if not origin:
         return True
     parsed_origin = _normalize_origin(origin)
@@ -129,12 +128,12 @@ def _is_origin_allowed(origin: str | None, conn: Request | WebSocket) -> bool:
         return False
     if origin in origins or parsed_origin in _allowed_origin_tuples():
         return True
-    forwarded_proto = conn.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-    raw_scheme = forwarded_proto if forwarded_proto in ("http", "https") else conn.url.scheme.lower()
-    host_header = (conn.headers.get("host") or conn.url.netloc or "").strip()
-    if not host_header or "/" in host_header or "@" in host_header:
+    if os.getenv("SAFAR_ORIGINS", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip():
         return False
-    parsed_request = _normalize_origin(f"{raw_scheme}://{host_header}")
+    # Local/test fallback only: trust ASGI URL (never raw X-Forwarded-Proto/Host) for loopback/testserver.
+    if parsed_origin[1] not in ("localhost", "127.0.0.1", "::1", "testserver"):
+        return False
+    parsed_request = _normalize_origin(f"{conn.url.scheme.lower()}://{conn.url.netloc}")
     return parsed_request is not None and parsed_origin == parsed_request
 
 
@@ -152,6 +151,13 @@ async def clean(db, auth_store):
 @asynccontextmanager
 async def lifespan(app):
     app.state.db = Store()
+    bound_spend_engine = False
+    if (
+        not os.getenv("SARVAM_SPEND_DB", "").strip()
+        and app.state.db.engine.dialect.name == "postgresql"
+    ):
+        spend_guard.configure_default_engine(app.state.db.engine)
+        bound_spend_engine = True
     app.state.auth = AuthStore(app.state.db.engine)
     await asyncio.to_thread(seed_admin_user, app.state.auth)
     for profile in await app.state.db.load_destinations():
@@ -181,6 +187,8 @@ async def lifespan(app):
             cleaner.cancel()
             with suppress(asyncio.CancelledError):
                 await cleaner
+            if bound_spend_engine:
+                spend_guard.reset_default_guard()
             app.state.db.engine.dispose()
 
 
@@ -230,7 +238,6 @@ _AUTH_EXEMPT_API_PATHS = frozenset(
     {
         "/api/languages",
         "/api/health",
-        "/api/sarvam/trace",
         "/api/mcp",
         "/api/voice-agent/trip-tool",
     }
@@ -290,11 +297,65 @@ def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _workspace_owner_for_user(auth_user: dict | None, cookie_token: str | None) -> str | None:
+    if auth_settings.required and isinstance(auth_user, dict) and auth_user.get("id"):
+        # Bind workspace ownership to the authenticated user so shared-browser cookies never bleed.
+        return digest(f"auth:{auth_user['id']}")
+    return digest(cookie_token) if cookie_token else None
+
+
+def _guest_id_from_auth(auth_user: dict | None, owner_digest: str | None) -> str | None:
+    if isinstance(auth_user, dict) and (
+        auth_user.get("role") == "guest" or auth_user.get("isGuest")
+    ):
+        return str(auth_user.get("id") or owner_digest or "guest")
+    if not auth_user and owner_digest:
+        return f"ws:{owner_digest[:16]}"
+    return None
+
+
+async def _charge_sarvam_spend(
+    bucket: str,
+    cost_inr: float,
+    guest_id: str | None,
+) -> dict | None:
+    if not app.state.ai:
+        return None
+    allowed, info = await asyncio.to_thread(
+        spend_guard.check_and_record, bucket, cost_inr, guest_id=guest_id
+    )
+    if not allowed:
+        if info.get("reason") == "guest_daily_limit_exceeded":
+            raise HTTPException(
+                429,
+                f"Daily guest quota reached ({info['guest_daily_limit']} calls/day). Try again tomorrow or sign in.",
+            )
+        raise HTTPException(
+            429,
+            f"Daily Sarvam demo budget reached (₹{info['daily_budget_inr']:.2f}/day). Resets at 00:00 UTC.",
+        )
+    return info
+
+
+async def _refund_sarvam_spend(charge: dict | None) -> None:
+    if not charge:
+        return
+    await asyncio.to_thread(
+        spend_guard.refund,
+        charge["bucket"],
+        charge["cost_inr"],
+        charge.get("guest_id"),
+        day=charge.get("day"),
+    )
+
+
 def owner(request: Request):
+    auth_user = getattr(request.state, "auth_user", None)
     token = request.cookies.get(COOKIE)
-    if not token:
+    resolved = _workspace_owner_for_user(auth_user, token)
+    if not resolved:
         raise HTTPException(401, "Create a session first.")
-    return digest(token)
+    return resolved
 
 
 Owner = Annotated[str, Depends(owner)]
@@ -371,7 +432,11 @@ async def create(
     snapshot: Annotated[Snapshot, Body(embed=True)],
 ):
     token = request.cookies.get(COOKIE) or secrets.token_urlsafe(32)
-    sid = await app.state.db.create(digest(token), snapshot)
+    auth_user = getattr(request.state, "auth_user", None)
+    ws_owner = _workspace_owner_for_user(auth_user, token)
+    if not ws_owner:
+        raise HTTPException(401, "Create a session first.")
+    sid = await app.state.db.create(ws_owner, snapshot)
     forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
     response.set_cookie(
         COOKIE,
@@ -394,7 +459,7 @@ async def save_snapshot(sid: str, snapshot: Snapshot, user: Owner):
     await check(sid, user)
     if snapshot.sessionId != sid:
         raise HTTPException(409, "Session mismatch")
-    return {"accepted": await app.state.db.sync(snapshot)}
+    return {"accepted": await app.state.db.sync(snapshot, owner=user)}
 
 
 @app.get("/api/workspace")
@@ -413,11 +478,7 @@ async def profile(body: Profile, user: Owner):
 async def save_trip(key: str, body: SavedTrip, user: Owner):
     if key != body.id:
         raise HTTPException(409, "Trip mismatch")
-    if body.destinationProfile:
-        existing = get_destination(body.destinationProfile["id"])
-        if not existing or not is_pricing_fresh(existing):
-            register_destination(body.destinationProfile)
-            await app.state.db.save_destination(body.destinationProfile)
+    # Never write client-supplied destinationProfile into the global _DYNAMIC registry or destinations table.
     await app.state.db.save(user, "trip-" + key, body.model_dump())
     return {"saved": True}
 
@@ -461,18 +522,24 @@ async def cancel(sid: str, tid: str, user: Owner):
     return {"cancelled": abort(sid, tid)}
 
 
-async def run(frame, send, owner=None):
+async def run(frame, send, owner=None, guest_id=None):
     i = frame.intent
     db = app.state.db
     agent = Agent(frame, db, app.state.ai, send, owner=owner)
+    charge = None
     try:
         older = await db.replay(i)
         if older:
             for e in older:
                 await send(e)
             return
-        if not await db.sync(frame.snapshot):
+        if not await db.sync(frame.snapshot, owner=owner):
             return await agent.error("stale", "The trip changed. Please retry.")
+        if i.type in ("user.message", "user.voice"):
+            try:
+                charge = await _charge_sarvam_spend("sarvam-105b", 0.5, guest_id)
+            except HTTPException as exc:
+                return await agent.error("budget_exceeded", str(exc.detail))
         async with asyncio.timeout(45):
             await agent.run()
         await db.finish(i, agent.events, frame.snapshot.trip.id, agent.history)
@@ -482,13 +549,16 @@ async def run(frame, send, owner=None):
         with suppress(RuntimeError, WebSocketDisconnect):
             await agent.emit("cancelled", reason="Stopped this turn.")
     except Exception as exc:
-        if isinstance(exc, WebSocketDisconnect) or "websocket" in str(exc).lower():
+        if not isinstance(exc, TimeoutError):
+            await _refund_sarvam_spend(charge)
+        if isinstance(exc, WebSocketDisconnect):
             return
         logger.warning("Turn failed (%s)", type(exc).__name__)
-        await agent.error("turn_failed", "I couldn’t complete this change. Retry your request.")
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await agent.error("turn_failed", "I couldn’t complete this change. Retry your request.")
 
 
-async def start(frame, send, owner=None):
+async def start(frame, send, owner=None, guest_id=None):
     i = frame.intent
     running = app.state.active
     sid = i.sessionId
@@ -500,12 +570,18 @@ async def start(frame, send, owner=None):
         if prior[1] > i.stateRevision:
             return
         if prior[3] == i.intentId:
-            await asyncio.shield(prior[2])
+            try:
+                await asyncio.shield(prior[2])
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                return
             for e in await app.state.db.replay(i) or []:
                 await send(e)
             return
         prior[2].cancel()
-    task = asyncio.create_task(run(frame, send, owner=owner))
+        await asyncio.wait({prior[2]}, timeout=1.0)
+    task = asyncio.create_task(run(frame, send, owner=owner, guest_id=guest_id))
     running[sid] = (i.turnId, i.stateRevision, task, i.intentId)
     try:
         await task
@@ -518,31 +594,39 @@ async def start(frame, send, owner=None):
 
 
 @app.post("/api/intents")
-async def intents(frame: RequestTurn, user: Owner):
+async def intents(request: Request, frame: RequestTurn, user: Owner):
     await check(frame.intent.sessionId, user)
     limit(("turn", user), 120)
+    guest_id = _guest_id_from_auth(getattr(request.state, "auth_user", None), user)
     events = []
 
     async def collect(e):
         events.append(e)
 
-    await start(frame, collect, owner=user)
+    await start(frame, collect, owner=user, guest_id=guest_id)
     return {"events": events}
 
 
 @app.websocket("/ws/safar")
 async def socket(ws: WebSocket, sessionId: str):
-    token = ws.cookies.get(COOKIE)
-    if not token or not _is_origin_allowed(ws.headers.get("origin"), ws):
+    if not _is_origin_allowed(ws.headers.get("origin"), ws):
         return await ws.close(code=1008)
-    user = digest(token)
-    auth_user, initial_snapshot = await asyncio.gather(
-        is_authenticated_ws(ws),
-        app.state.db.session(sessionId, user),
-    )
-    if auth_user is None or not initial_snapshot:
+    auth_user = await is_authenticated_ws(ws)
+    user = _workspace_owner_for_user(auth_user, ws.cookies.get(COOKIE))
+    if auth_user is None or not user:
         return await ws.close(code=1008)
+    initial_snapshot = await app.state.db.session(sessionId, user)
+    if not initial_snapshot:
+        return await ws.close(code=1008)
+    guest_id = _guest_id_from_auth(auth_user, user)
     await ws.accept()
+    send_lock = asyncio.Lock()
+
+    async def safe_send_json(payload: dict):
+        async with send_lock:
+            with suppress(RuntimeError, WebSocketDisconnect):
+                await ws.send_json(payload)
+
     tasks = set()
     try:
         while True:
@@ -555,7 +639,7 @@ async def socket(ws: WebSocket, sessionId: str):
                 if not isinstance(data, dict):
                     raise ValueError()
                 if data.get("type") == "client.ping":
-                    await ws.send_json(
+                    await safe_send_json(
                         {
                             "type": "server.pong",
                             "ts": data.get("ts") if isinstance(data.get("ts"), int) else 0,
@@ -570,7 +654,9 @@ async def socket(ws: WebSocket, sessionId: str):
                     if frame.intent.sessionId != sessionId:
                         raise ValueError()
                     limit(("turn", user), 120)
-                    task = asyncio.create_task(start(frame, ws.send_json, owner=user))
+                    task = asyncio.create_task(
+                        start(frame, safe_send_json, owner=user, guest_id=guest_id)
+                    )
                     tasks.add(task)
                     task.add_done_callback(tasks.discard)
                 else:
@@ -578,7 +664,7 @@ async def socket(ws: WebSocket, sessionId: str):
             except HTTPException:
                 return await ws.close(code=1008)
             except (ValueError, ValidationError, RecursionError):
-                await ws.send_json(
+                await safe_send_json(
                     event(
                         sessionId,
                         "invalid",
@@ -598,22 +684,34 @@ async def socket(ws: WebSocket, sessionId: str):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+MAX_VOICE_TEXT_CHARS = 2000
+VOICE_BIN_RATE_PER_SEC = 60.0
+VOICE_BIN_BURST = 90.0
+
+
 @app.websocket("/ws/voice")
 async def voice_socket(ws: WebSocket, sessionId: str):
     """Dual-brain voice harness WebSocket (binary Int16 PCM + JSON control/events)."""
-    token = ws.cookies.get(COOKIE)
-    if not token or not _is_origin_allowed(ws.headers.get("origin"), ws):
+    if not _is_origin_allowed(ws.headers.get("origin"), ws):
         return await ws.close(code=1008)
-    # Accept immediately so the browser handshake and queued mic/control frames never
-    # block on two serial DB lookups on cold/free-tier Postgres.
+    auth_user = await is_authenticated_ws(ws)
+    user = _workspace_owner_for_user(auth_user, ws.cookies.get(COOKIE))
+    if auth_user is None or not user:
+        return await ws.close(code=1008)
+    initial_snapshot = await app.state.db.session(sessionId, user)
+    if not initial_snapshot:
+        return await ws.close(code=1008)
+    guest_id = _guest_id_from_auth(auth_user, user)
+    live_voice = bool(app.state.ai) and not voice_settings.mock_mode
+    if live_voice:
+        try:
+            await _charge_sarvam_spend("voice-session", 0.5, guest_id)
+        except HTTPException as exc:
+            await ws.accept()
+            with suppress(RuntimeError, WebSocketDisconnect):
+                await ws.send_json({"type": "error", "message": str(exc.detail), "scope": "budget"})
+            return await ws.close(code=1008)
     await ws.accept()
-    user = digest(token)
-    auth_user, initial_snapshot = await asyncio.gather(
-        is_authenticated_ws(ws),
-        app.state.db.session(sessionId, user),
-    )
-    if auth_user is None or not initial_snapshot:
-        return await ws.close(code=1008)
 
     send_lock = asyncio.Lock()
 
@@ -651,6 +749,9 @@ async def voice_socket(ws: WebSocket, sessionId: str):
                 await harness.handle_binary_audio(chunk)
 
     audio_task = asyncio.create_task(_pump_audio())
+    bin_tokens = VOICE_BIN_BURST
+    bin_last = monotonic()
+    bin_warned = False
     try:
         while True:
             packet = await ws.receive()
@@ -660,6 +761,17 @@ async def voice_socket(ws: WebSocket, sessionId: str):
             if raw_bytes is not None:
                 if len(raw_bytes) > MAX_FRAME:
                     return await ws.close(code=1009)
+                now = monotonic()
+                bin_tokens = min(
+                    VOICE_BIN_BURST, bin_tokens + (now - bin_last) * VOICE_BIN_RATE_PER_SEC
+                )
+                bin_last = now
+                if bin_tokens < 1.0:
+                    if not bin_warned:
+                        logger.warning("Dropping excessive voice binary frames for %s", sessionId)
+                        bin_warned = True
+                    continue
+                bin_tokens -= 1.0
                 if audio_queue.full():
                     with suppress(asyncio.QueueEmpty):
                         audio_queue.get_nowait()
@@ -671,15 +783,38 @@ async def voice_socket(ws: WebSocket, sessionId: str):
             if len(raw_text) > MAX_FRAME:
                 return await ws.close(code=1009)
             try:
-                limit(("socket", user), 240)
                 data = json.loads(raw_text, parse_constant=invalid_number)
                 if not isinstance(data, dict):
                     raise ValueError()
+                if data.get("type") == "playback_progress":
+                    limit(("voice_progress", user), 1200)
+                else:
+                    limit(("socket", user), 240)
                 if data.get("type") == "sync_snapshot" and isinstance(data.get("snapshot"), dict):
                     snap = Snapshot.model_validate(data["snapshot"])
                     if snap.sessionId == sessionId:
                         harness.apply_client_snapshot(snap)
                     continue
+                if data.get("type") == "text_input":
+                    raw_msg = str(data.get("text") or "")
+                    if len(raw_msg) > MAX_VOICE_TEXT_CHARS:
+                        await safe_send_json(
+                            {
+                                "type": "error",
+                                "message": f"Message must be {MAX_VOICE_TEXT_CHARS} characters or fewer.",
+                                "scope": "input",
+                            }
+                        )
+                        continue
+                    limit(("turn", user), 120)
+                    if live_voice and raw_msg.strip():
+                        try:
+                            await _charge_sarvam_spend("voice-turn", 0.5, guest_id)
+                        except HTTPException as exc:
+                            await safe_send_json(
+                                {"type": "error", "message": str(exc.detail), "scope": "budget"}
+                            )
+                            continue
                 await harness.handle_client_message(data)
             except HTTPException:
                 return await ws.close(code=1008)
@@ -708,7 +843,9 @@ async def voice(request: Request, user: Owner):
 
 
 @app.post("/api/voice/speak")
-async def speak(body: Speech, ai=Depends(voice)):
+async def speak(request: Request, body: Speech, user: Owner, ai=Depends(voice)):
+    guest_id = _guest_id_from_auth(getattr(request.state, "auth_user", None), user)
+    charge = await _charge_sarvam_spend("bulbul", 0.25, guest_id)
     try:
         result = await ai.text_to_speech.convert(
             text=body.text,
@@ -720,7 +857,9 @@ async def speak(body: Speech, ai=Depends(voice)):
             request_options={"max_retries": 0},
         )
         return Response(base64.b64decode(result.audios[0], validate=True), media_type="audio/wav")
-    except Exception:
+    except Exception as exc:
+        if not isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+            await _refund_sarvam_spend(charge)
         raise HTTPException(502, "Voice playback unavailable.") from None
 
 

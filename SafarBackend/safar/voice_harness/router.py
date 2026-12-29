@@ -40,10 +40,14 @@ _DEEP_WORK_RE = re.compile(
     r"schedule|flight|flights|hotel|hotels|train|trains|bus|buses|cab|cabs|stay|stays|ticket|"
     r"tickets|fare|fares|price|prices|cost|cheaper|cheapest|fastest|quickest|refresh|latest|"
     r"real[- ]?time|live|route|weather|multi-day|\d+[- ]day|trip to|go to|take me to|visit|"
-    r"switch to|change to|move to|make that|add|remove|show|open|explore|map|journal|undo|book|"
-    r"preview|relax|friends|travellers|rupees|₹|days|pack|packing|cover|sort|highlight|recommend|"
-    r"suggest|where should|focus|zoom|pin|pick|choose|select|"
+    r"switch to|change to|move to|make that|explore|map|journal|undo|packing|"
     r"jana hai|jaana hai|chalna hai|ghumne|ghoomne|banao|dikhao|badlo|hatao|sasta|mausam)\b"
+    r"|\bbook\s+(?:a|the|my|this|that|it|now|flight|flights|hotel|hotels|train|trains|bus|buses|cab|cabs|stay|stays|ticket|tickets)\b"
+    r"|\bshow\s+(?:me\s+)?(?:the|my|a|all|some|cheapest|fastest|flights?|hotels?|trains?|buses|stays?|tickets?|map|route|itinerary|journal|budget|weather|options?|explore)\b"
+    r"|\b(?:add|remove|open|sort|highlight|focus|zoom|pin|pick|choose|select|change|update|adjust|preview)\s+(?:a|the|my|this|that|it|stop|day|card|map|view|explore|tickets?|stays?|itinerary|journal|cover|cheapest|fastest|hotel|flight|train|bus|cab|booking|route|budget|travellers|days)\b"
+    r"|\b(?:recommend|suggest|where should)\s+(?:we|i|a|some|the|hotels?|stays?|places?|destinations?|go|stay|visit|eat)\b"
+    r"|\b\d+\s*(?:rupees?|rs\.?|inr|days?|nights?|friends?|travellers?)\b"
+    r"|₹\s*\d"
     r"|(?:मौसम|होटल|टिकट|बस|ट्रेन|फ्लाइट|बजट|रुपये|जाना|बनाओ|दिखाओ|सस्ता|नक्शा|यात्रा"
     r"|আবহাওয়া|হোটেল|টিকিট|বাস|ট্রেন|ফ্লাইট|ভ্রমণ|মানচিত্র"
     r"|வானிலை|ஹோட்டல்|டிக்கெட்|பேருந்து|ரயில்|விமானம்|பயணம்|வரைபடம்"
@@ -165,7 +169,12 @@ async def route_utterance(
     if resp.status_code >= 400:
         raise RuntimeError(f"sarvam-prism returned HTTP {resp.status_code}")
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError("sarvam-prism returned invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("sarvam-prism returned unexpected payload")
     answers = data.get("answers") or data.get("results") or data
     gate = answers.get("gate") if isinstance(answers, dict) else answers
     if not isinstance(gate, dict):

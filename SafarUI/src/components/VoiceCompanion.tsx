@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import type { CompanionState } from '../types/trip';
 
@@ -39,6 +39,9 @@ export function VoiceCompanion({
   ariaLabel,
 }: VoiceCompanionProps) {
   const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const uid = useId().replace(/:/g, '');
+  const coreFillId = `glass-core-fill-${uid}`;
+  const specularId = `glass-specular-${uid}`;
   const [needleAngle, setNeedleAngle] = useState(28);
   const [waveTick, setWaveTick] = useState(0);
 
@@ -126,12 +129,12 @@ export function VoiceCompanion({
     >
       <svg viewBox="0 0 120 120" className="h-full w-full overflow-visible" aria-hidden="true">
         <defs>
-          <radialGradient id="glass-core-fill" cx="35%" cy="28%" r="72%">
+          <radialGradient id={coreFillId} cx="35%" cy="28%" r="72%">
             <stop offset="0%" stopColor="var(--color-canvas)" stopOpacity="0.96" />
             <stop offset="68%" stopColor="var(--color-surface)" stopOpacity="0.72" />
             <stop offset="100%" stopColor="var(--color-border)" stopOpacity="0.6" />
           </radialGradient>
-          <linearGradient id="glass-specular" x1="20%" y1="5%" x2="80%" y2="85%">
+          <linearGradient id={specularId} x1="20%" y1="5%" x2="80%" y2="85%">
             <stop offset="0%" stopColor="var(--color-canvas)" stopOpacity="0.95" />
             <stop offset="42%" stopColor="var(--color-canvas)" stopOpacity="0.18" />
             <stop offset="100%" stopColor="var(--color-canvas)" stopOpacity="0" />
@@ -161,7 +164,7 @@ export function VoiceCompanion({
         {/* Inner fluid frosted membrane */}
         <motion.path
           d="M60 19 C82 19, 100 36, 101 59 C101 82, 83 101, 59 101 C37 101, 19 82, 19 60 C19 37, 38 19, 60 19 Z"
-          fill="url(#glass-core-fill)"
+          fill={`url(#${coreFillId})`}
           stroke="var(--color-border-strong)"
           strokeWidth={size === 'hero' ? '1' : '1.4'}
           animate={{
@@ -174,7 +177,7 @@ export function VoiceCompanion({
         {/* Specular upper glass reflection crescent */}
         <path
           d="M27 45 C32 28, 49 20, 69 22 C79 23, 86 28, 91 35 C78 27, 56 26, 40 36 C33 40, 29 44, 27 45 Z"
-          fill="url(#glass-specular)"
+          fill={`url(#${specularId})`}
         />
 
         {/* Voice-reactive acoustic ticks */}

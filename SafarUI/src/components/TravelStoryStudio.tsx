@@ -85,6 +85,16 @@ export function TravelStoryStudio({
   const recorderRef = useRef<ActiveClipRecorder | null>(null);
   const recTimerRef = useRef<number | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const activeDubJobRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeDubJobRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     setNarrationLang(language);
@@ -96,6 +106,11 @@ export function TravelStoryStudio({
       if (recTimerRef.current) window.clearInterval(recTimerRef.current);
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
       recorderRef.current?.cancel();
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
       if (narrationAudioUrl) URL.revokeObjectURL(narrationAudioUrl);
     };
   }, [narrationAudioUrl]);
@@ -201,11 +216,19 @@ export function TravelStoryStudio({
       return;
     }
     if (narrationAudioUrl) URL.revokeObjectURL(narrationAudioUrl);
-    const byteChars = atob(res.data.audio_b64);
+    let byteChars: string;
+    try {
+      const cleanB64 = res.data.audio_b64.replace(/^data:[^,]+,/, '').replace(/\s+/g, '');
+      byteChars = atob(cleanB64);
+    } catch {
+      setCloneError('Could not decode narrated audio response.');
+      return;
+    }
     const byteNums = new Uint8Array(byteChars.length);
     for (let i = 0; i < byteChars.length; i += 1) {
       byteNums[i] = byteChars.charCodeAt(i);
     }
+    if (!mountedRef.current) return;
     const blob = new Blob([byteNums], { type: res.data.content_type || 'audio/wav' });
     setNarrationAudioUrl(URL.createObjectURL(blob));
   };
@@ -223,21 +246,42 @@ export function TravelStoryStudio({
       durationSeconds: durationSec,
       confirmCost,
     });
+    if (!mountedRef.current) return;
     setStartingDub(false);
     if (!res.ok) {
       setDubError(res.error);
       return;
     }
-    setDubJobId(res.data.job_id);
+    const jobId = res.data.job_id;
+    activeDubJobRef.current = jobId;
+    setDubJobId(jobId);
     if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+    let consecutiveErrors = 0;
+    const stopPolling = () => {
+      if (pollTimerRef.current) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
     const pollOnce = async () => {
-      const st = await pollDubJob(res.data.job_id);
+      if (!mountedRef.current || activeDubJobRef.current !== jobId) {
+        stopPolling();
+        return;
+      }
+      const st = await pollDubJob(jobId);
+      if (!mountedRef.current || activeDubJobRef.current !== jobId) return;
       if (st.ok) {
+        consecutiveErrors = 0;
         setDubStatus(st.data);
         if (['completed', 'done', 'failed', 'error'].includes(st.data.status.toLowerCase())) {
-          if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
-          pollTimerRef.current = null;
+          stopPolling();
         }
+        return;
+      }
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 3) {
+        stopPolling();
+        setDubError(st.error || 'Could not check dubbing job status. Please retry.');
       }
     };
     void pollOnce();

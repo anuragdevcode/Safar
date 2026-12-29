@@ -22,11 +22,45 @@ export class SafarWsClient {
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private manuallyClosed = false;
+  private readonly onOnline = () => {
+    if (!this.manuallyClosed) {
+      this.reconnectAttempts = 0;
+      if (this.reconnectTimer) {
+        window.clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.connect();
+    }
+  };
+  private readonly onOffline = () => {
+    if (this.reconnectTimer) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (!this.manuallyClosed) {
+      useSafarStore.getState().patchAgent({ connectionStatus: 'disconnected' });
+    }
+  };
+  private networkListenersBound = false;
 
   constructor(options: WsClientOptions) {
     this.url = options.url;
     this.sessionId = options.sessionId;
     this.maxReconnectAttempts = options.maxReconnectAttempts ?? 5;
+  }
+
+  private bindNetworkListeners(): void {
+    if (this.networkListenersBound || typeof window === 'undefined') return;
+    window.addEventListener('online', this.onOnline);
+    window.addEventListener('offline', this.onOffline);
+    this.networkListenersBound = true;
+  }
+
+  private unbindNetworkListeners(): void {
+    if (!this.networkListenersBound || typeof window === 'undefined') return;
+    window.removeEventListener('online', this.onOnline);
+    window.removeEventListener('offline', this.onOffline);
+    this.networkListenersBound = false;
   }
 
   connect(): void {
@@ -35,6 +69,11 @@ export class SafarWsClient {
     }
 
     this.manuallyClosed = false;
+    this.bindNetworkListeners();
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      useSafarStore.getState().patchAgent({ connectionStatus: 'disconnected' });
+      return;
+    }
     const store = useSafarStore.getState();
     store.patchAgent({ connectionStatus: 'connecting' });
 
@@ -119,6 +158,7 @@ export class SafarWsClient {
 
   disconnect(): void {
     this.manuallyClosed = true;
+    this.unbindNetworkListeners();
     this.stopHeartbeat();
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
@@ -145,20 +185,42 @@ export class SafarWsClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      useSafarStore.getState().patchAgent({ connectionStatus: 'error' });
+    if (this.manuallyClosed) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      useSafarStore.getState().patchAgent({ connectionStatus: 'disconnected' });
       return;
     }
-    const delay = Math.min(12000, 800 * 2 ** this.reconnectAttempts);
+    const fastPhase = this.reconnectAttempts < this.maxReconnectAttempts;
+    const expStep = Math.min(this.reconnectAttempts, 6);
+    const delay = fastPhase ? Math.min(12000, 800 * 2 ** expStep) : 30000;
     this.reconnectAttempts += 1;
-    useSafarStore.getState().patchAgent({ connectionStatus: 'connecting' });
+    useSafarStore.getState().patchAgent({
+      connectionStatus: fastPhase ? 'connecting' : 'error',
+    });
+    if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = window.setTimeout(() => this.connect(), delay);
   }
 }
 
-const configuredWs =
-  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
-    ?.VITE_SAFAR_WS_URL ?? window.location.origin.replace(/^http/, 'ws') + '/ws/safar';
+export function resolveWsUrl(
+  env?: Record<string, string | undefined>,
+  locationOrigin: string = window.location.origin,
+): string {
+  if (env?.VITE_SAFAR_WS_URL) return env.VITE_SAFAR_WS_URL;
+  let baseOrigin = locationOrigin;
+  if (env?.VITE_SAFAR_API_URL) {
+    try {
+      baseOrigin = new URL(env.VITE_SAFAR_API_URL).origin;
+    } catch {
+      baseOrigin = locationOrigin;
+    }
+  }
+  return baseOrigin.replace(/^http/, 'ws') + '/ws/safar';
+}
+
+const configuredWs = resolveWsUrl(
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env,
+);
 
 export function createConfiguredWsClient(sessionId: string): SafarWsClient | null {
   return configuredWs ? new SafarWsClient({ url: configuredWs, sessionId }) : null;

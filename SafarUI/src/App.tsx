@@ -131,17 +131,28 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
   const voiceSupported = useMemo(() => isVoiceRecognitionSupported(), []);
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
   const [mapDayFilter, setMapDayFilter] = useState<number | 'all'>('all');
+  const [selectedTransportId, setSelectedTransportId] = useState<string | null>(null);
   const [analyzingPhoto, setAnalyzingPhoto] = useState(false);
   const [sarvamHealth, setSarvamHealth] = useState<SarvamHealthPayload | null>(initialHealth);
   const [sarvamDrawerOpen, setSarvamDrawerOpen] = useState(false);
   const [docImportOpen, setDocImportOpen] = useState(false);
   const inspirationReqRef = useRef(0);
+  const mountedRef = useRef(true);
   const coworkScrollCleanupRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => () => {
-    coworkScrollCleanupRef.current?.();
-    coworkScrollCleanupRef.current = null;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      inspirationReqRef.current += 1;
+      coworkScrollCleanupRef.current?.();
+      coworkScrollCleanupRef.current = null;
+    };
   }, []);
+
+  useEffect(() => {
+    setSelectedTransportId(null);
+  }, [trip.destinationId]);
 
   useEffect(() => {
     setSarvamHealth(initialHealth);
@@ -203,11 +214,21 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
   const activeTransport = useMemo(() => {
     if (!destination) return null;
     return (
+      (selectedTransportId
+        ? activeTransportOptions.find(
+            (t) =>
+              t.id === selectedTransportId &&
+              t.mode === trip.transportMode &&
+              t.available !== false
+          )
+        : undefined) ??
+      activeTransportOptions.find((t) => t.mode === trip.transportMode && t.available !== false) ??
+      activeTransportOptions.find((t) => t.available !== false) ??
       activeTransportOptions.find((t) => t.mode === trip.transportMode) ??
       activeTransportOptions[0] ??
       getSelectedTransport(trip, destination)
     );
-  }, [destination, activeTransportOptions, trip]);
+  }, [destination, activeTransportOptions, selectedTransportId, trip]);
 
   const activeStay = useMemo(() => {
     if (!destination) return null;
@@ -255,17 +276,19 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
     if (inspirationPhoto) URL.revokeObjectURL(inspirationPhoto);
   }, [inspirationPhoto]);
 
-  // Keyboard escape closes drawers or stops listening
+  // Keyboard escape closes drawers/modals or stops listening
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (ui.openDrawer) patchUi({ openDrawer: null });
+        if (docImportOpen) return;
+        if (sarvamDrawerOpen) setSarvamDrawerOpen(false);
+        else if (ui.openDrawer) patchUi({ openDrawer: null });
         else endVoice();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [ui.openDrawer, patchUi, endVoice]);
+  }, [docImportOpen, sarvamDrawerOpen, ui.openDrawer, patchUi, endVoice]);
 
   const handleUserMessage = useCallback(
     (text: string, source: 'text' | 'action' = 'text') => {
@@ -326,7 +349,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
       void (async () => {
         try {
           const res = await analyzeInspirationImage(file);
-          if (reqId !== inspirationReqRef.current) {
+          if (!mountedRef.current || reqId !== inspirationReqRef.current) {
             URL.revokeObjectURL(previewUrl);
             return;
           }
@@ -586,6 +609,7 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
     trip.phase,
     trip.origin,
     trip.month,
+    trip.days,
     trip.transportMode,
     candidateDestinations,
     destination,
@@ -708,6 +732,18 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
         bookingItem.notes || '',
       ].filter(Boolean);
       const timeMatch = bookingItem.start_datetime?.match(/\b(\d{1,2}:\d{2})\b/);
+      const rawTime = timeMatch ? timeMatch[1].padStart(5, '0') : '09:00';
+      const stopTime = /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(rawTime) ? rawTime : '09:00';
+      const dateMatch = bookingItem.start_datetime?.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+      let stopDay = 1;
+      if (dateMatch && trip.startDate) {
+        const startMs = Date.parse(`${trip.startDate}T00:00:00Z`);
+        const itemMs = Date.parse(`${dateMatch[1]}T00:00:00Z`);
+        if (Number.isFinite(startMs) && Number.isFinite(itemMs)) {
+          const offset = Math.round((itemMs - startMs) / 86_400_000) + 1;
+          stopDay = Math.max(1, Math.min(Math.max(1, trip.days), offset));
+        }
+      }
       const amount = typeof bookingItem.amount_inr === 'number' && bookingItem.amount_inr > 0
         ? Math.round(bookingItem.amount_inr / Math.max(1, trip.travellers))
         : 0;
@@ -738,8 +774,8 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
           operation: 'add',
           item: {
             id: `doc_${Date.now().toString(36)}`,
-            day: 1,
-            time: timeMatch ? timeMatch[1].padStart(5, '0') : '10:00',
+            day: stopDay,
+            time: stopTime,
             title: titleParts.join(' · ').slice(0, 90),
             area: bookingItem.destination || targetDest?.name || 'Imported',
             note: noteParts.join(' · ').slice(0, 260) || 'Imported via Sarvam Document AI',
@@ -754,10 +790,10 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
         'document-ai',
       );
       patchUi({
-        errorBanner: `Added "${titleParts.join(' · ')}" from Document AI to Day 1 of your itinerary.`,
+        errorBanner: `Added "${titleParts.join(' · ')}" from Document AI to Day ${stopDay} of your itinerary.`,
       });
     },
-    [destination, candidateDestinations, destinationCatalog, trip.travellers, trip.origin, commitTrip, patchUi],
+    [destination, candidateDestinations, destinationCatalog, trip.travellers, trip.origin, trip.startDate, trip.days, commitTrip, patchUi],
   );
 
   const renderCompanionDock = (centered = false) => (
@@ -1079,6 +1115,37 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                             Curated catalog estimates use Delhi examples. Ask Safar to research live routes from {trip.origin} or verify separately.
                           </p>
                         )}
+                        {ui.errorBanner && (
+                          <div
+                            role="status"
+                            className="flex items-start justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-3.5 py-2.5 text-[0.8125rem] text-[var(--color-warning)]"
+                          >
+                            <span>{ui.errorBanner}</span>
+                            <button
+                              type="button"
+                              onClick={() => patchUi({ errorBanner: null })}
+                              className="font-medium underline"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        )}
+                        {(trip.view !== 'tickets' ||
+                          research.transportStatus === 'loading' ||
+                          !destination ||
+                          !activeTransport) && (
+                          <BookingPreviewPanel
+                            status={booking.status}
+                            preview={booking.preview}
+                            bookingRef={booking.bookingRef}
+                            error={booking.error}
+                            pendingConfirmation={ui.pendingConfirmation}
+                            onConfirm={handleConfirmBooking}
+                            onReject={handleRejectConfirmation}
+                            onRetry={handleRequestBookingPreview}
+                            onDismiss={dismissBooking}
+                          />
+                        )}
                         {trip.view === 'tickets' ? (
                           <Suspense fallback={<TicketsViewSkeleton />}>
                             <TicketsView
@@ -1095,8 +1162,14 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                               loading={research.transportStatus === 'loading'}
                               refreshing={agent.isResearching && research.transportStatus === 'partial'}
                               onSelectMode={(mode) => {
+                                setSelectedTransportId(null);
                                 void runUiAction('showTransportOptions', { selectedMode: mode }, 'user');
                                 void emitUserIntent('user.transport.select', { mode });
+                              }}
+                              onSelectOption={(opt) => {
+                                setSelectedTransportId(opt.id);
+                                void runUiAction('showTransportOptions', { selectedMode: opt.mode }, 'user');
+                                void emitUserIntent('user.transport.select', { mode: opt.mode });
                               }}
                               onRequestBookingPreview={handleRequestBookingPreview}
                               onConfirmBooking={handleConfirmBooking}
@@ -1181,49 +1254,9 @@ export default function App({ initialHealth = null, isGuestUser = false }: AppPr
                               }
                             />
                           </Suspense>
-                          <BookingPreviewPanel
-                            status={booking.status}
-                            preview={booking.preview}
-                            bookingRef={booking.bookingRef}
-                            error={booking.error}
-                            pendingConfirmation={ui.pendingConfirmation}
-                            onConfirm={handleConfirmBooking}
-                            onReject={handleRejectConfirmation}
-                            onRetry={handleRequestBookingPreview}
-                            onDismiss={dismissBooking}
-                          />
                         </motion.div>
                       ) : trip.view === 'map' ? null : (
                         <>
-
-                        {ui.errorBanner && (
-                          <div
-                            role="status"
-                            className="flex items-start justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-warning-soft)] px-3.5 py-2.5 text-[0.8125rem] text-[var(--color-warning)]"
-                          >
-                            <span>{ui.errorBanner}</span>
-                            <button
-                              type="button"
-                              onClick={() => patchUi({ errorBanner: null })}
-                              className="font-medium underline"
-                            >
-                              Dismiss
-                            </button>
-                          </div>
-                        )}
-
-                        {/* Safety-gated booking preview & confirmation surface */}
-                        <BookingPreviewPanel
-                          status={booking.status}
-                          preview={booking.preview}
-                          bookingRef={booking.bookingRef}
-                          error={booking.error}
-                          pendingConfirmation={ui.pendingConfirmation}
-                          onConfirm={handleConfirmBooking}
-                          onReject={handleRejectConfirmation}
-                          onRetry={handleRequestBookingPreview}
-                          onDismiss={dismissBooking}
-                        />
 
                         {trip.pendingInspiration && destination && (
                           <div className="flex flex-wrap items-center gap-4 rounded-[var(--radius-lg)] border border-[var(--color-accent)]/60 bg-[var(--color-paper-raised)] p-3.5">

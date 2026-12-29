@@ -45,12 +45,26 @@ export class SafarApiClient {
   ): Promise<ApiResponse<T>> {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), this.timeoutMs);
+    const parentSignal = init.signal;
+    const onParentAbort = () => controller.abort();
+    let requestSignal: AbortSignal = controller.signal;
+    if (parentSignal) {
+      if (typeof AbortSignal.any === 'function') {
+        requestSignal = AbortSignal.any([controller.signal, parentSignal]);
+      } else if (parentSignal.aborted) {
+        controller.abort();
+      } else {
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    const method = (init.method ?? 'GET').toUpperCase();
+    const canRetry = method === 'GET' || method === 'HEAD' || method === 'PUT' || method === 'DELETE';
 
     try {
       const res = await fetch(`${this.baseUrl}${path}`, {
         credentials: 'include',
         ...init,
-        signal: init.signal ?? controller.signal,
+        signal: requestSignal,
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
@@ -63,7 +77,7 @@ export class SafarApiClient {
           window.dispatchEvent(new CustomEvent('safar:unauthorized'));
         }
         const text = await res.text().catch(() => '');
-        if (attempt < this.retries && res.status >= 500) {
+        if (canRetry && attempt < this.retries && res.status >= 500) {
           return this.request<T>(path, init, attempt + 1);
         }
         return {
@@ -73,13 +87,20 @@ export class SafarApiClient {
         };
       }
 
-      const data = (await res.json()) as T;
+      if (res.status === 204 || res.status === 205 || res.headers.get('content-length') === '0') {
+        return { ok: true, status: res.status, data: undefined as T };
+      }
+      const raw = await res.text();
+      if (!raw.trim()) {
+        return { ok: true, status: res.status, data: undefined as T };
+      }
+      const data = JSON.parse(raw) as T;
       return { ok: true, status: res.status, data };
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return { ok: false, status: 499, error: 'Request cancelled or timed out.' };
       }
-      if (attempt < this.retries) {
+      if (canRetry && attempt < this.retries) {
         return this.request<T>(path, init, attempt + 1);
       }
       return {
@@ -89,6 +110,7 @@ export class SafarApiClient {
       };
     } finally {
       window.clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
     }
   }
 

@@ -28,8 +28,8 @@ export function getSelectedTransport(
   if (options.length === 0) return null;
   return (
     options.find((t) => t.mode === trip.transportMode && t.available !== false) ??
-    options.find((t) => t.mode === trip.transportMode) ??
     options.find((t) => t.available !== false) ??
+    options.find((t) => t.mode === trip.transportMode) ??
     options[0]
   );
 }
@@ -48,7 +48,14 @@ export function isOvernightTransit(transport: TransportOption | null): boolean {
   const dep = transport.departure ?? '';
   const arr = transport.arrival ?? '';
   if (!/^\d{2}:\d{2}$/.test(dep) || !/^\d{2}:\d{2}$/.test(arr)) return false;
-  return dep >= '20:00' && arr < dep;
+  const durRaw = (transport.duration ?? '').toLowerCase();
+  let durSum = 0;
+  for (const m of durRaw.matchAll(/(\d+(?:\.\d+)?)\s*([hm])/g)) {
+    durSum += Number(m[1]) * (m[2] === 'h' ? 60 : 1);
+  }
+  const durMin = Math.round(durSum);
+  const earlyLongOvernight = dep >= '18:00' && durMin >= 8 * 60;
+  return arr < dep && (dep >= '20:00' || earlyLongOvernight);
 }
 
 export function getNights(trip: TripState, transport: TransportOption | null): number {

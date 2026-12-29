@@ -449,26 +449,45 @@ export function SafarMap({
   const handleRecenter = () => {
     const map = mapRef.current;
     if (!map) return;
+    const validPts = (raw: [number, number][]) =>
+      raw.filter(([lat, lng]) => Number.isFinite(lat) && Number.isFinite(lng));
+    const flyPts = (raw: [number, number][], pad: number, singleZoom: number) => {
+      const pts = validPts(raw);
+      if (pts.length === 0) {
+        map.flyTo(INDIA_CENTER, 4, { duration: 0.6 });
+        return;
+      }
+      if (pts.length === 1) {
+        map.flyTo(pts[0], singleZoom, { duration: 0.6 });
+        return;
+      }
+      const bounds = L.latLngBounds(pts).pad(pad);
+      if (bounds.isValid()) map.flyToBounds(bounds, { duration: 0.6 });
+    };
     if (!destination) {
       if (candidateDestinations.length > 0) {
-        const pts = candidateDestinations.map((d) => [d.coords.lat, d.coords.lng] as [number, number]);
-        if (pts.length === 1) map.flyTo(pts[0], 8, { duration: 0.6 });
-        else map.flyToBounds(L.latLngBounds(pts).pad(0.24), { duration: 0.6 });
+        flyPts(
+          candidateDestinations.map((d) => [d.coords.lat, d.coords.lng] as [number, number]),
+          0.24,
+          8,
+        );
       } else {
         map.flyTo(INDIA_CENTER, 4, { duration: 0.6 });
       }
     } else if (showRoute && activeTransport && activeTransport.routePoints.length > 1) {
-      const bounds = L.latLngBounds(
-        activeTransport.routePoints.map((p) => [p.lat, p.lng] as [number, number])
+      flyPts(
+        activeTransport.routePoints.map((p) => [p.lat, p.lng] as [number, number]),
+        0.24,
+        11,
       );
-      map.flyToBounds(bounds.pad(0.24), { duration: 0.6 });
     } else if (experiences.length > 0) {
-      const bounds = L.latLngBounds(
-        experiences.map((e) => [e.coords.lat, e.coords.lng] as [number, number])
+      flyPts(
+        experiences.map((e) => [e.coords.lat, e.coords.lng] as [number, number]),
+        0.26,
+        12,
       );
-      map.flyToBounds(bounds.pad(0.26), { duration: 0.6 });
     } else {
-      map.flyTo([destination.coords.lat, destination.coords.lng], 11, { duration: 0.6 });
+      flyPts([[destination.coords.lat, destination.coords.lng]], 0.24, 11);
     }
   };
 

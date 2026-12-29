@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from . import spend_guard
 from .config import llm_model, tts_model, tts_speaker
 from .languages import (
     LANGUAGE_BY_CODE,
@@ -113,6 +115,50 @@ def _http_client(request: Request) -> httpx.AsyncClient | None:
 def _has_sarvam(request: Request) -> bool:
     return bool(getattr(request.app.state, "ai", None)) and bool(
         os.getenv("SARVAM_API_KEY", "").strip()
+    )
+
+
+def _guest_id_from_request(request: Request) -> str | None:
+    user = getattr(request.state, "auth_user", None)
+    if isinstance(user, dict) and (user.get("role") == "guest" or user.get("isGuest")):
+        return str(user.get("id") or "guest")
+    if isinstance(user, dict) and user.get("id"):
+        return None
+    ws_tok = request.cookies.get("safar_workspace", "").strip()
+    if ws_tok:
+        return f"ws:{hashlib.sha256(ws_tok.encode('utf-8')).hexdigest()[:16]}"
+    return None
+
+
+async def _charge_spend(request: Request, bucket: str, cost_inr: float) -> dict[str, Any]:
+    allowed, info = await asyncio.to_thread(
+        spend_guard.check_and_record,
+        bucket,
+        cost_inr,
+        guest_id=_guest_id_from_request(request),
+    )
+    if not allowed:
+        if info.get("reason") == "guest_daily_limit_exceeded":
+            raise HTTPException(
+                429,
+                f"Daily guest quota reached ({info['guest_daily_limit']} calls/day). Try again tomorrow or sign in.",
+            )
+        raise HTTPException(
+            429,
+            f"Daily Sarvam demo budget reached (₹{info['daily_budget_inr']:.2f}/day). Resets at 00:00 UTC.",
+        )
+    return info
+
+
+async def _refund_spend(charge: dict[str, Any] | None) -> None:
+    if not charge:
+        return
+    await asyncio.to_thread(
+        spend_guard.refund,
+        charge["bucket"],
+        charge["cost_inr"],
+        charge.get("guest_id"),
+        day=charge.get("day"),
     )
 
 
@@ -361,6 +407,7 @@ async def translate_journal_payload(
     if client is None:
         raise HTTPException(503, "HTTP client unavailable for translation.")
 
+    charge = await _charge_spend(request, "mayura-translate", 0.5)
     model = translate_model()
     effective_source = body.sourceLanguage or "auto"
     entries: list[tuple[str, str]] = []
@@ -470,11 +517,14 @@ async def translate_journal_payload(
                 results = await asyncio.gather(*(translate_single(text) for _, text in batch))
                 for (key, _), value in zip(batch, results, strict=True):
                     translated_map[key] = value
-    except HTTPException:
+    except HTTPException as exc:
+        if api_calls == 0 or exc.status_code != 504:
+            await _refund_spend(charge)
         raise
     except httpx.TimeoutException:
         raise HTTPException(504, "Translation timed out. Please retry.") from None
     except httpx.HTTPError:
+        await _refund_spend(charge)
         raise HTTPException(502, "Translation service unreachable.") from None
 
     latency_ms = round((perf_counter() - started) * 1000)
@@ -678,6 +728,7 @@ async def analyze_inspiration_image(
             message="Sarvam Vision HTTP client unavailable; matched filename only.",
         )
 
+    charge = await _charge_spend(request, "token-factory", 0.5)
     model = vision_model()
     catalog_summary = ", ".join(f"{dest_id} ({info['name']})" for dest_id, info in PLACES.items())
     payload: dict[str, Any] = {
@@ -736,6 +787,7 @@ async def analyze_inspiration_image(
             message="Sarvam Vision timed out; matched filename only.",
         )
     except httpx.HTTPError:
+        await _refund_spend(charge)
         return _fallback_analysis(
             filename=safe_name,
             mime_type=mime_type,
@@ -745,6 +797,7 @@ async def analyze_inspiration_image(
         )
 
     if resp.status_code >= 400:
+        await _refund_spend(charge)
         reason = (
             "credits exhausted (HTTP 402)"
             if resp.status_code == 402
@@ -978,6 +1031,7 @@ async def synthesize_recap_audio(
         )
 
     ai = request.app.state.ai
+    charge = await _charge_spend(request, "recap-audio", 0.5)
     script, script_source, tts_lang = await _generate_recap_script(ai, body)
     speaker = speaker_for_language(tts_lang, default_en_speaker=tts_speaker())
     model_name = tts_model()
@@ -996,8 +1050,10 @@ async def synthesize_recap_audio(
             raise HTTPException(502, "Voice recap returned no audio.")
         wav_bytes = base64.b64decode(audios[0], validate=True)
     except HTTPException:
+        await _refund_spend(charge)
         raise
     except Exception as exc:
+        await _refund_spend(charge)
         logger.warning("Recap TTS failed (%s)", type(exc).__name__)
         status_code = getattr(exc, "status_code", None)
         if status_code == 402:

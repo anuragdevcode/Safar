@@ -1370,3 +1370,217 @@ def test_cowork_uses_live_snapshot_budget_and_flags_contradictions():
     assert 5610 in data["numeric_check"]["unverified_amounts"]
     assert data["numeric_check"]["budget_contradiction"] is True
 
+
+def test_spend_guard_engine_mode_and_refund(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+
+    monkeypatch.setenv("SARVAM_DAILY_BUDGET_INR", "5.0")
+    monkeypatch.setenv("GUEST_DAILY_LIMIT", "2")
+    engine = create_engine(f"sqlite:///{tmp_path}/shared.sqlite")
+    try:
+        g1 = SpendGuard(engine=engine)
+        ok, info = g1.check_and_record("dictate", 3.0, guest_id="guest-e")
+        assert ok is True
+        assert info["spent_inr"] == 3.0
+        assert info["guest_calls"] == 1
+
+        # Restart simulation on same engine.
+        g2 = SpendGuard(engine=engine)
+        assert g2.get_spend_status()["spent_inr"] == 3.0
+        ok2, _ = g2.check_and_record("dictate", 2.5, guest_id="guest-e")
+        assert ok2 is False
+
+        # Refund restores both INR spend and guest call count.
+        g2.refund("dictate", 3.0, guest_id="guest-e", day=info["day"])
+        st = g2.get_spend_status()
+        assert st["spent_inr"] == 0.0
+        assert st["total_calls"] == 0
+        ok3, info3 = g2.check_and_record("dictate", 4.0, guest_id="guest-e")
+        assert ok3 is True
+        assert info3["guest_calls"] == 1
+
+        # Resource ownership works on engine mode too.
+        g2.record_resource_owner("voice", "v-1", "u-1")
+        assert g2.get_resource_owner("voice", "v-1") == "u-1"
+        assert g2.list_owned_resources("voice", "u-1") == {"v-1"}
+        g2.delete_resource_owner("voice", "v-1")
+        assert g2.get_resource_owner("voice", "v-1") is None
+    finally:
+        engine.dispose()
+
+
+def test_prevalidation_refund_nan_dub_and_pdf_page_count():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/dictate":
+            return httpx.Response(502, json={"error": "upstream down"})
+        if request.url.path == "/doc-ai/v1/job/extract":
+            return httpx.Response(200, json={"job_id": "doc_pages", "status": "pending"})
+        if request.url.path == "/doc-ai/v1/job/doc_pages/status":
+            return httpx.Response(200, json={"status": "completed"})
+        if request.url.path == "/doc-ai/v1/job/doc_pages/results":
+            return httpx.Response(200, json={"extracted": {"booking_type": "other"}, "markdown": "ok"})
+        return httpx.Response(404)
+
+    app = _make_app(httpx.MockTransport(handler))
+    with TestClient(app) as client:
+        client.cookies.set("safar_workspace", WORKSPACE_TOKEN)
+
+        # Invalid voice creation MUST NOT burn spend guard quota.
+        bad_voice = client.post(
+            "/api/content-studio/voices",
+            data={"name": "   ", "language": "en-IN"},
+            files={
+                "ref_audio": ("r.wav", b"", "audio/wav"),
+                "consent_audio": ("c.wav", b"", "audio/wav"),
+            },
+        )
+        assert bad_voice.status_code == 400
+        assert spend_guard.get_spend_status()["total_calls"] == 0
+        assert spend_guard.get_spend_status()["spent_inr"] == 0.0
+
+        # NaN duration_seconds MUST be rejected with 400 before charging.
+        nan_dub = client.post(
+            "/api/content-studio/dub",
+            data={"duration_seconds": "nan", "confirm_cost": "true"},
+            files={"file": ("clip.mp4", b"mp4bytes", "video/mp4")},
+        )
+        assert nan_dub.status_code == 400
+        assert spend_guard.get_spend_status()["total_calls"] == 0
+
+        # Upstream 502 on dictate MUST refund the provisional charge.
+        fail_dict = client.post(
+            "/api/dictate",
+            data={"language": "en-IN"},
+            files={"file": ("note.webm", b"audio", "audio/webm")},
+        )
+        assert fail_dict.status_code == 502
+        assert spend_guard.get_spend_status()["total_calls"] == 0
+        assert spend_guard.get_spend_status()["spent_inr"] == 0.0
+
+        # Multi-page PDF MUST be billed conservatively for >1 page, not hardcoded pages=1.
+        multi_pdf = b"%PDF-1.4\n1 0 obj << /Type /Pages /Count 5 >> endobj\n" + (
+            b"2 0 obj << /Type /Page >> endobj\n" * 5
+        )
+        doc = client.post(
+            "/api/documents/import",
+            data={"language": "en-IN", "mode": "basic", "strategy": "extract"},
+            files={"file": ("multi.pdf", multi_pdf, "application/pdf")},
+        )
+        assert doc.status_code == 200
+        assert doc.json()["cost_estimate_inr"] == 5.0
+        assert spend_guard.get_spend_status()["spent_inr"] == 5.0
+
+
+def test_mcp_translate_enforces_spend_guard(monkeypatch):
+    monkeypatch.setenv("SARVAM_DAILY_BUDGET_INR", "0.1")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("Should not call Sarvam translate when budget exceeded")
+
+    app = _make_app(httpx.MockTransport(handler))
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "translate_travel_phrase",
+                    "arguments": {"phrase": "hello", "target_language": "hi-IN"},
+                },
+            },
+        ).json()["result"]
+        assert res["isError"] is True
+
+
+def test_duration_parser_doc_idempotency_wav_dictate_and_cowork_lock():
+    import asyncio
+    import struct
+
+    # Decimal hours and spaced minutes.
+    assert sarvam_products._parse_duration_minutes("1.5h") == 90
+    assert sarvam_products._parse_duration_minutes("0.5h") == 30
+    assert sarvam_products._parse_duration_minutes("2.5 hours") == 150
+    assert sarvam_products._parse_duration_minutes("45 min") == 45
+
+    # Build a minimal uncompressed 32-second WAV (byte_rate=100, data_size=3200).
+    fmt_chunk = b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 100, 100, 1, 8)
+    data_chunk = b"data" + struct.pack("<I", 3200) + (b"\x00" * 3200)
+    wav_32s = b"RIFF" + struct.pack("<I", 4 + len(fmt_chunk) + len(data_chunk)) + b"WAVE" + fmt_chunk + data_chunk
+    assert sarvam_products.inspect_wav_duration_seconds(wav_32s) == 32.0
+
+    # Dictate rejects >30s WAV before charging spend guard; Document AI rejects extensionless
+    # non-document MIME and includes language in Idempotency-Key.
+    seen_doc_idem: list[str] = []
+    create_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal create_calls
+        if request.url.path == "/doc-ai/v1/job/extract":
+            seen_doc_idem.append(request.headers["idempotency-key"])
+            return httpx.Response(200, json={"job_id": "d1", "status": "completed"})
+        if request.url.path == "/doc-ai/v1/job/d1/status":
+            return httpx.Response(200, json={"status": "completed"})
+        if request.url.path == "/doc-ai/v1/job/d1/results":
+            return httpx.Response(200, json={"extracted": {}, "markdown": "ok"})
+        if request.url.path == "/v2/agents" and request.method == "GET":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/v2/agents" and request.method == "POST":
+            create_calls += 1
+            return httpx.Response(201, json={"id": "ag_once", "liveVersion": 1})
+        return httpx.Response(404)
+
+    app = _make_app(httpx.MockTransport(handler))
+    with TestClient(app) as client:
+        client.cookies.set("safar_workspace", WORKSPACE_TOKEN)
+        assert (
+            client.post(
+                "/api/dictate",
+                data={"language": "en-IN"},
+                files={"file": ("long.wav", wav_32s, "audio/wav")},
+            ).status_code
+            == 400
+        )
+        assert spend_guard.get_spend_status()["total_calls"] == 0
+
+        assert (
+            client.post(
+                "/api/documents/import",
+                data={"language": "en-IN"},
+                files={"file": ("mystery", b"bytes", "application/octet-stream")},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/documents/import",
+                data={"language": "hi-IN"},
+                files={"file": ("t.pdf", b"%PDF-1.4", "application/pdf")},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/documents/import",
+                data={"language": "ta-IN"},
+                files={"file": ("t.pdf", b"%PDF-1.4", "application/pdf")},
+            ).status_code
+            == 200
+        )
+    assert len(seen_doc_idem) == 2 and seen_doc_idem[0] != seen_doc_idem[1]
+
+    # Concurrent _ensure_cowork_agent calls create exactly one agent.
+    async def run_concurrent():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            ids = await asyncio.gather(
+                sarvam_products._ensure_cowork_agent(c, "https://cowork.test"),
+                sarvam_products._ensure_cowork_agent(c, "https://cowork.test"),
+            )
+            return ids
+
+    assert asyncio.run(run_concurrent()) == ["ag_once", "ag_once"]
+    assert create_calls == 1
+
+
+

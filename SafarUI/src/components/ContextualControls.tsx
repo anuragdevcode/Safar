@@ -195,6 +195,7 @@ export function ContextualControls({
                   <input
                     type="text"
                     list="safar-origin-cities"
+                    maxLength={100}
                     defaultValue={trip.origin}
                     key={trip.origin}
                     onBlur={(e) => {
@@ -455,6 +456,7 @@ export function ContextualControls({
                       </label>
                       <input
                         type="text"
+                        maxLength={200}
                         value={trip.dietary}
                         onChange={(e) => onUpdate({ dietary: e.target.value }, 'Updated dietary note')}
                         placeholder="e.g. Vegetarian, step-free stay"

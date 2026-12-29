@@ -154,16 +154,8 @@ class StateManager:
         raw = await self._db.load_goal(owner, trip.id)
         if raw:
             return GoalState.model_validate(raw)
-        dest_label = (
-            destination_name
-            or trip.destinationName
-            or (
-                (get_destination(trip.destinationId) or {}).get("name")
-                if trip.destinationId
-                else None
-            )
-            or (trip.destinationId.replace("-", " ").title() if trip.destinationId else None)
-        )
+        # Keep privileged GOAL.md free of untrusted external geocoder names; use validated slug.
+        dest_label = trip.destinationId
         objective = (
             f"Plan a {trip.days}-day trip to {dest_label} "
             f"from {trip.origin} for {trip.travellers} traveller(s)"
@@ -204,16 +196,8 @@ class StateManager:
         objective_override: str | None = None,
         revision: int | None = None,
     ) -> GoalState:
-        dest_label = (
-            destination_name
-            or trip.destinationName
-            or (
-                (get_destination(trip.destinationId) or {}).get("name")
-                if trip.destinationId
-                else None
-            )
-            or (trip.destinationId.replace("-", " ").title() if trip.destinationId else None)
-        )
+        # Keep privileged GOAL.md free of untrusted external geocoder names; use validated slug.
+        dest_label = trip.destinationId
         current = await self.load_goal(owner, trip, destination_name=dest_label)
         next_rev = max(current.revision + 1, revision or 0)
         objective = objective_override or (
@@ -388,7 +372,8 @@ class StateManager:
         raw_execs = await self._db.list_tool_executions(
             owner, snapshot.sessionId, snapshot.trip.id, limit=20
         )
-        current_rev = max(snapshot.stateRevision, progress.stateRevision)
+        # Compare evidence solely against domain/trip revision (progress checkpoints advance per tool call).
+        current_rev = snapshot.stateRevision
         evidence: list[ResearchEvidence] = []
         for item in raw_evidence:
             parsed = ResearchEvidence.model_validate(item)

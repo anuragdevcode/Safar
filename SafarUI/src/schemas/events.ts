@@ -119,10 +119,11 @@ export const SafeUrlSchema = z
   .max(2000)
   .refine(
     (value) =>
-      value.startsWith('/') ||
-      value.startsWith('https://') ||
-      value.startsWith('http://') ||
-      value.startsWith('blob:'),
+      !/[\u0000-\u001f\u007f\s]/.test(value) &&
+      ((value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\')) ||
+        value.startsWith('https://') ||
+        value.startsWith('http://') ||
+        value.startsWith('blob:')),
     'Only relative or http(s) URLs are allowed'
   );
 
@@ -272,7 +273,7 @@ export const DestinationProfileSchema = z.object({
 export const ItineraryStopSchema = z.object({
   id: z.string().min(1).max(120),
   day: z.number().int().min(1).max(30),
-  time: z.string().max(20),
+  time: z.string().regex(/^([01][0-9]|2[0-3]):[0-5][0-9]$/, 'Expected 24-hour HH:MM time'),
   title: z.string().min(1).max(160),
   area: z.string().max(120),
   note: z.string().max(400),

@@ -2,6 +2,7 @@
 
 import calendar
 import json
+import logging
 import os
 import re
 from datetime import date
@@ -11,6 +12,8 @@ from ..languages import detect_language, response_instruction_for
 from ..models import PLACES, Decision, Snapshot
 from .providers import get_destination, known_destinations, pool
 from .providers.geo import KNOWN_CITIES, slugify
+
+logger = logging.getLogger("safar.agent.language")
 
 
 def deep_llm_model() -> str:
@@ -245,10 +248,42 @@ NUMBERS = [
 ]
 
 
+_NON_ORIGIN_WORDS = frozenset(
+    {
+        "here",
+        "there",
+        "now",
+        "today",
+        "tomorrow",
+        "me",
+        "mere",
+        "mujhe",
+        "kab",
+        "us",
+        "is",
+        "kis",
+        "hum",
+        "tum",
+        "aap",
+        "un",
+        "in",
+        "kaise",
+        "yahan",
+        "wahan",
+        "ab",
+        "kal",
+    }
+)
+_ALIAS_RE = re.compile(
+    r"(?<![\w\u0900-\u0DFF])("
+    + "|".join(re.escape(k) for k in sorted(ALIASES, key=len, reverse=True))
+    + r")(?![\w\u0900-\u0DFF])"
+)
+
+
 def parse(text: str, s: Snapshot, history=None) -> Decision:
     raw = text.lower().replace(",", "")
-    for word, value in ALIASES.items():
-        raw = raw.replace(word, value)
+    raw = _ALIAS_RE.sub(lambda m: ALIASES[m.group(1)], raw)
     for n, word in enumerate(NUMBERS):
         raw = re.sub(rf"\b{word}\b", str(n), raw)
 
@@ -278,7 +313,7 @@ def parse(text: str, s: Snapshot, history=None) -> Decision:
     )
     if origin and len(origin[0]) <= 100:
         cand_origin = (origin[1] or origin[2]).strip()
-        if cand_origin and cand_origin not in ("here", "there", "now", "today", "tomorrow", "me"):
+        if cand_origin and cand_origin not in _NON_ORIGIN_WORDS:
             d.origin = cand_origin.title()
     # Detect explicit multi-city dynamic comparison ("compare Kyoto and Bali", "Paris vs Rome").
     cmp_match = has(
@@ -403,7 +438,7 @@ def parse(text: str, s: Snapshot, history=None) -> Decision:
         except ValueError:
             pass
     money = has(
-        r"(?:₹|rs\.?|inr|budget(?: of| is)?|under|around)\s*(\d{1,6}(?:\.\d+)?)\s*(k\b)?|\b(\d+(?:\.\d+)?)\s*(k\b|each|per person|inr|budget)"
+        r"(?:₹|rs\.?|inr|budget(?: of| is)?|under|around)\s*(\d{1,6}(?:\.\d+)?)(?!-\d\d)\s*(k\b)?|\b(\d+(?:\.\d+)?)\s*(k\b|each|per person|inr|budget)"
     )
     if money and len(money[0]) <= 40:
         value = round(float(money[1] or money[3]) * (1000 if (money[2] or money[4]) == "k" else 1))
@@ -424,10 +459,10 @@ def parse(text: str, s: Snapshot, history=None) -> Decision:
     if has("any weekend"):
         d.dateFlexibility = "Any weekend"
     for mode, pattern in dict(
-        bus="bus|volvo",
-        train="train|rail|shatabdi",
-        cab="cab|taxi|drive|car",
-        flight="flight|fly|plane",
+        bus="bus(?:es)?|volvo",
+        train="trains?|rail|shatabdi",
+        cab="cabs?|taxi(?:es|s)?|drive|cars?",
+        flight="flights?|fly|planes?",
     ).items():
         if has(rf"\b(?:{pattern})\b"):
             d.transportMode = mode
@@ -472,7 +507,9 @@ def parse(text: str, s: Snapshot, history=None) -> Decision:
         d.task = "weather"
     if has("playlist|music|songs"):
         d.task = "playlist"
-    if has("cheaper|save money|reduce.*cost|cheapest"):
+    if has("cheaper|save money|reduce.*cost") or (
+        has(r"\bcheapest\b") and not d.transportMode and not d.stayStyle
+    ):
         d.task = "cheaper"
     if has("relax day|slower|less hectic"):
         d.task = "relax"
@@ -642,7 +679,8 @@ async def decide(
             if local.stayStyle is None and decision.stayStyle == s.trip.stayStyle:
                 decision.stayStyle = None
         return decision, model_name
-    except Exception:
+    except Exception as exc:
+        logger.warning("Sarvam decide() failed (%s); falling back to local parser", type(exc).__name__)
         return local, "Catalog planner · Sarvam unavailable"
 
 

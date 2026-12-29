@@ -10,6 +10,11 @@ export interface DispatchResult {
 
 const activeMessageBuffers = new Map<string, string>();
 
+/** Clear in-memory streaming delta buffers when resetting/logging out a user session. */
+export function resetEventDispatcherState(): void {
+  activeMessageBuffers.clear();
+}
+
 /**
  * Centralized Agent Event Dispatcher.
  * Every backend event — whether from WebSocket, REST SSE, mockBackend,
@@ -197,11 +202,13 @@ export async function dispatchAgentEvent(rawEvent: unknown): Promise<DispatchRes
     }
 
     case 'agent.cancelled': {
+      activeMessageBuffers.clear();
       store.cancelTurn(event.turnId, event.reason ?? 'Cancelled.');
       return { accepted: true, event };
     }
 
     case 'agent.error': {
+      activeMessageBuffers.clear();
       store.patchAgent({
         status: 'error_recovery',
         error: event.message,

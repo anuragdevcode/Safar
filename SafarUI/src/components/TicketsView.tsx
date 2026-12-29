@@ -30,6 +30,7 @@ interface TicketsViewProps {
   bookingError: string | null;
   pendingConfirmation: ConfirmationRequest | null;
   onSelectMode: (mode: TransportMode) => void;
+  onSelectOption?: (option: TransportOption) => void;
   onRequestBookingPreview: () => void;
   onConfirmBooking: () => void;
   onRejectConfirmation: () => void;
@@ -57,6 +58,7 @@ export function TicketsView({
   bookingError,
   pendingConfirmation,
   onSelectMode,
+  onSelectOption,
   onRequestBookingPreview,
   onConfirmBooking,
   onRejectConfirmation,
@@ -255,7 +257,7 @@ export function TicketsView({
             </thead>
             <tbody>
               {options.map((opt) => {
-                const selected = opt.mode === activeTransport.mode;
+                const selected = opt.id === activeTransport.id;
                 const isHighlighted = activeTargetId === opt.id;
                 const optStatus = resolveProvenanceStatus(opt);
                 return (
@@ -318,7 +320,7 @@ export function TicketsView({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => onSelectMode(opt.mode)}
+                          onClick={() => (onSelectOption ? onSelectOption(opt) : onSelectMode(opt.mode))}
                           className="inline-flex items-center rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-paper-raised)] px-2.5 py-1 text-[0.72rem] font-medium text-[var(--color-ink)] hover:border-[var(--color-ink)]"
                         >
                           Switch

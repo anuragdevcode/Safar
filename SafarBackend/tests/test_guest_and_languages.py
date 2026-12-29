@@ -158,7 +158,7 @@ def test_guest_sandbox_lifecycle_isolation_and_admin_rejection():
         ub = rb.json()["user"]
         assert ub["id"] != ua["id"]
         assert ub["email"] != ua["email"]
-        assert guest_b.get(f"/api/sessions/{sid_a}/snapshot").status_code == 401
+        assert guest_b.get(f"/api/sessions/{sid_a}/snapshot").status_code == 404
 
         # Logout revokes guest session immediately.
         assert guest_a.post("/api/auth/logout").status_code == 200
@@ -414,25 +414,33 @@ def test_api_health_services_and_middleware_exemptions():
             assert key in h["products"]
             assert isinstance(h["products"][key]["ready"], bool)
 
-        # /api/sarvam/trace, /api/mcp, and /api/voice-agent/trip-tool are exempt
-        # from auth-cookie 401 middleware.
-        trace = client.get("/api/sarvam/trace")
-        assert trace.status_code == 200
-        tb = trace.json()
-        assert "entries" in tb and "products" in tb and "spend" in tb
+        # /api/sarvam/trace and /api/mcp now require authentication when AUTH_REQUIRED=true;
+        # /api/voice-agent/trip-tool stays exempt from cookie middleware and checks call tokens.
+        assert client.get("/api/sarvam/trace").status_code == 401
+        assert (
+            client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code
+            == 401
+        )
         assert h["products"]["cowork"]["endpoint"] == (
             "https://chat.sarvamclaw.sarvam.ai/v2/agents + /v1/responses"
         )
         assert h["products"]["content-studio"]["endpoint"] == (
             "/voices/create, /voices/clone, /dubbing/jobs"
         )
-        assert client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code != 401
         trip_tool = client.post("/api/voice-agent/trip-tool", json={"action": "get_budget"})
         assert trip_tool.status_code == 401
         assert "call token" in trip_tool.json().get("detail", "").lower()
 
-        # Authenticate as guest to inspect /api/services & upload size bounds.
+        # Authenticate as guest to inspect /api/sarvam/trace, /api/mcp, /api/services & upload bounds.
         assert client.post("/api/auth/guest").status_code == 200
+        trace = client.get("/api/sarvam/trace")
+        assert trace.status_code == 200
+        tb = trace.json()
+        assert "entries" in tb and "products" in tb and "spend" in tb
+        assert (
+            client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code
+            == 200
+        )
         svc = client.get("/api/services")
         assert svc.status_code == 200
         sb = svc.json()
@@ -488,12 +496,26 @@ def test_same_origin_allowed_and_cross_origin_rejected():
             assert denied.status_code == 403, f"Expected 403 for Origin={bad_origin}"
             assert denied.json()["detail"] == "Origin denied"
 
-        # TLS-terminating proxy forwarding https:// on same host is allowed.
-        ok_proxied = client.post(
+        # Raw spoofed X-Forwarded-Proto over HTTP is rejected (proxy config must use
+        # RENDER_EXTERNAL_URL / SAFAR_ORIGINS or trusted FORWARDED_ALLOW_IPS).
+        spoofed_proxied = client.post(
             "/api/auth/guest",
             headers={
                 "Origin": "https://127.0.0.1:8765",
                 "X-Forwarded-Proto": "https",
             },
         )
-        assert ok_proxied.status_code == 200
+        assert spoofed_proxied.status_code == 403
+
+    from safar import main as main_mod
+
+    configured_origin = "https://safar-render.example"
+    orig_origins = list(main_mod.origins)
+    main_mod.origins.append(configured_origin)
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            assert (
+                client.get("/api/health", headers={"Origin": configured_origin}).status_code == 200
+            )
+    finally:
+        main_mod.origins[:] = orig_origins

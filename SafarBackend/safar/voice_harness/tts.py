@@ -88,6 +88,7 @@ class PersistentTtsSession:
         self._disposed = False
         self._busy = False
         self._pending_reconfigure = False
+        self._stream_lock = asyncio.Lock()
 
     def set_language(self, language_code: str, speaker: str | None = None) -> bool:
         """Switch TTS language/persona; recycles the warm socket when the voice changes."""
@@ -310,85 +311,86 @@ class PersistentTtsSession:
             yield _build_mock_pcm_frame(clean, seq)
             return
 
-        await self._recycle_pending_reconfigure()
-        warm_hit = self.is_warm() and not self._busy
-        if on_meta:
-            on_meta(warm_hit)
+        async with self._stream_lock:
+            await self._recycle_pending_reconfigure()
+            warm_hit = self.is_warm() and not self._busy
+            if on_meta:
+                on_meta(warm_hit)
 
-        last_error: Exception | None = None
-        attempts = 2 if retry else 1
-        for attempt in range(attempts):
-            ws = await self._ensure_connected()
-            self._busy = True
-            completed_normally = False
-            yielded_any = False
-            try:
-                await ws.send(json.dumps({"type": "text", "data": {"text": clean}}))
-                await ws.send(json.dumps({"type": "flush"}))
-                idle_timeout = TTS_FIRST_CHUNK_TIMEOUT_SEC
-                while True:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=idle_timeout)
-                    idle_timeout = TTS_CHUNK_IDLE_TIMEOUT_SEC
-                    if isinstance(raw, (bytes, bytearray)):
-                        frame = self._normalize_bytes(bytes(raw))
-                        if frame:
-                            yielded_any = True
-                            yield frame
-                        continue
-                    try:
-                        msg = json.loads(raw)
-                    except ValueError:
-                        continue
-                    msg_type = msg.get("type")
-                    data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
-                    if msg_type == "audio" and data.get("audio"):
-                        frame = self._normalize_bytes(base64.b64decode(data["audio"]))
-                        if frame:
-                            yielded_any = True
-                            yield frame
-                    elif msg_type == "event" and data.get("event_type") == "final":
-                        completed_normally = True
-                        if self._pending_reconfigure and self._ws is ws:
-                            self._pending_reconfigure = False
-                            self._drop_socket(ws)
-                            self.warmup()
-                        return
-                    elif msg_type == "error":
-                        code = data.get("code")
-                        message = str(data.get("message") or "bulbul:v4-flash TTS error")
-                        raise RuntimeError(f"{message} (code={code})" if code else message)
-            except asyncio.CancelledError:
-                # Recycle socket on barge-in so stale in-flight audio never leaks into the next turn.
-                await self._recycle_socket(ws)
-                raise
-            except GeneratorExit:
-                await self._recycle_socket(ws)
-                raise
-            except TimeoutError as exc:
-                await self._recycle_socket(ws)
-                last_error = RuntimeError("bulbul:v4-flash TTS stream timed out")
-                last_error.__cause__ = exc
-                if yielded_any:
-                    raise last_error from exc
-            except Exception as exc:
-                await self._recycle_socket(ws)
-                last_error = exc
-                if yielded_any:
-                    raise
-            else:
-                # Completed without explicit final event; still recycle to avoid stale frame bleed.
-                if not completed_normally:
+            last_error: Exception | None = None
+            attempts = 2 if retry else 1
+            for attempt in range(attempts):
+                ws = await self._ensure_connected()
+                self._busy = True
+                completed_normally = False
+                yielded_any = False
+                try:
+                    await ws.send(json.dumps({"type": "text", "data": {"text": clean}}))
+                    await ws.send(json.dumps({"type": "flush"}))
+                    idle_timeout = TTS_FIRST_CHUNK_TIMEOUT_SEC
+                    while True:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=idle_timeout)
+                        idle_timeout = TTS_CHUNK_IDLE_TIMEOUT_SEC
+                        if isinstance(raw, (bytes, bytearray)):
+                            frame = self._normalize_bytes(bytes(raw))
+                            if frame:
+                                yielded_any = True
+                                yield frame
+                            continue
+                        try:
+                            msg = json.loads(raw)
+                        except ValueError:
+                            continue
+                        msg_type = msg.get("type")
+                        data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+                        if msg_type == "audio" and data.get("audio"):
+                            frame = self._normalize_bytes(base64.b64decode(data["audio"]))
+                            if frame:
+                                yielded_any = True
+                                yield frame
+                        elif msg_type == "event" and data.get("event_type") == "final":
+                            completed_normally = True
+                            if self._pending_reconfigure and self._ws is ws:
+                                self._pending_reconfigure = False
+                                self._drop_socket(ws)
+                                self.warmup()
+                            return
+                        elif msg_type == "error":
+                            code = data.get("code")
+                            message = str(data.get("message") or "bulbul:v4-flash TTS error")
+                            raise RuntimeError(f"{message} (code={code})" if code else message)
+                except asyncio.CancelledError:
+                    # Recycle socket on barge-in so stale in-flight audio never leaks into the next turn.
                     await self._recycle_socket(ws)
-            finally:
-                self._busy = False
-                if not completed_normally and self._ws is ws:
-                    self._reset_stream_framing()
-            if attempt + 1 < attempts:
-                logger.warning(
-                    "TTS sentence failed before audio; retrying once (%s)",
-                    type(last_error).__name__ if last_error else "unknown",
-                )
-        raise last_error or RuntimeError("bulbul:v4-flash TTS failed")
+                    raise
+                except GeneratorExit:
+                    await self._recycle_socket(ws)
+                    raise
+                except TimeoutError as exc:
+                    await self._recycle_socket(ws)
+                    last_error = RuntimeError("bulbul:v4-flash TTS stream timed out")
+                    last_error.__cause__ = exc
+                    if yielded_any:
+                        raise last_error from exc
+                except Exception as exc:
+                    await self._recycle_socket(ws)
+                    last_error = exc
+                    if yielded_any:
+                        raise
+                else:
+                    # Completed without explicit final event; still recycle to avoid stale frame bleed.
+                    if not completed_normally:
+                        await self._recycle_socket(ws)
+                finally:
+                    self._busy = False
+                    if not completed_normally and self._ws is ws:
+                        self._reset_stream_framing()
+                if attempt + 1 < attempts:
+                    logger.warning(
+                        "TTS sentence failed before audio; retrying once (%s)",
+                        type(last_error).__name__ if last_error else "unknown",
+                    )
+            raise last_error or RuntimeError("bulbul:v4-flash TTS failed")
 
     async def close(self) -> None:
         self._disposed = True
@@ -468,5 +470,15 @@ async def warm_delegation_ack_cache() -> None:
         finally:
             await session.close()
 
-    _warming_task = asyncio.create_task(_run())
-    await _warming_task
+    task = asyncio.create_task(_run())
+    _warming_task = task
+    try:
+        await task
+    except asyncio.CancelledError:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        raise
+    finally:
+        if _warming_task is task:
+            _warming_task = None
