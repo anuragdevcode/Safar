@@ -177,7 +177,7 @@ export function ArrivalCanvas({
 
         {/* Live spoken caption or subtle instruction */}
         <div className="min-h-[28px] mb-5 max-w-[46ch]">
-          {voice && <VoiceControls voice={voice} sessionId={sessionId} />}
+          {voice && <VoiceControls voice={voice} />}
           {liveTranscript ? (
             <motion.p
               key={liveTranscript}

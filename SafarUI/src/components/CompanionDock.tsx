@@ -175,7 +175,7 @@ export function CompanionDock({
           centered ? 'mx-auto w-full max-w-[720px]' : 'w-full lg:px-7'
         }`}
       >
-        {voice && <div className="mb-2"><VoiceControls voice={voice} sessionId={sessionId} /></div>}
+        {voice && <div className="mb-2"><VoiceControls voice={voice} /></div>}
         {/* Live voice/researching status pill (only rendered when active — never duplicates idle reply) */}
         <AnimatePresence initial={false}>
           {activeLiveBanner && (!voice || liveTranscript) && (
